@@ -11,6 +11,12 @@ import (
 
 type Option func(*Config)
 
+func WithDatabase(database string) Option {
+	return func(c *Config) {
+		c.database = database
+	}
+}
+
 func WithProtoWireDecoding(enabled bool) Option {
 	return func(c *Config) {
 		c.protoWireDecoding = enabled
