@@ -34,10 +34,10 @@ func (c *conn) parkIfIdle(ctx context.Context, ttl time.Duration) {
 }
 
 func (c *conn) park(ctx context.Context) (err error) {
-	c.mtx.Lock()
-	defer c.mtx.Unlock()
-
-	if c.closed || c.grpcConn == nil {
+	c.mtx.RLock()
+	canPark := c.grpcConn != nil && !c.state.IsClosing()
+	c.mtx.RUnlock()
+	if !canPark {
 		return nil
 	}
 
@@ -50,7 +50,11 @@ func (c *conn) park(ctx context.Context) (err error) {
 		onDone(err)
 	}()
 
-	if err = c.close(ctx); err != nil {
+	cc := c.detachTransport()
+	if cc == nil {
+		return nil
+	}
+	if err = c.closeDetachedTransport(ctx, cc); err != nil {
 		return xerrors.WithStackTrace(err)
 	}
 
