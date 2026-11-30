@@ -157,7 +157,13 @@ func TestTopicStreamReader_LocalBufferTracksQueueAndDelivery(t *testing.T) {
 		},
 	}
 
-	e.stream.EXPECT().Send(&rawtopicreader.ReadRequest{BytesSize: 50}).Return(nil)
+	creditSent := make(empty.Chan)
+	e.stream.EXPECT().Send(&rawtopicreader.ReadRequest{BytesSize: 50}).
+		DoAndReturn(func(_ rawtopicreader.ClientMessage) error {
+			close(creditSent)
+
+			return nil
+		})
 	e.Start()
 	reader := newMetricsReader(&e)
 	readResult := make(chan readerBatchResult, 1)
@@ -166,6 +172,13 @@ func TestTopicStreamReader_LocalBufferTracksQueueAndDelivery(t *testing.T) {
 		readResult <- readerBatchResult{batch: batch, err: err}
 	}()
 	e.SendFromServer(readerMetricResponse(&e, 50))
+	// The credit is sent independently of the batch delivery; wait for it
+	// before the test ends and the mock stream checks its expectations.
+	select {
+	case <-creditSent:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for the 50-byte read request")
+	}
 	var result readerBatchResult
 	select {
 	case result = <-readResult:
