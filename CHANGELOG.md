@@ -1,3 +1,5 @@
+* Fixed `options.WithSessionStopTimeout` of coordination sessions overriding the session start timeout instead of setting the session stop timeout
+
 ## v3.158.2
 * Reduced Query Service row-index allocations when `ydb.WithQueryProtoWireDecoding(true)` is enabled
 
