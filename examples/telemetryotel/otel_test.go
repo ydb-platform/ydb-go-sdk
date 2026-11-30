@@ -2,12 +2,18 @@ package telemetryotel
 
 import (
 	"context"
+	"os"
+	"os/exec"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/telemetry"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/metric/noop"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
 func TestMeterAggregatesAndUnregistersGauge(t *testing.T) {
@@ -64,17 +70,59 @@ func TestMeterAggregatesAndUnregistersGauge(t *testing.T) {
 }
 
 func TestMeterAggregatesAcrossProviderInstallation(t *testing.T) {
-	// The global handle accepts registrations before installation. The new
-	// provider's meter also serves the callbacks delegated by that handle.
-	global := &testMeter{callbacks: make(map[*metric.Callback]struct{})}
-	adapter := Meter(global)
-	registerSessions(t, adapter, 3)
+	const childEnv = "YDB_TEST_OTEL_PROVIDER_INSTALLATION_CHILD"
+	if os.Getenv(childEnv) != "1" {
+		// The global meter delegates only once per process.
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMeterAggregatesAcrossProviderInstallation$")
+		child.Env = append(os.Environ(), childEnv+"=1")
+		if output, err := child.CombinedOutput(); err != nil {
+			t.Fatalf("provider installation subprocess: %v\n%s", err, output)
+		}
 
-	installed := &testMeter{callbacks: global.callbacks}
-	registerSessions(t, adapter, 7)
+		return
+	}
 
-	if got := collectValues(t, installed); !slices.Equal(got, []int64{10}) {
-		t.Fatalf("observed values %v, want [10]", got)
+	const name = "ydb.topic.reader.partition_session.count"
+	adapter := Meter(otel.Meter("ydb"))
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	defer func() {
+		if err := provider.Shutdown(t.Context()); err != nil {
+			t.Error(err)
+		}
+	}()
+	contribution := func(value int64) telemetry.Int64GaugeCallback {
+		return func(_ context.Context, observe func(int64, ...telemetry.Attribute)) error {
+			observe(value)
+
+			return nil
+		}
+	}
+	first := registerGauge(t, adapter, name, contribution(3))
+	defer stopGauge(t, first)
+	otel.SetMeterProvider(provider)
+	second := registerGauge(t, adapter, name, contribution(7))
+	defer stopGauge(t, second)
+
+	var collected metricdata.ResourceMetrics
+	if err := reader.Collect(t.Context(), &collected); err != nil {
+		t.Fatal(err)
+	}
+	if len(collected.ScopeMetrics) != 1 || len(collected.ScopeMetrics[0].Metrics) != 1 {
+		t.Fatalf("collected scopes and metrics %+v, want one scope with one metric", collected.ScopeMetrics)
+	}
+	got := collected.ScopeMetrics[0].Metrics[0]
+	if got.Name != name {
+		t.Fatalf("collected metric %q, want %q", got.Name, name)
+	}
+	gauge, ok := got.Data.(metricdata.Gauge[int64])
+	if !ok {
+		t.Fatalf("collected metric type %T, want int64 gauge", got.Data)
+	}
+	if len(gauge.DataPoints) != 1 || gauge.DataPoints[0].Value != 10 {
+		t.Fatalf("collected data points %+v, want one point with value 10", gauge.DataPoints)
 	}
 }
 
