@@ -1,3 +1,4 @@
+## v3.158.2
 * Reduced Query Service row-index allocations when `ydb.WithQueryProtoWireDecoding(true)` is enabled
 
 ## v3.158.1
