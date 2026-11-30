@@ -19,6 +19,20 @@ func (n *commitRangeNode) subtreeSum() int64 {
 	return n.sum
 }
 
+func (n *commitRangeNode) sumThrough(end rawtopiccommon.Offset) int64 {
+	var count int64
+	for n != nil {
+		if n.end <= end {
+			count += n.count + n.left.subtreeSum()
+			n = n.right
+		} else {
+			n = n.left
+		}
+	}
+
+	return count
+}
+
 func (n *commitRangeNode) updateSum() {
 	n.sum = n.count + n.left.subtreeSum() + n.right.subtreeSum()
 }

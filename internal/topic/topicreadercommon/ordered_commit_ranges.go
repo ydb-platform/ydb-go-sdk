@@ -53,9 +53,29 @@ func (q *orderedCommitRanges) queue(r commitMetricRange) bool {
 
 // removeThrough handles partial ACKs only: the last ordered end stays pending.
 func (q *orderedCommitRanges) removeThrough(end rawtopiccommon.Offset) int64 {
+	i, j, count := q.coveredThrough(end)
+	q.prefixBase += count
+	q.firstEntry = j
+	if i > 0 {
+		chunks := q.chunks[q.firstChunk:]
+		clear(chunks[:i])
+		q.firstChunk += i
+		// Shrink only the chunk directory, never copy surviving entries.
+		if q.firstChunk >= orderedCommitCompactMin && q.firstChunk >= len(chunks)-i {
+			q.chunks = slices.Clone(chunks[i:])
+			q.firstChunk = 0
+		}
+	}
+
+	return count
+}
+
+// coveredThrough finds the acknowledged prefix without modifying any chunks.
+// The last ordered end must be above end.
+func (q *orderedCommitRanges) coveredThrough(end rawtopiccommon.Offset) (chunkIndex, entryIndex int, count int64) {
 	chunks := q.chunks[q.firstChunk:]
 	if end < chunks[0][q.firstEntry].end {
-		return 0
+		return 0, q.firstEntry, 0
 	}
 	i := sort.Search(len(chunks), func(i int) bool {
 		return lastCommitRange(chunks[i]).end > end
@@ -71,19 +91,8 @@ func (q *orderedCommitRanges) removeThrough(end rawtopiccommon.Offset) int64 {
 	} else {
 		prefix = lastCommitRange(chunks[i-1]).count
 	}
-	count := prefix - q.prefixBase
-	q.prefixBase, q.firstEntry = prefix, j
-	if i > 0 {
-		clear(chunks[:i])
-		q.firstChunk += i
-		// Shrink only the chunk directory, never copy surviving entries.
-		if q.firstChunk >= orderedCommitCompactMin && q.firstChunk >= len(chunks)-i {
-			q.chunks = slices.Clone(chunks[i:])
-			q.firstChunk = 0
-		}
-	}
 
-	return count
+	return i, j, prefix - q.prefixBase
 }
 
 func lastCommitRange(chunk []commitMetricRange) *commitMetricRange {

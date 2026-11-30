@@ -84,9 +84,11 @@ func TestTopicReaderFinalCommitAcknowledgement(t *testing.T) {
 				sent.Return(nil)
 				e.stream.EXPECT().Send(gomock.AssignableToTypeOf(&rawtopicreader.StopPartitionSessionResponse{})).
 					After(sent.Call).DoAndReturn(deliverAck)
-				require.NoError(t, e.reader.onStopPartitionSessionRequestFromBuffer(&rawtopicreader.StopPartitionSessionRequest{
+				stop := &rawtopicreader.StopPartitionSessionRequest{
 					PartitionSessionID: e.partitionSessionID, Graceful: true,
-				}))
+				}
+				require.NoError(t, e.reader.onStopPartitionSessionRequest(stop))
+				require.NoError(t, e.reader.onStopPartitionSessionRequestFromBuffer(stop))
 			}
 			require.Equal(t, int64(21), e.partitionSession.CommittedOffset().ToInt64())
 			require.Equal(t, int64(1), count)

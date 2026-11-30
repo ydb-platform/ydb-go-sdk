@@ -60,10 +60,6 @@ func RegisterCommitQueued(commitRange CommitRange) int64 {
 		return 0
 	}
 
-	if session.ctx != nil && session.ctx.Err() != nil {
-		return 0
-	}
-
 	return session.commitMetrics.tracker.Queue(commitRange.CommitOffsetStart, commitRange.CommitOffsetEnd)
 }
 
@@ -107,6 +103,26 @@ func RegisterCommitAcknowledged(session *PartitionSession, exclusiveOffset rawto
 	return session.commitMetrics.tracker.Acknowledge(exclusiveOffset)
 }
 
+// ForceStop publishes the server's final watermark and retires the session.
+// No further commits can take effect for this assignment.
+func (s *PartitionSession) ForceStop(exclusiveOffset rawtopiccommon.Offset, readerConnectionID string) {
+	s.SetCommittedOffsetForward(exclusiveOffset)
+	s.Close()
+	metrics := s.commitMetrics
+	if metrics == nil {
+		return
+	}
+
+	count := metrics.tracker.finishThrough(exclusiveOffset)
+	if count > 0 && metrics.tracer.OnReaderCommittedNotify != nil {
+		ctx := s.Context()
+		gtrace.TopicOnReaderCommittedNotify(
+			metrics.tracer, &ctx, metrics.readerInfo, readerConnectionID, s.Topic, s.PartitionID,
+			s.StreamPartitionSessionID.ToInt64(), exclusiveOffset.ToInt64(), count,
+		)
+	}
+}
+
 // commitMessageTracker tracks accepted commit ranges until the server
 // acknowledges them.
 //
@@ -147,6 +163,10 @@ func (t *commitMessageTracker) Queue(start, end rawtopiccommon.Offset) int64 {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	// Check under the tracker lock so admission cannot re-link a forced stop.
+	if t.session.ctx != nil && t.session.ctx.Err() != nil {
+		return 0
+	}
 	if end <= t.session.CommittedOffset() {
 		return 0
 	}
@@ -179,10 +199,7 @@ func (t *commitMessageTracker) Acknowledge(exclusiveOffset rawtopiccommon.Offset
 	// The last ordered end is also the maximum across both structures.
 	if exclusiveOffset >= lastCommitRange(chunks[len(chunks)-1]).end {
 		acknowledged := t.total
-		t.clear()
-		if t.owner != nil {
-			t.owner.remove(t)
-		}
+		t.clearAndUnlink()
 
 		return acknowledged
 	}
@@ -196,10 +213,35 @@ func (t *commitMessageTracker) Acknowledge(exclusiveOffset rawtopiccommon.Offset
 	return acknowledged
 }
 
+func (t *commitMessageTracker) finishThrough(exclusiveOffset rawtopiccommon.Offset) int64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	chunks := t.ordered.chunks
+	if len(chunks) == 0 {
+		return 0
+	}
+	count := t.total
+	if exclusiveOffset < lastCommitRange(chunks[len(chunks)-1]).end {
+		_, _, ordered := t.ordered.coveredThrough(exclusiveOffset)
+		count = ordered + t.pending.sumThrough(exclusiveOffset)
+	}
+	t.clearAndUnlink()
+
+	return count
+}
+
 func (t *commitMessageTracker) discard() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.clear()
+}
+
+func (t *commitMessageTracker) clearAndUnlink() {
+	t.clear()
+	if t.owner != nil {
+		t.owner.remove(t)
+	}
 }
 
 func (t *commitMessageTracker) clear() {

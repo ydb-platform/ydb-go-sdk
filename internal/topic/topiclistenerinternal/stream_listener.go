@@ -509,7 +509,7 @@ func (l *streamListener) routeMessage(ctx context.Context, mess rawtopicreader.S
 		if session, err := l.sessions.Get(m.PartitionSessionID); err == nil {
 			session.SetNoMoreMessages()
 			if !m.Graceful {
-				session.Close()
+				session.ForceStop(m.CommittedOffset, l.listenerID)
 			}
 			l.routeToWorker(session, func(worker *PartitionWorker) {
 				worker.AddRawServerMessage(session, m)

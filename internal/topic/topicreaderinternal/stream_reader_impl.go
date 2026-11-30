@@ -1157,7 +1157,7 @@ func (r *topicStreamReaderImpl) onStopPartitionSessionRequest(m *rawtopicreader.
 
 	session.SetNoMoreMessages()
 	if !m.Graceful {
-		session.Close()
+		session.ForceStop(m.CommittedOffset, r.readConnectionID)
 	}
 
 	return r.batcher.PushRawMessage(session, m)
