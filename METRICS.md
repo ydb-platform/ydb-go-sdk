@@ -9,7 +9,7 @@ Pull readers and listeners share four cumulative counters. Each series carries t
 | `ydb.topic.reader.received.bytes` | `By` | | Read response sizes reported by the server, including discarded data |
 | `ydb.topic.reader.session.errors` | `{error}` | `retry_decision`, `status_code`, `error.type` | Session failures for which the SDK decides to retry or stop |
 
-`retry_decision` is `retry` or `stop`. For `transport_error`, `status_code` carries the gRPC code name, such as `Unavailable` or `Code(99)`. For `ydb_error`, it carries the YDB status name or numeric value for an unrecognized code. An unspecified YDB status and an unclassified error have status `unknown`. An unclassified error also has type `unknown`.
+`retry_decision` is `retry` or `stop`. For `transport_error`, `status_code` carries the gRPC code name, such as `Unavailable`. For `ydb_error`, it carries the YDB status name, such as `BAD_SESSION`. Unrecognized gRPC or YDB codes, an unspecified YDB status and an unclassified error have status `unknown`, so the label set stays bounded. An unclassified error also has type `unknown`.
 
 `metrics.WithTraces` reads the topic detail mask once when the option is created. For pull readers, `trace.TopicReaderMessageEvents` enables messages and bytes and `trace.TopicReaderStreamEvents` enables session errors. For listeners, `trace.TopicListenerStreamEvents` enables all four counters.
 

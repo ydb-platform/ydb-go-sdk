@@ -119,18 +119,24 @@ func addTopicCounter(counter Counter, count int) {
 	}
 }
 
+// topicErrorLabels reports unrecognized numeric codes as unknown, so status_code stays bounded.
 func topicErrorLabels(err error) (statusCode, errorType string) {
 	if transport := xerrors.TransportError(err); transport != nil {
-		return grpcCodes.Code(transport.Code()).String(), "transport_error"
-	}
-	if operation := xerrors.OperationError(err); operation != nil {
-		code := Ydb.StatusIds_StatusCode(operation.Code())
-		status := unknownErrorLabel
-		if code != Ydb.StatusIds_STATUS_CODE_UNSPECIFIED {
-			status = code.String()
+		statusCode = unknownErrorLabel
+		if code := grpcCodes.Code(transport.Code()); code <= grpcCodes.Unauthenticated {
+			statusCode = code.String()
 		}
 
-		return status, "ydb_error"
+		return statusCode, "transport_error"
+	}
+	if operation := xerrors.OperationError(err); operation != nil {
+		statusCode = unknownErrorLabel
+		code := Ydb.StatusIds_StatusCode(operation.Code())
+		if _, known := Ydb.StatusIds_StatusCode_name[int32(code)]; known && code != Ydb.StatusIds_STATUS_CODE_UNSPECIFIED {
+			statusCode = code.String()
+		}
+
+		return statusCode, "ydb_error"
 	}
 
 	return unknownErrorLabel, unknownErrorLabel

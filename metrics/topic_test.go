@@ -157,9 +157,10 @@ func TestTopicSessionErrorLabels(t *testing.T) {
 		status, errorType string
 	}{
 		{deadline, "DeadlineExceeded", "transport_error"},
-		{grpcStatus.Error(grpcCodes.Code(99), "future code"), "Code(99)", "transport_error"},
+		{grpcStatus.Error(grpcCodes.Unauthenticated, "no token"), "Unauthenticated", "transport_error"},
+		{grpcStatus.Error(grpcCodes.Code(99), "future code"), "unknown", "transport_error"},
 		{xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_BAD_SESSION)), "BAD_SESSION", "ydb_error"},
-		{xerrors.Operation(xerrors.WithStatusCode(499999)), "499999", "ydb_error"},
+		{xerrors.Operation(xerrors.WithStatusCode(499999)), "unknown", "ydb_error"},
 		{xerrors.Operation(), "unknown", "ydb_error"},
 		{errors.New("unexpected failure"), "unknown", "unknown"},
 	} {
