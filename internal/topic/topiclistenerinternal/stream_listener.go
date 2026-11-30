@@ -799,7 +799,9 @@ func (l *streamListener) createWorkerForPartition(session *topicreadercommon.Par
 			l.tracer,
 			l.listenerID,
 		)
-		worker.onLocalBufferDelta = l.changeLocalBuffer
+		if l.tracer != nil && l.tracer.OnListenerLocalBufferChanged != nil {
+			worker.onLocalBufferDelta = l.changeLocalBuffer
+		}
 		worker.readerInfo = l.cfg.ReaderInfo
 		l.workers[key] = worker
 		l.workerCloseWG.Add(1)
