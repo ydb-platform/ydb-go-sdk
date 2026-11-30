@@ -3,6 +3,8 @@ package query
 import (
 	"bytes"
 	"fmt"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -83,6 +85,47 @@ func TestDecodeWireValuePartScansBenchmarkRows(t *testing.T) {
 	require.Nil(t, payload)
 }
 
+func TestDecodeWirePartAllocationsDoNotGrowWithRowCount(t *testing.T) {
+	const subprocessEnv = "YDB_GO_SDK_TEST_WIRE_ROW_ALLOCATIONS"
+	if os.Getenv(subprocessEnv) == "" {
+		// Allocation counters include background work from other tests in this process.
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")
+		cmd.Env = append(os.Environ(), subprocessEnv+"=1")
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+
+		return
+	}
+
+	measure := func(count int) float64 {
+		frame := benchmarkRowsFrame(t, count)
+		var part *wirePart
+		var err error
+		allocs := testing.AllocsPerRun(20, func() {
+			part, err = decodeWirePart(frame)
+		})
+		require.NoError(t, err)
+		require.Equal(t, count, part.RowCount())
+		require.Empty(t, part.Meta().GetResultSet().GetRows())
+
+		var sum uint64
+		for i := range count {
+			var id uint64
+			var value uint32
+			require.NoError(t, part.row(i, part.Meta().GetResultSet().GetColumns()).Scan(&id, &value))
+			require.Equal(t, uint64(i), id)
+			require.Equal(t, uint32(i), value)
+			sum += id
+		}
+		require.Equal(t, uint64(count*(count-1)/2), sum)
+
+		return allocs
+	}
+	single := measure(1)
+	large := measure(10000)
+	require.LessOrEqual(t, large, single+1, "decoding more rows must not allocate intermediate row indexes")
+}
+
 func TestDecodePartPreservesMetadataAndUnknownFields(t *testing.T) {
 	original := &Ydb_Query.ExecuteQueryResponsePart{
 		Status:         Ydb.StatusIds_SUCCESS,
@@ -121,6 +164,107 @@ func TestDecodePartRejectsTruncatedResponse(t *testing.T) {
 	frame = append(frame, 1)
 	_, err := decodeWirePart(frame)
 	require.Error(t, err)
+}
+
+func TestDecodeWirePartMergesRepeatedResultSets(t *testing.T) {
+	var frame []byte
+	for i, id := range []uint64{7, 8} {
+		set := &Ydb.ResultSet{
+			Rows:      []*Ydb.Value{{Items: []*Ydb.Value{{Value: &Ydb.Value_Uint64Value{Uint64Value: id}}}}},
+			Truncated: i == 1,
+		}
+		if i == 0 {
+			set.Columns = []*Ydb.Column{{Name: "id", Type: wirePrimitive(Ydb.Type_UINT64)}}
+		}
+		data, err := proto.Marshal(set)
+		require.NoError(t, err)
+		wrongWireType := protowire.AppendTag(nil, wirevalue.ResultSetRowsField, protowire.VarintType)
+		data = append(protowire.AppendVarint(wrongWireType, 9), data...)
+		data = protowire.AppendTag(data, 200, protowire.VarintType)
+		data = protowire.AppendVarint(data, 10)
+		frame = protowire.AppendTag(frame, wirevalue.PartResultSetField, wirevalue.PartResultSetWireType)
+		frame = protowire.AppendBytes(frame, data)
+	}
+	frame = protowire.AppendTag(frame, wirevalue.PartResultSetField, protowire.VarintType)
+	frame = protowire.AppendVarint(frame, 11)
+
+	want := new(Ydb_Query.ExecuteQueryResponsePart)
+	require.NoError(t, proto.Unmarshal(frame, want))
+	part, err := decodeWirePart(frame)
+	require.NoError(t, err)
+	wantRows := want.GetResultSet().GetRows()
+	require.Equal(t, len(wantRows), part.RowCount())
+	for i, row := range wantRows {
+		var got uint64
+		require.NoError(t, part.row(i, part.Meta().GetResultSet().GetColumns()).Scan(&got))
+		require.Equal(t, row.GetItems()[0].GetUint64Value(), got)
+	}
+	want.ResultSet.Rows = nil
+	require.True(t, proto.Equal(want, part.Meta()), "trailing metadata and unknown fields must match protobuf merging")
+}
+
+func TestDecodeWirePartPreservesEmptyRows(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		rows []*Ydb.Value
+	}{
+		{name: "no rows"},
+		{name: "one empty row", rows: []*Ydb.Value{{}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			frame, err := proto.Marshal(&Ydb_Query.ExecuteQueryResponsePart{ResultSet: &Ydb.ResultSet{Rows: tt.rows}})
+			require.NoError(t, err)
+			part, err := decodeWirePart(frame)
+			require.NoError(t, err)
+			require.Equal(t, len(tt.rows), part.RowCount())
+			require.Empty(t, part.Meta().GetResultSet().GetRows())
+			if len(tt.rows) != 0 {
+				require.NoError(t, part.row(0, nil).Scan())
+			}
+		})
+	}
+}
+
+func TestDecodeWirePartDefersOnlyRowContents(t *testing.T) {
+	columns := []*Ydb.Column{{Name: "id", Type: wirePrimitive(Ydb.Type_UINT64)}}
+	valid, err := proto.Marshal(&Ydb.ResultSet{
+		Columns: columns,
+		Rows:    []*Ydb.Value{{Items: []*Ydb.Value{{Value: &Ydb.Value_Uint64Value{Uint64Value: 42}}}}},
+	})
+	require.NoError(t, err)
+	truncatedRow := protowire.AppendTag(bytes.Clone(valid), wirevalue.ResultSetRowsField, wirevalue.ResultSetRowsWireType)
+	truncatedRow = append(protowire.AppendVarint(truncatedRow, 2), 0)
+	malformedCell, err := proto.Marshal(&Ydb.ResultSet{Columns: columns})
+	require.NoError(t, err)
+	row := protowire.AppendTag(nil, wirevalue.ValueItemsField, wirevalue.ValueItemsWireType)
+	row = protowire.AppendBytes(row, []byte{0xff})
+	malformedCell = protowire.AppendTag(malformedCell, wirevalue.ResultSetRowsField, wirevalue.ResultSetRowsWireType)
+	malformedCell = protowire.AppendBytes(malformedCell, row)
+
+	for _, tt := range []struct {
+		name      string
+		data      []byte
+		decodeErr bool
+	}{
+		{name: "invalid tag after row", data: append(bytes.Clone(valid), 0xff), decodeErr: true},
+		{name: "truncated row after row", data: truncatedRow, decodeErr: true},
+		{name: "malformed cell", data: malformedCell},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			frame := protowire.AppendTag(nil, wirevalue.PartResultSetField, wirevalue.PartResultSetWireType)
+			frame = protowire.AppendBytes(frame, tt.data)
+			part, err := decodeWirePart(frame)
+			if tt.decodeErr {
+				require.Error(t, err)
+
+				return
+			}
+			require.NoError(t, err, "valid row framing must permit deferred cell decoding")
+			require.Equal(t, 1, part.RowCount())
+			var got uint64
+			require.Error(t, part.row(0, columns).Scan(&got))
+		})
+	}
 }
 
 func TestWireRowHandlesUnknownAndMalformedFields(t *testing.T) {
