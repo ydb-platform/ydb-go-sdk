@@ -214,7 +214,13 @@ func (g *gaugeRegistration) collect(ctx context.Context, observer metric.Observe
 	}
 	var err error
 	for _, callback := range g.snapshot() {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		err = errors.Join(err, (*callback)(ctx, observe))
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
 	}
 	for _, sum := range sums {
 		observer.ObserveInt64(g.gauge, sum.value, metric.WithAttributeSet(sum.attrs))

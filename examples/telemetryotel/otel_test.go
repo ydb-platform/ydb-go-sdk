@@ -2,6 +2,7 @@ package telemetryotel
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"slices"
@@ -133,6 +134,57 @@ func TestMeterKeepsSeparateAdaptersIndependent(t *testing.T) {
 
 	if got := collectValues(t, backend); !slices.Equal(got, []int64{3, 7}) {
 		t.Fatalf("observed values %v, want separate observations [3 7]", got)
+	}
+}
+
+func TestMeterStopsCollectionOnCancellation(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		callbacks int
+	}{
+		{"last callback cancels", 1},
+		{"first of many callbacks cancels", 256},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			backend := &testMeter{callbacks: make(map[*metric.Callback]struct{})}
+			adapter := Meter(backend)
+			calls := 0
+			for range tt.callbacks {
+				stop := registerGauge(t, adapter, "sessions", func(
+					ctx context.Context, observe func(int64, ...telemetry.Attribute),
+				) error {
+					calls++
+					if calls == 1 {
+						observe(3)
+						cancel()
+					}
+
+					return ctx.Err()
+				})
+				t.Cleanup(func() { stopGauge(t, stop) })
+			}
+			if len(backend.callbacks) != 1 {
+				t.Fatalf("registered %d OTel callbacks, want one", len(backend.callbacks))
+			}
+
+			observer := &testObserver{}
+			for callback := range backend.callbacks {
+				err := (*callback)(ctx, observer)
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("collection error = %v, want context.Canceled", err)
+				} else if size := len(err.Error()); size > 64 {
+					t.Errorf("collection error is %d bytes, want at most 64", size)
+				}
+			}
+			if calls != 1 {
+				t.Errorf("ran %d gauge callbacks, want one", calls)
+			}
+			if len(observer.values) != 0 {
+				t.Errorf("observed %v after cancellation, want no observations", observer.values)
+			}
+		})
 	}
 }
 
