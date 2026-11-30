@@ -11,6 +11,10 @@ Pull readers and listeners share four cumulative counters. Each series carries t
 
 `retry_decision` is `retry` or `stop`. For `transport_error`, `status_code` carries the gRPC code name, such as `Unavailable`. For `ydb_error`, it carries the YDB status name, such as `BAD_SESSION`. Unrecognized gRPC or YDB codes, an unspecified YDB status and an unclassified error have status `unknown`, so the label set stays bounded. An unclassified error also has type `unknown`.
 
+`received.bytes` adds the size the server reports for each decoded read response, before the SDK routes, splits or drops its batches. It is neither the gRPC wire size nor the decompressed payload size. The counters are updated independently, so a snapshot can briefly show more delivered than received messages. Messages the server sends again after a reconnect are counted again.
+
+Each distinct `topic` and `reader.name` value produces its own series. Use a small set of stable logical reader names and read a bounded set of topics.
+
 `metrics.WithTraces` reads the topic detail mask once when the option is created. For pull readers, `trace.TopicReaderMessageEvents` enables messages and bytes and `trace.TopicReaderStreamEvents` enables session errors. For listeners, `trace.TopicListenerStreamEvents` enables all four counters.
 
 Registries implementing `metrics.RegistryWithDescriptors` receive the names and units above. When a reader has no consumer, the attribute is omitted. Legacy registries build names through `WithSystem` using their own separator and receive `reader_name`, `error_type`, and an empty `consumer` value for a reader without a consumer.
