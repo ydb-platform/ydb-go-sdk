@@ -35,14 +35,6 @@ func NewStreamListenerConfig() StreamListenerConfig {
 	}
 }
 
-// EnsureReaderName assigns the shared default after all options have
-// been applied. An explicitly empty option is equivalent to leaving it unset.
-func (cfg *StreamListenerConfig) EnsureReaderName() {
-	if cfg.ReaderName == "" {
-		cfg.ReaderName = "default"
-	}
-}
-
 func (cfg *StreamListenerConfig) Validate() error {
 	var errs []error
 	if cfg.Consumer == "" && !cfg.ConnectWithoutConsumer {

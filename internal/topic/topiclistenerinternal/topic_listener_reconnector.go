@@ -46,7 +46,9 @@ func NewTopicListenerReconnector(
 	streamConfig *StreamListenerConfig,
 	handler EventHandler,
 ) (*TopicListenerReconnector, error) {
-	streamConfig.EnsureReaderName()
+	if streamConfig.ReaderInfo.ReaderName == "" {
+		streamConfig.ReaderInfo.ReaderName = "default"
+	}
 	streamConfig.ReaderInfo.Listener = true
 	res := &TopicListenerReconnector{
 		streamConfig:        streamConfig,
