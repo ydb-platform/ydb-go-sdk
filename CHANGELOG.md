@@ -1,4 +1,6 @@
 * Added topic reader and listener counters for received and delivered messages, received bytes, and session errors. Use `topicoptions.WithReaderName` or `topicoptions.WithListenerReaderName` to identify each reader. The metrics observability-chain version is now `ydb-sdk-metrics/0.3.0`. See [METRICS.md](METRICS.md).
+
+## v3.158.2
 * Reduced Query Service row-index allocations when `ydb.WithQueryProtoWireDecoding(true)` is enabled
 
 ## v3.158.1
