@@ -7,19 +7,17 @@ import (
 	"slices"
 	"sync/atomic"
 
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/telemetry"
 )
 
 var errNilMetricUnregister = errors.New("ydb: telemetry Meter returned a nil unregister function")
 
 type ReaderMetricsConfig struct {
-	config.Common
-
-	Meter    telemetry.Meter
-	Endpoint string
-	Database string
-	Name     string
+	Meter         telemetry.Meter
+	Endpoint      string
+	Database      string
+	Name          string
+	PanicCallback func(any)
 }
 
 func RegisterPartitionSessionCount(
@@ -88,18 +86,16 @@ func registerGauge(
 
 		return (*current)(ctx, observe)
 	})
+	if err == nil && unregister == nil {
+		err = errNilMetricUnregister
+	}
 	if err != nil {
 		collector.Store(nil)
 
 		return nil, err
 	}
-	if unregister == nil {
-		collector.Store(nil)
 
-		return nil, errNilMetricUnregister
-	}
-
-	panicCallback := cfg.PanicCallback()
+	panicCallback := cfg.PanicCallback
 
 	return func() {
 		if collector.Swap(nil) != nil {
