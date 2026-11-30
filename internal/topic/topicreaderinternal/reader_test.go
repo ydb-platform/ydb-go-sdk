@@ -19,10 +19,11 @@ import (
 func TestReaderCountsSuccessfulDeliveries(t *testing.T) {
 	base := NewMockbatchedStreamReader(gomock.NewController(t))
 	var counts []int
-	reader := Reader{reader: base, delivered: func(topic string, n int) {
+	delivered := func(topic string, n int) {
 		require.Equal(t, "orders", topic)
 		counts = append(counts, n)
-	}}
+	}
+	reader := Reader{reader: base, delivered: &delivered}
 	session := newTestPartitionSessionReaderID(1, 1)
 	session.Topic = "orders"
 	one := mustNewBatch(session, []*topicreadercommon.PublicMessage{{}})

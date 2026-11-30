@@ -38,7 +38,8 @@ type Reader struct {
 	defaultBatchConfig ReadMessageBatchOptions
 	tracer             *trace.Topic
 	readerID           int64
-	delivered          func(topic string, count int)
+	// A pointer keeps the public topicreader.Reader comparable.
+	delivered *func(topic string, count int)
 }
 
 func (r *Reader) TopicOnReaderStart(consumer string, err error) {
@@ -116,7 +117,9 @@ func NewReader(
 		defaultBatchConfig: cfg.DefaultBatchConfig,
 		tracer:             cfg.Trace,
 		readerID:           readerID,
-		delivered:          cfg.Metrics.Delivered,
+	}
+	if delivered := cfg.Metrics.Delivered; delivered != nil {
+		res.delivered = &delivered
 	}
 
 	return res, nil
@@ -204,7 +207,7 @@ func (r *Reader) ReadMessageBatch(
 
 func (r *Reader) recordDelivery(batch *topicreadercommon.PublicBatch) {
 	if r.delivered != nil && !topicreadercommon.BatchIsEmpty(batch) {
-		r.delivered(batch.Topic(), len(batch.Messages))
+		(*r.delivered)(batch.Topic(), len(batch.Messages))
 	}
 }
 
