@@ -28,6 +28,9 @@ func ReadTopic(path string) ReadSelectors {
 type ReaderOption = topicreaderinternal.PublicReaderOption
 
 // WithReaderName sets the reader.name metric attribute. An empty name defaults to "default".
+// Use a small set of stable logical names: each distinct name produces its own series.
+//
+// Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
 func WithReaderName(name string) ReaderOption {
 	return func(cfg *topicreaderinternal.ReaderConfig) {
 		cfg.ReaderName = name
