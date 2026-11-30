@@ -1,3 +1,5 @@
+* Fixed `topictypes.PartitionStats.MaxWriteTimeLag` being always `nil` in the results of `topic.Client.Describe` and `topic.Client.DescribeTopicConsumer`
+
 ## v3.158.2
 * Reduced Query Service row-index allocations when `ydb.WithQueryProtoWireDecoding(true)` is enabled
 
