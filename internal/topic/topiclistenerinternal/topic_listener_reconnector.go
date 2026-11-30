@@ -228,6 +228,7 @@ func (lr *TopicListenerReconnector) traceSessionError(ctx context.Context, err e
 	}
 	topicreadercommon.TraceReaderSessionError(
 		ctx,
+		nil,
 		lr.streamConfig.Tracer,
 		lr.streamConfig.ReaderInfo,
 		decision,

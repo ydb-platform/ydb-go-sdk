@@ -162,12 +162,12 @@ func TestTraceReaderSessionError(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	TraceReaderSessionError(ctx, nil, readerInfo, "stop", unknownTransportError)
-	TraceReaderSessionError(ctx, &trace.Topic{}, readerInfo, "stop", unknownTransportError)
-	TraceReaderSessionError(ctx, tracer, readerInfo, "stop", nil)
+	TraceReaderSessionError(ctx, nil, nil, readerInfo, "stop", unknownTransportError)
+	TraceReaderSessionError(ctx, nil, &trace.Topic{}, readerInfo, "stop", unknownTransportError)
+	TraceReaderSessionError(ctx, nil, tracer, readerInfo, "stop", nil)
 	require.Zero(t, calls)
 
-	TraceReaderSessionError(ctx, tracer, readerInfo, "stop", unknownTransportError)
+	TraceReaderSessionError(ctx, nil, tracer, readerInfo, "stop", unknownTransportError)
 
 	require.Equal(t, 1, calls)
 	require.Equal(t, "endpoint", got.ReaderInfo.Endpoint)

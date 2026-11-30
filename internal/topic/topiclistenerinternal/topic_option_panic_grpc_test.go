@@ -17,6 +17,35 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
+func TestReaderLogContextOnInitRejection(t *testing.T) {
+	type correlationKey struct{}
+	const correlation = "reader-init"
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	db, err := ydb.Open(ctx, topicmock.GrpcMockTopicConnString(fixenv.New(t), &deniedListenerServer{}))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close(ctx)) }()
+
+	var startValue, errorValue any
+	reader, err := db.Topic().StartReader("consumer", topicoptions.ReadTopic("topic"),
+		topicoptions.WithReaderLogContext(context.WithValue(t.Context(), correlationKey{}, correlation)),
+		topicoptions.WithReaderTrace(trace.Topic{
+			OnReaderStart: func(info trace.TopicReaderStartInfo) {
+				startValue = (*info.Context).Value(correlationKey{})
+			},
+			OnReaderSessionError: func(info trace.TopicReaderSessionErrorInfo) {
+				errorValue = (*info.Context).Value(correlationKey{})
+			},
+		}),
+	)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, reader.Close(ctx)) }()
+
+	require.Equal(t, codes.PermissionDenied, status.Code(reader.WaitInit(ctx)))
+	require.Equal(t, correlation, startValue)
+	require.Equal(t, correlation, errorValue)
+}
+
 func TestReaderSessionErrorReportsTracePanicsAndPreservesInitError(t *testing.T) {
 	const readerPanic = "reader option session error"
 	const driverPanic = "driver session error"

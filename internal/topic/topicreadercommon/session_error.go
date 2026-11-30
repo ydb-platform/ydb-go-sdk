@@ -8,6 +8,7 @@ import (
 	grpcStatus "google.golang.org/grpc/status"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/gtrace"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xcontext"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
@@ -57,7 +58,7 @@ func ClassifySessionError(err error) SessionErrorClassification {
 // TraceReaderSessionError emits one session error event for a caller
 // that has already made the retry or stop decision.
 func TraceReaderSessionError(
-	ctx context.Context,
+	ctx, logValues context.Context,
 	tracer *trace.Topic,
 	readerInfo ReaderInfo,
 	retryDecision string,
@@ -65,6 +66,9 @@ func TraceReaderSessionError(
 ) {
 	if tracer == nil || tracer.OnReaderSessionError == nil || err == nil {
 		return
+	}
+	if logValues != nil {
+		ctx = xcontext.MergeContexts(ctx, logValues)
 	}
 
 	classification := ClassifySessionError(err)

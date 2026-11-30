@@ -546,7 +546,7 @@ func (r *readerReconnector) traceSessionRetry(ctx context.Context, err error) {
 		return
 	}
 
-	topicreadercommon.TraceReaderSessionError(ctx, r.tracer, r.readerInfo, "retry", err)
+	topicreadercommon.TraceReaderSessionError(ctx, r.logContext, r.tracer, r.readerInfo, "retry", err)
 }
 
 func (r *readerReconnector) stopFromLoop(ctx context.Context, reason error) {
@@ -574,7 +574,7 @@ func (r *readerReconnector) reportSessionStop(ctx context.Context, err error) {
 		return
 	}
 
-	topicreadercommon.TraceReaderSessionError(ctx, r.tracer, r.readerInfo, "stop", err)
+	topicreadercommon.TraceReaderSessionError(ctx, r.logContext, r.tracer, r.readerInfo, "stop", err)
 }
 
 func (r *readerReconnector) traceStoredStreamStop(ctx context.Context, err error) {
