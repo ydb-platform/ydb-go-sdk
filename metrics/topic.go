@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"maps"
+	"sync"
 
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 	grpcCodes "google.golang.org/grpc/codes"
@@ -75,11 +76,21 @@ func (c *topicReaderCounters) bind(
 ) (m internalConfig.TopicReaderMetrics) {
 	if details&topicMessageEvents != 0 {
 		messages := func(vec CounterVec) func(string, int) {
+			// Bound per topic for this reader; its selectors bound the topic set.
+			var byTopic sync.Map
+
 			return func(topic string, count int) {
-				if count > 0 {
+				if count <= 0 {
+					return
+				}
+				counter, ok := byTopic.Load(topic)
+				if !ok {
 					values := maps.Clone(labels)
 					values["topic"] = topic
-					addTopicCounter(vec.With(values), count)
+					counter, _ = byTopic.LoadOrStore(topic, vec.With(values))
+				}
+				if counter, ok := counter.(Counter); ok {
+					addTopicCounter(counter, count)
 				}
 			}
 		}

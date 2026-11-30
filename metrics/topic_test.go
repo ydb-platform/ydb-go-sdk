@@ -138,6 +138,18 @@ func TestTopicReceivedBytesBindsOncePerReader(t *testing.T) {
 	require.Equal(t, 1, v.bindings)
 }
 
+func TestTopicMessageCountersBindOncePerTopic(t *testing.T) {
+	details := trace.TopicReaderMessageEvents
+	cfg := newTopicTestConfig(&details)
+	m := topicReaderMetrics(cfg)(internalConfig.TopicReaderLabels{}, false)
+	v := cfg.vectors["custom_ydb_topic_reader_received_messages"]
+	for _, topic := range []string{"/a", "/b", "/a", "/b"} {
+		m.Received(topic, 2)
+	}
+	require.Equal(t, []int64{2, 2, 2, 2}, v.adds)
+	require.Equal(t, 2, v.bindings)
+}
+
 func TestTopicCounterAddCapabilities(t *testing.T) {
 	var floatCounter topicTestFloatCounter
 	addTopicCounter(&floatCounter, 2048)
