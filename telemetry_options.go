@@ -8,7 +8,8 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/telemetry"
 )
 
-// WithMeter directly registers observable gauge callbacks with the backend.
+// WithMeter sets the function readers and listeners use to register observable
+// gauge callbacks with the backend.
 // Nil disables them. Child drivers inherit the registration function.
 // Readers/listeners own their callbacks: close them before closing the driver.
 // The application owns the backend and its collection/export lifecycle.

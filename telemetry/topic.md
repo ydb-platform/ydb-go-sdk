@@ -4,7 +4,8 @@ Topic readers and listeners expose the `ydb.topic.reader.partition_session.count
 observable gauge in `{session}` units.
 
 ```go
-db, err := ydb.Open(ctx, connectionString, ydb.WithMeter(telemetryotel.Meter(otelMeter)))
+adapter := telemetryotel.Meter(otelMeter)
+db, err := ydb.Open(ctx, connectionString, ydb.WithMeter(adapter))
 if err != nil {
     return err
 }
@@ -21,11 +22,11 @@ if err != nil {
 defer reader.Close(ctx)
 ```
 
-The application owns the provider, collection and export. See the
-[OpenTelemetry adapter example](../examples/telemetryotel/otel.go).
+The application owns the provider, collection and export.
 Different resources can observe the same attribute set, and the backend must
-sum their observations within one collection. The example adapter shares
-registrations across adapters wrapping the same OpenTelemetry SDK meter.
+sum their observations within one collection. Pass the same
+[OpenTelemetry adapter](../examples/telemetryotel/README.md) to every driver
+whose observations must be summed, even when they use the same OpenTelemetry meter.
 
 | Attribute | Value |
 | --- | --- |
@@ -35,12 +36,12 @@ registrations across adapters wrapping the same OpenTelemetry SDK meter.
 | `endpoint` | Configured endpoint authority. |
 | `database` | Normalized database path. |
 
-The gauge counts SDK-owned sessions on the current stream from admission until
-the SDK closes the session locally. On a graceful stop the session is closed
-right before the SDK sends the stop response; a listener first waits for the
-handler to confirm the stop and flushes pending commits. Forced stops retire
-sessions immediately. Selected
-topics with no active sessions report zero until the resource closes.
+The gauge counts SDK-owned sessions from admission until the SDK closes or
+removes them locally or their stream is retired. On a graceful stop, a pull
+reader closes the session before sending the stop response; a listener waits
+for the handler to confirm and flushes pending commits before closing the
+session and queuing the response. Forced stops retire sessions immediately.
+Selected topics with no active sessions report zero until the resource closes.
 
 Close readers and listeners before closing their driver. Close disables new
 observations and schedules unregister without waiting for the backend, so it
