@@ -3,6 +3,7 @@ package topicreadercommon
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -14,9 +15,11 @@ func BenchmarkCommitCumulativeAcknowledgement(b *testing.B) {
 	for _, n := range []rawtopiccommon.Offset{1, 100_000, 500_000} {
 		for _, ack := range []rawtopiccommon.Offset{n, n / 2} {
 			b.Run(fmt.Sprintf("pending=%d/ack=%d", n, ack), func(b *testing.B) {
-				b.StopTimer()
 				tracer := &trace.Topic{OnReaderCommitQueued: func(trace.TopicReaderCommitQueuedInfo) {}}
+				var acknowledging time.Duration
 				b.ReportAllocs()
+				// The timer also covers rebuilding the backlog. Excluding it would let b.N
+				// follow the sub-microsecond ACK, and one run would rebuild the backlog for hours.
 				for range b.N {
 					session := NewPartitionSession(b.Context(), "topic", 1, 1, "stream", 1, 1, 0)
 					session.SetupCommitMetrics(tracer, ReaderInfo{})
@@ -25,12 +28,13 @@ func BenchmarkCommitCumulativeAcknowledgement(b *testing.B) {
 							PartitionSession: session, CommitOffsetStart: i, CommitOffsetEnd: i + 1,
 						})
 					}
-					b.StartTimer()
+					start := time.Now()
 					got := RegisterCommitAcknowledged(session, ack)
-					b.StopTimer()
+					acknowledging += time.Since(start)
 					require.Equal(b, int64(ack), got)
 					session.Close()
 				}
+				reportCommitAcknowledgement(b, acknowledging)
 			})
 		}
 	}
@@ -54,20 +58,21 @@ func BenchmarkCommitMessageTrackerIncrementalAck(b *testing.B) {
 
 func BenchmarkCommitAdversarialPartialAcknowledgement(b *testing.B) {
 	const n rawtopiccommon.Offset = 100_000
+	var acknowledging time.Duration
 	b.ReportAllocs()
 	for range b.N {
-		b.StopTimer()
 		tracker := newCommitMessageTracker(0)
 		tracker.Queue(n+1, n+2)
 		for end := n; end > 0; end-- {
 			tracker.Queue(end-1, end)
 		}
-		b.StartTimer()
+		start := time.Now()
 		got := tracker.Acknowledge(n)
-		b.StopTimer()
+		acknowledging += time.Since(start)
 		require.EqualValues(b, n, got)
 		require.EqualValues(b, 1, tracker.Acknowledge(n+2))
 	}
+	reportCommitAcknowledgement(b, acknowledging)
 }
 
 func BenchmarkCommitTrackerQueue(b *testing.B) {
@@ -100,19 +105,20 @@ func BenchmarkCommitOrderedPartialAcknowledgement(b *testing.B) {
 	for _, survivors := range []rawtopiccommon.Offset{1, 1_000, 250_000} {
 		b.Run(fmt.Sprintf("survivors=%d", survivors), func(b *testing.B) {
 			ack := pending - survivors
+			var acknowledging time.Duration
 			b.ReportAllocs()
 			for range b.N {
-				b.StopTimer()
 				tracker := newCommitMessageTracker(0)
 				for i := range pending {
 					tracker.Queue(i, i+1)
 				}
-				b.StartTimer()
+				start := time.Now()
 				got := tracker.Acknowledge(ack)
-				b.StopTimer()
+				acknowledging += time.Since(start)
 				require.EqualValues(b, ack, got)
 				require.EqualValues(b, survivors, tracker.Acknowledge(pending))
 			}
+			reportCommitAcknowledgement(b, acknowledging)
 		})
 	}
 }
@@ -130,6 +136,11 @@ func BenchmarkCommitOrderedQueueAmortized(b *testing.B) {
 		tracker.Queue(i, i+1)
 		i++
 	}
+}
+
+func reportCommitAcknowledgement(b *testing.B, total time.Duration) {
+	b.Helper()
+	b.ReportMetric(float64(total.Nanoseconds())/float64(b.N), "ack-ns/op")
 }
 
 func newCommitMessageTracker(offset rawtopiccommon.Offset) *commitMessageTracker {
