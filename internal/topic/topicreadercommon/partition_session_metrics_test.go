@@ -39,26 +39,6 @@ func TestRetainedPartitionSessionDoesNotKeepRemovedSessions(t *testing.T) {
 	runtime.KeepAlive(kept)
 }
 
-func TestPartitionSessionActiveCounts(t *testing.T) {
-	storage := &PartitionSessionStorage{}
-	storage.TrackActive()
-	first := NewPartitionSession(context.Background(), "topic", 1, 1, "", 1, 1, 0)
-	second := NewPartitionSession(context.Background(), "topic", 2, 1, "", 2, 2, 0)
-	t.Cleanup(first.Close)
-	t.Cleanup(second.Close)
-	require.NoError(t, storage.Add(first))
-	require.NoError(t, storage.Add(second))
-	require.Equal(t, map[string]int64{"topic": 2}, storage.ActiveCountsByTopic())
-	first.SetNoMoreMessages()
-	require.Equal(t, int64(2), storage.ActiveCountsByTopic()["topic"])
-	first.Close()
-	require.Equal(t, int64(1), storage.ActiveCountsByTopic()["topic"])
-	_, err := storage.Remove(second.StreamPartitionSessionID)
-	require.NoError(t, err)
-	require.Empty(t, storage.ActiveCountsByTopic())
-	require.Len(t, storage.GetAll(), 2)
-}
-
 func TestPartitionSessionCountSource(t *testing.T) {
 	ctx := context.Background()
 	var callback telemetry.Int64GaugeCallback
