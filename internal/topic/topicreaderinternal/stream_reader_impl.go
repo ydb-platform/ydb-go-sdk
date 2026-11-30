@@ -14,6 +14,7 @@ import (
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/credentials"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/background"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicreader"
@@ -46,6 +47,7 @@ type topicStreamReaderImpl struct {
 	topicClient         TopicClient
 	freeBytes           chan int
 	restBufferSizeBytes atomic.Int64
+	stopReported        atomic.Bool
 	sessionController   topicreadercommon.PartitionSessionStorage
 	backgroundWorkers   background.Worker
 
@@ -67,6 +69,7 @@ type topicStreamReaderImpl struct {
 }
 
 type topicStreamReaderConfig struct {
+	Metrics                         config.TopicReaderMetrics
 	CommitterBatchTimeLag           time.Duration
 	CommitterBatchCounterTrigger    int
 	BaseContext                     context.Context //nolint:containedctx
@@ -162,7 +165,7 @@ func newTopicStreamReaderStopped(
 		ctx:                   stopPump,
 		topicClient:           client,
 		freeBytes:             make(chan int, 1),
-		stream:                topicreadercommon.NewSyncedStream(stream),
+		stream:                topicreadercommon.NewSyncedStream(stream, cfg.Metrics.ReceivedBytes),
 		cancel:                cancel,
 		batcher:               newBatcher(),
 		readConnectionID:      "preinitID-" + readerConnectionID.String(),
@@ -821,9 +824,13 @@ func (r *topicStreamReaderImpl) onReadResponse(msg *rawtopicreader.ReadResponse)
 		return err2
 	}
 
-	for i := range batches {
-		if err := r.batcher.PushBatches(batches[i]); err != nil {
+	for _, batch := range batches {
+		topic, count := topicreadercommon.BatchMetricSnapshot(batch, r.cfg.Metrics.Received)
+		if err := r.batcher.PushBatches(batch); err != nil {
 			return err
+		}
+		if count > 0 {
+			r.cfg.Metrics.Received(topic, count)
 		}
 	}
 

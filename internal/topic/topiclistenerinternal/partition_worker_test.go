@@ -24,6 +24,43 @@ import (
 
 //go:generate mockgen -source partition_worker.go -destination partition_worker_mock_test.go --typed -package topiclistenerinternal -write_package_comment=false
 
+func TestListenerMessageCounters(t *testing.T) {
+	session := createTestPartitionSession()
+	handler := NewMockEventHandler(gomock.NewController(t))
+	worker := NewPartitionWorker(session.StreamPartitionSessionID, session, newMockMessageSender(), handler,
+		nil, &trace.Topic{}, "listener")
+	var counts []string
+	worker.metrics.Received = func(topic string, n int) {
+		require.Equal(t, session.Topic, topic)
+		require.Equal(t, 1, n)
+		counts = append(counts, "received")
+	}
+	worker.metrics.Delivered = func(topic string, n int) {
+		require.Equal(t, session.Topic, topic)
+		require.Equal(t, 1, n)
+		counts = append(counts, "delivered")
+	}
+	handlerErr := errors.New("handler failed")
+	handler.EXPECT().OnReadMessages(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(context.Context, *PublicReadMessages) error {
+			counts = append(counts, "handler")
+
+			return handlerErr
+		},
+	)
+	batch := createTestBatch(t, session)
+	for _, status := range []rawydb.StatusCode{rawydb.StatusInternalError, rawydb.StatusSuccess} {
+		worker.AddMessagesBatch(rawtopiccommon.ServerMessageMetadata{Status: status}, batch)
+		msg, ok, err := worker.messageQueue.Receive(t.Context())
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Error(t, worker.processUnifiedMessage(t.Context(), msg))
+	}
+	worker.messageQueue.Close()
+	worker.AddMessagesBatch(rawtopiccommon.ServerMessageMetadata{Status: rawydb.StatusSuccess}, batch)
+	require.Equal(t, []string{"received", "received", "delivered", "handler"}, counts)
+}
+
 // Test Synchronization Helpers - These replace time.Sleep with simple channel coordination
 
 // syncMessageSender extends mockMessageSender with synchronization capabilities

@@ -3,6 +3,7 @@ package metrics
 import (
 	"github.com/ydb-platform/ydb-go-sdk/v3"
 	configPkg "github.com/ydb-platform/ydb-go-sdk/v3/config"
+	internalConfig "github.com/ydb-platform/ydb-go-sdk/v3/internal/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/observability"
 )
 
@@ -11,9 +12,11 @@ func WithTraces(config Config) ydb.Option {
 		return nil
 	}
 	config = config.WithSystem("ydb")
+	topicMetrics := topicReaderMetrics(config)
 
 	return ydb.MergeOptions(
 		ydb.With(configPkg.WithBuildInfo(observability.MetricsChainName, observability.MetricsChainVersion)),
+		ydb.With(func(c *configPkg.Config) { internalConfig.AddTopicReaderMetrics(&c.Common, topicMetrics) }),
 		ydb.WithTraceDriver(driver(config)),
 		ydb.WithTraceTable(table(config)),
 		ydb.WithTraceQuery(query(config)),

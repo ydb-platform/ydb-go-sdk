@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicreadercommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
@@ -17,6 +18,8 @@ type StreamListenerConfig struct {
 	Decoders               *topicreadercommon.MultiDecoder
 	Selectors              []*topicreadercommon.PublicReadSelector
 	Consumer               string
+	ReaderName             string
+	Metrics                config.TopicReaderMetrics
 	ConnectWithoutConsumer bool
 	Tracer                 *trace.Topic
 

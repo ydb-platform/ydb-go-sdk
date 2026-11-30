@@ -7,6 +7,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestDisabledBatchMetricSnapshot(t *testing.T) {
+	batch := &PublicBatch{Messages: []*PublicMessage{{}}}
+	allocs := testing.AllocsPerRun(10, func() {
+		if topic, count := BatchMetricSnapshot(batch, nil); topic != "" || count != 0 {
+			t.Fatal("disabled counter inspected a batch")
+		}
+	})
+	require.Zero(t, allocs)
+}
+
 func TestBatch_New(t *testing.T) {
 	t.Run("OK", func(t *testing.T) {
 		session := &PartitionSession{}

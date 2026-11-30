@@ -16,6 +16,36 @@ import (
 	xtest "github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 )
 
+func TestReaderCountsSuccessfulDeliveries(t *testing.T) {
+	base := NewMockbatchedStreamReader(gomock.NewController(t))
+	var counts []int
+	reader := Reader{reader: base, delivered: func(topic string, n int) {
+		require.Equal(t, "orders", topic)
+		counts = append(counts, n)
+	}}
+	session := newTestPartitionSessionReaderID(1, 1)
+	session.Topic = "orders"
+	one := mustNewBatch(session, []*topicreadercommon.PublicMessage{{}})
+	two := mustNewBatch(session, []*topicreadercommon.PublicMessage{{}, {}})
+	expired := newTestPartitionSessionReaderID(1, 2)
+	expired.Close()
+	base.EXPECT().ReadMessageBatch(gomock.Any(), gomock.Any()).
+		Return(mustNewBatch(expired, []*topicreadercommon.PublicMessage{{}}), nil)
+	base.EXPECT().ReadMessageBatch(gomock.Any(), gomock.Any()).Return(one, nil)
+	_, err := reader.ReadMessage(t.Context())
+	require.NoError(t, err)
+	base.EXPECT().ReadMessageBatch(gomock.Any(), gomock.Any()).Return(two, nil)
+	_, err = reader.ReadMessageBatch(t.Context())
+	require.NoError(t, err)
+	base.EXPECT().PopMessagesBatchTx(gomock.Any(), nil, gomock.Any()).Return(two, nil)
+	_, err = reader.PopBatchTx(t.Context(), nil)
+	require.NoError(t, err)
+	base.EXPECT().PopMessagesBatchTx(gomock.Any(), nil, gomock.Any()).Return(nil, context.Canceled)
+	_, err = reader.PopBatchTx(t.Context(), nil)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, []int{1, 2, 2}, counts)
+}
+
 func TestReader_Close(t *testing.T) {
 	xtest.TestManyTimes(t, func(t testing.TB) {
 		mc := gomock.NewController(t)

@@ -38,6 +38,7 @@ type Reader struct {
 	defaultBatchConfig ReadMessageBatchOptions
 	tracer             *trace.Topic
 	readerID           int64
+	delivered          func(topic string, count int)
 }
 
 func (r *Reader) TopicOnReaderStart(consumer string, err error) {
@@ -74,6 +75,7 @@ func (count readExplicitMessagesCount) Apply(options ReadMessageBatchOptions) Re
 func NewReader(
 	client TopicClient,
 	connector TopicSteamReaderConnect,
+	metrics config.TopicReaderMetricsConfig,
 	consumer string,
 	readSelectors []topicreadercommon.PublicReadSelector,
 	opts ...PublicReaderOption,
@@ -87,6 +89,7 @@ func NewReader(
 		))
 	}
 
+	cfg.Metrics = metrics.Bind(cfg.Consumer, cfg.ReaderName, false)
 	readerID := topicreadercommon.NextReaderID()
 
 	readerConnector := func(ctx context.Context) (batchedStreamReader, error) {
@@ -105,6 +108,7 @@ func NewReader(
 		cfg.OperationTimeout(),
 		cfg.RetrySettings,
 		cfg.Trace,
+		cfg.Metrics.SessionError,
 	)
 
 	res := Reader{
@@ -112,6 +116,7 @@ func NewReader(
 		defaultBatchConfig: cfg.DefaultBatchConfig,
 		tracer:             cfg.Trace,
 		readerID:           readerID,
+		delivered:          cfg.Metrics.Delivered,
 	}
 
 	return res, nil
@@ -148,7 +153,12 @@ func (r *Reader) PopBatchTx(
 ) (*topicreadercommon.PublicBatch, error) {
 	batchOptions := r.getBatchOptions(opts)
 
-	return r.reader.PopMessagesBatchTx(ctx, tx, batchOptions)
+	batch, err := r.reader.PopMessagesBatchTx(ctx, tx, batchOptions)
+	if err == nil {
+		r.recordDelivery(batch)
+	}
+
+	return batch, err
 }
 
 // ReadMessage read exactly one message
@@ -185,8 +195,16 @@ func (r *Reader) ReadMessageBatch(
 		// if batch context is canceled - do not return it to client
 		// and read next batch
 		if batch.Context().Err() == nil {
+			r.recordDelivery(batch)
+
 			return batch, nil
 		}
+	}
+}
+
+func (r *Reader) recordDelivery(batch *topicreadercommon.PublicBatch) {
+	if r.delivered != nil && !topicreadercommon.BatchIsEmpty(batch) {
+		r.delivered(batch.Topic(), len(batch.Messages))
 	}
 }
 
@@ -259,6 +277,7 @@ type ReaderConfig struct {
 	config.Common
 	topicStreamReaderConfig
 
+	ReaderName         string
 	RetrySettings      topic.RetrySettings
 	DefaultBatchConfig ReadMessageBatchOptions
 }

@@ -633,6 +633,7 @@ func (d *Driver) connect(ctx context.Context) error {
 				[]topicoptions.TopicOption{
 					topicoptions.WithOperationTimeout(d.config.OperationTimeout()),
 					topicoptions.WithOperationCancelAfter(d.config.OperationCancelAfter()),
+					internalTopic.WithReaderMetrics(&d.config.Common, d.Endpoint(), d.Name()),
 					internalTopic.WithGrpcMessageSize(d.config.GrpcMaxMessageSize()),
 				},
 				d.topicOptions...,

@@ -157,13 +157,14 @@ func (lr *TopicListenerReconnector) retryConnect(ctx context.Context, reason err
 	firstAttempt := true
 	retryOptions := append(slices.Clip(lr.streamConfig.retryOptions), retry.WithIdempotent(true))
 
-	return retry.RetryWithResult(ctx, func(ctx context.Context) (*streamListener, error) {
+	stream, err := retry.RetryWithResult(ctx, func(ctx context.Context) (*streamListener, error) {
 		if firstAttempt {
 			firstAttempt = false
 
 			return nil, lr.asRetryError(reason)
 		}
 
+		lr.countSessionError(ctx, true, reason)
 		sl, err := lr.connectStream(ctx)
 		if err == nil {
 			return sl, nil
@@ -172,6 +173,19 @@ func (lr *TopicListenerReconnector) retryConnect(ctx context.Context, reason err
 
 		return nil, lr.asRetryError(reason)
 	}, retryOptions...)
+	if err != nil {
+		lr.countSessionError(ctx, false, reason)
+	}
+
+	return stream, err
+}
+
+func (lr *TopicListenerReconnector) countSessionError(ctx context.Context, retry bool, reason error) {
+	count := lr.streamConfig.Metrics.SessionError
+	if count != nil && reason != nil && ctx.Err() == nil &&
+		!xerrors.Is(reason, ErrUserCloseTopic, errTopicListenerClosed, errPartitionQueueClosed) {
+		count(retry, reason)
+	}
 }
 
 // asRetryError adapts the topic retry policy to the standard retryer. Transport
