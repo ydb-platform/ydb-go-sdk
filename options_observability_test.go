@@ -13,7 +13,7 @@ import (
 )
 
 func TestWithObservabilityBuildInfoChains(t *testing.T) {
-	require.Equal(t, "0.3.0", observability.MetricsChainVersion)
+	require.Equal(t, "0.4.0", observability.MetricsChainVersion)
 
 	for _, tt := range []struct {
 		name              string

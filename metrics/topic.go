@@ -14,45 +14,28 @@ import (
 
 const (
 	topicMessageEvents = trace.TopicReaderMessageEvents | trace.TopicListenerStreamEvents
-	topicErrorEvents   = trace.TopicReaderStreamEvents | trace.TopicListenerStreamEvents
+	topicStreamEvents  = trace.TopicReaderStreamEvents | trace.TopicListenerStreamEvents
 	consumerLabel      = "consumer"
 	databaseLabel      = "database"
+	topicReaderPrefix  = "ydb.topic.reader."
+	messageUnit        = "{message}"
+	byteUnit           = "By"
 )
 
-type topicReaderCounters struct {
-	received, delivered, bytes, sessionErrors CounterVec
+type topicReaderVectors struct {
+	received, delivered, bytes, sessionErrors, queued, acknowledged CounterVec
+	bufferMessages, creditBalance                                   GaugeVec
+	counters, gauges                                                topicLabelFormat
 }
 
 func topicReaderMetrics(config Config) internalConfig.TopicReaderMetricsFactory {
 	reader := config.WithSystem("topic").WithSystem("reader")
-	details := reader.Details() & (topicMessageEvents | topicErrorEvents)
+	details := reader.Details() & (topicMessageEvents | topicStreamEvents)
 	if details == 0 {
 		return nil
 	}
 
-	registry, descriptors := reader.(RegistryWithDescriptors)
-	readerName, errorType := "reader_name", "error_type"
-	if descriptors {
-		readerName, errorType = "reader.name", "error.type"
-	}
-	counter := func(scope, name, unit string, labels ...string) CounterVec {
-		if descriptors {
-			return registry.CounterVecWithDescriptor("ydb.topic.reader."+scope+"."+name, unit, labels...)
-		}
-
-		return reader.WithSystem(scope).CounterVec(name, labels...)
-	}
-	var c topicReaderCounters
-	if details&topicMessageEvents != 0 {
-		labels := []string{endpointLabel, databaseLabel, "topic", consumerLabel, readerName}
-		c.received = counter("received", "messages", "{message}", labels...)
-		c.delivered = counter("delivered", "messages", "{message}", labels...)
-		c.bytes = counter("received", "bytes", "By", endpointLabel, databaseLabel, consumerLabel, readerName)
-	}
-	if details&topicErrorEvents != 0 {
-		c.sessionErrors = counter("session", "errors", "{error}", endpointLabel, databaseLabel, consumerLabel,
-			readerName, "retry_decision", "status_code", errorType)
-	}
+	v := newTopicReaderVectors(reader, details)
 
 	return func(info internalConfig.TopicReaderLabels, listener bool) internalConfig.TopicReaderMetrics {
 		kind := trace.TopicReaderEvents
@@ -62,48 +45,96 @@ func topicReaderMetrics(config Config) internalConfig.TopicReaderMetricsFactory 
 		if details&kind == 0 {
 			return internalConfig.TopicReaderMetrics{}
 		}
-		labels := map[string]string{endpointLabel: info.Endpoint, databaseLabel: info.Database, readerName: info.ReaderName}
-		if info.Consumer != "" || !descriptors {
-			labels[consumerLabel] = info.Consumer
-		}
 
-		return c.bind(labels, errorType, details&kind)
+		return v.bind(info, details&kind)
 	}
 }
 
-func (c *topicReaderCounters) bind(
-	labels map[string]string, errorType string, details trace.Details,
-) (m internalConfig.TopicReaderMetrics) {
-	if details&topicMessageEvents != 0 {
-		messages := func(vec CounterVec) func(string, int) {
-			// Bound per topic for this reader; its selectors bound the topic set.
-			var byTopic sync.Map
-
-			return func(topic string, count int) {
-				if count <= 0 {
-					return
-				}
-				counter, ok := byTopic.Load(topic)
-				if !ok {
-					values := maps.Clone(labels)
-					values["topic"] = topic
-					counter, _ = byTopic.LoadOrStore(topic, vec.With(values))
-				}
-				if counter, ok := counter.(Counter); ok {
-					addTopicCounter(counter, count)
-				}
-			}
+func newTopicReaderVectors(reader Config, details trace.Details) (v topicReaderVectors) {
+	registry, descriptors := reader.(RegistryWithDescriptors)
+	v.counters = topicLabels(descriptors)
+	counter := func(scope, name, unit string, labels ...string) CounterVec {
+		if descriptors {
+			return registry.CounterVecWithDescriptor(topicReaderPrefix+scope+"."+name, unit, labels...)
 		}
-		m.Received = messages(c.received)
-		m.Delivered = messages(c.delivered)
-		bytesCounter := c.bytes.With(maps.Clone(labels))
+
+		return reader.WithSystem(scope).CounterVec(name, labels...)
+	}
+	messages := []string{endpointLabel, databaseLabel, "topic", consumerLabel, v.counters.readerName}
+	if details&topicMessageEvents != 0 {
+		v.received = counter("received", "messages", messageUnit, messages...)
+		v.delivered = counter("delivered", "messages", messageUnit, messages...)
+		v.bytes = counter("received", "bytes", byteUnit, v.counters.streamNames()...)
+		v.registerGauges(reader)
+	}
+	if details&topicStreamEvents != 0 {
+		v.queued = counter("commit", "queued", messageUnit, messages...)
+		v.acknowledged = counter("commit", "acknowledged", messageUnit, messages...)
+		v.sessionErrors = counter("session", "errors", "{error}",
+			append(v.counters.streamNames(), "retry_decision", "status_code", v.counters.errorType)...)
+	}
+
+	return v
+}
+
+func (v *topicReaderVectors) registerGauges(reader Config) {
+	registry, descriptors := reader.(RegistryWithGaugeDescriptors)
+	v.gauges = topicLabels(descriptors)
+	names := v.gauges.streamNames()
+	if descriptors {
+		v.bufferMessages = registry.GaugeVecWithDescriptor(topicReaderPrefix+"local_buffer.messages", messageUnit, names...)
+		v.creditBalance = registry.GaugeVecWithDescriptor(topicReaderPrefix+"credit_balance_bytes", byteUnit, names...)
+
+		return
+	}
+	v.bufferMessages = reader.WithSystem("local_buffer").GaugeVec("messages", names...)
+	v.creditBalance = reader.GaugeVec("credit_balance_bytes", names...)
+}
+
+type topicLabelFormat struct {
+	readerName, errorType string
+	optionalConsumer      bool
+}
+
+func topicLabels(descriptors bool) topicLabelFormat {
+	if descriptors {
+		return topicLabelFormat{readerName: "reader.name", errorType: "error.type", optionalConsumer: true}
+	}
+
+	return topicLabelFormat{readerName: "reader_name", errorType: "error_type"}
+}
+
+func (f topicLabelFormat) streamNames() []string {
+	return []string{endpointLabel, databaseLabel, consumerLabel, f.readerName}
+}
+
+func (f topicLabelFormat) values(info internalConfig.TopicReaderLabels) map[string]string {
+	labels := map[string]string{endpointLabel: info.Endpoint, databaseLabel: info.Database, f.readerName: info.ReaderName}
+	if info.Consumer != "" || !f.optionalConsumer {
+		labels[consumerLabel] = info.Consumer
+	}
+
+	return labels
+}
+
+func (v *topicReaderVectors) bind(
+	info internalConfig.TopicReaderLabels, details trace.Details,
+) (m internalConfig.TopicReaderMetrics) {
+	labels := v.counters.values(info)
+	if details&topicMessageEvents != 0 {
+		m.Received = bindTopicMessages(v.received, labels)
+		m.Delivered = bindTopicMessages(v.delivered, labels)
+		bytesCounter := v.bytes.With(maps.Clone(labels))
 		m.ReceivedBytes = func(count int) {
 			if count > 0 {
-				addTopicCounter(bytesCounter, count)
+				addTopicCounter(bytesCounter, int64(count))
 			}
 		}
+		m.BufferMessages = bindTopicGauge(v.bufferMessages.With(v.gauges.values(info)))
+		m.CreditBalance = bindTopicGauge(v.creditBalance.With(v.gauges.values(info)))
 	}
-	if details&topicErrorEvents != 0 {
+	if details&topicStreamEvents != 0 {
+		m.BindCommit = v.bindCommits(labels)
 		m.SessionError = func(retry bool, err error) {
 			if err == nil {
 				return
@@ -113,20 +144,88 @@ func (c *topicReaderCounters) bind(
 			if retry {
 				values["retry_decision"] = "retry"
 			}
-			values["status_code"], values[errorType] = topicErrorLabels(err)
-			c.sessionErrors.With(values).Inc()
+			values["status_code"], values[v.counters.errorType] = topicErrorLabels(err)
+			v.sessionErrors.With(values).Inc()
 		}
 	}
 
 	return m
 }
 
-func addTopicCounter(counter Counter, count int) {
+func bindTopicMessages(vec CounterVec, labels map[string]string) func(string, int) {
+	// Bound per topic for this reader; its selectors bound the topic set.
+	var byTopic sync.Map
+
+	return func(topic string, count int) {
+		if count <= 0 {
+			return
+		}
+		counter, ok := byTopic.Load(topic)
+		if !ok {
+			values := maps.Clone(labels)
+			values["topic"] = topic
+			counter, _ = byTopic.LoadOrStore(topic, vec.With(values))
+		}
+		if counter, ok := counter.(Counter); ok {
+			addTopicCounter(counter, int64(count))
+		}
+	}
+}
+
+func (v *topicReaderVectors) bindCommits(labels map[string]string) func(string) internalConfig.TopicCommitMetrics {
+	var mu sync.Mutex
+	byTopic := make(map[string]internalConfig.TopicCommitMetrics)
+
+	return func(topic string) internalConfig.TopicCommitMetrics {
+		mu.Lock()
+		defer mu.Unlock()
+		if pair, ok := byTopic[topic]; ok {
+			return pair
+		}
+		values := maps.Clone(labels)
+		values["topic"] = topic
+		pair := internalConfig.TopicCommitMetrics{
+			Queued:       bindCommitCounter(v.queued.With(maps.Clone(values))),
+			Acknowledged: bindCommitCounter(v.acknowledged.With(values)),
+		}
+		byTopic[topic] = pair
+
+		return pair
+	}
+}
+
+func bindCommitCounter(counter Counter) func(int64) {
+	var add func(int64)
 	switch counter := counter.(type) {
 	case interface{ Add(delta int64) }:
-		counter.Add(int64(count))
+		add = counter.Add
+	case interface{ Add(delta float64) }:
+		add = func(n int64) { counter.Add(float64(n)) }
+	default:
+		return nil
+	}
+
+	return func(count int64) {
+		if count > 0 {
+			add(count)
+		}
+	}
+}
+
+func addTopicCounter(counter Counter, count int64) {
+	switch counter := counter.(type) {
+	case interface{ Add(delta int64) }:
+		counter.Add(count)
 	case interface{ Add(delta float64) }:
 		counter.Add(float64(count))
+	}
+}
+
+func bindTopicGauge(gauge Gauge) func(int64) {
+	return func(delta int64) {
+		if delta != 0 {
+			gauge.Add(float64(delta))
+		}
 	}
 }
 

@@ -9,10 +9,16 @@ type TopicReaderLabels struct {
 	Endpoint, Database, Consumer, ReaderName string
 }
 
+type TopicCommitMetrics struct {
+	Queued, Acknowledged func(count int64)
+}
+
 type TopicReaderMetrics struct {
-	Received, Delivered func(topic string, count int)
-	ReceivedBytes       func(count int)
-	SessionError        func(retry bool, err error)
+	Received, Delivered           func(topic string, count int)
+	ReceivedBytes                 func(count int)
+	SessionError                  func(retry bool, err error)
+	BindCommit                    func(topic string) TopicCommitMetrics
+	BufferMessages, CreditBalance func(delta int64)
 }
 
 type TopicReaderMetricsFactory func(labels TopicReaderLabels, listener bool) TopicReaderMetrics
@@ -37,16 +43,34 @@ func chainMetric[A, B any](a, b func(A, B)) func(A, B) {
 	}
 }
 
-func chainBytes(a, b func(int)) func(int) {
+func chainValue[T any](a, b func(T)) func(T) {
 	switch {
 	case a == nil:
 		return b
 	case b == nil:
 		return a
 	default:
-		return func(n int) {
+		return func(n T) {
 			a(n)
 			b(n)
+		}
+	}
+}
+
+func chainCommit(a, b func(string) TopicCommitMetrics) func(string) TopicCommitMetrics {
+	switch {
+	case a == nil:
+		return b
+	case b == nil:
+		return a
+	default:
+		return func(topic string) TopicCommitMetrics {
+			first, next := a(topic), b(topic)
+
+			return TopicCommitMetrics{
+				Queued:       chainValue(first.Queued, next.Queued),
+				Acknowledged: chainValue(first.Acknowledged, next.Acknowledged),
+			}
 		}
 	}
 }
@@ -80,8 +104,11 @@ func (c TopicReaderMetricsConfig) Bind(consumer, readerName string, listener boo
 		next := f(labels, listener)
 		m.Received = chainMetric(m.Received, next.Received)
 		m.Delivered = chainMetric(m.Delivered, next.Delivered)
-		m.ReceivedBytes = chainBytes(m.ReceivedBytes, next.ReceivedBytes)
+		m.ReceivedBytes = chainValue(m.ReceivedBytes, next.ReceivedBytes)
 		m.SessionError = chainMetric(m.SessionError, next.SessionError)
+		m.BindCommit = chainCommit(m.BindCommit, next.BindCommit)
+		m.BufferMessages = chainValue(m.BufferMessages, next.BufferMessages)
+		m.CreditBalance = chainValue(m.CreditBalance, next.CreditBalance)
 	}
 
 	return m

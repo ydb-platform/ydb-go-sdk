@@ -47,6 +47,8 @@ type topicStreamReaderImpl struct {
 	topicClient         TopicClient
 	freeBytes           chan int
 	restBufferSizeBytes atomic.Int64
+	bufferMessages      *topicreadercommon.StreamGauge
+	creditBalance       *topicreadercommon.StreamGauge
 	stopReported        atomic.Bool
 	sessionController   topicreadercommon.PartitionSessionStorage
 	backgroundWorkers   background.Worker
@@ -129,13 +131,14 @@ func newTopicStreamReader(
 	stream topicreadercommon.RawTopicReaderStream,
 	cfg topicStreamReaderConfig, //nolint:gocritic
 ) (_ *topicStreamReaderImpl, err error) {
+	reader := newTopicStreamReaderStopped(client, readerID, stream, cfg)
 	defer func() {
 		if err != nil {
+			reader.creditBalance.Close()
 			_ = stream.CloseSend()
 		}
 	}()
 
-	reader := newTopicStreamReaderStopped(client, readerID, stream, cfg)
 	if err = reader.initSession(); err != nil {
 		return nil, err
 	}
@@ -160,12 +163,15 @@ func newTopicStreamReaderStopped(
 		readerConnectionID = big.NewInt(-1)
 	}
 
+	creditBalance := topicreadercommon.NewStreamGauge(cfg.Metrics.CreditBalance)
 	res := &topicStreamReaderImpl{
 		cfg:                   cfg,
 		ctx:                   stopPump,
 		topicClient:           client,
 		freeBytes:             make(chan int, 1),
-		stream:                topicreadercommon.NewSyncedStream(stream, cfg.Metrics.ReceivedBytes),
+		stream:                topicreadercommon.NewSyncedStream(stream, cfg.Metrics.ReceivedBytes, creditBalance),
+		creditBalance:         creditBalance,
+		bufferMessages:        topicreadercommon.NewStreamGauge(cfg.Metrics.BufferMessages),
 		cancel:                cancel,
 		batcher:               newBatcher(),
 		readConnectionID:      "preinitID-" + readerConnectionID.String(),
@@ -176,6 +182,7 @@ func newTopicStreamReaderStopped(
 	res.backgroundWorkers = *background.NewWorker(stopPump, "topic-reader-stream-background")
 
 	res.committer = topicreadercommon.NewCommitterStopped(cfg.Trace, labeledContext, cfg.CommitMode, res.send)
+	res.committer.SetMetrics(&res.cfg.Metrics, &res.sessionController)
 	res.committer.BufferTimeLagTrigger = cfg.CommitterBatchTimeLag
 	res.committer.BufferCountTrigger = cfg.CommitterBatchCounterTrigger
 	res.freeBytes <- cfg.BufferSizeProtoBytes
@@ -397,6 +404,8 @@ func (r *topicStreamReaderImpl) consumeMessagesUntilBatch(
 
 		switch {
 		case item.IsBatch():
+			r.bufferMessages.Add(-int64(len(item.Batch.Messages)))
+
 			return item.Batch, nil
 		case item.IsRawMessage():
 			r.sendRawMessageToChannelUnblocked(item.RawMessage)
@@ -610,8 +619,9 @@ func (r *topicStreamReaderImpl) startBackgroundWorkers() error {
 
 	r.committer.Start()
 
-	r.backgroundWorkers.Start("readMessagesLoop", r.readMessagesLoop)
+	// Register the worker that finalizes the gauges before the receiver can close the stream.
 	r.backgroundWorkers.Start("dataRequestLoop", r.dataRequestLoop)
+	r.backgroundWorkers.Start("readMessagesLoop", r.readMessagesLoop)
 	r.backgroundWorkers.Start("updateTokenLoop", r.updateTokenLoop)
 
 	r.backgroundWorkers.Start("consumeRawMessageFromBuffer", r.consumeRawMessageFromBuffer)
@@ -678,6 +688,7 @@ func (r *topicStreamReaderImpl) getRestBufferBytes() int {
 func (r *topicStreamReaderImpl) readMessagesLoop(ctx context.Context) {
 	ctx, cancel := xcontext.WithCancel(ctx)
 	defer cancel()
+	defer r.committer.ReleasePendingCommits()
 
 	for {
 		serverMessage, err := r.stream.Recv()
@@ -743,6 +754,10 @@ func (r *topicStreamReaderImpl) readMessagesLoop(ctx context.Context) {
 }
 
 func (r *topicStreamReaderImpl) dataRequestLoop(ctx context.Context) {
+	// This worker can publish the final zero outside the committer flush lock
+	// and the reconnector's closeOnce, either of which can initiate shutdown.
+	defer r.creditBalance.Close()
+	defer r.bufferMessages.Close()
 	if r.ctx.Err() != nil {
 		return
 	}
@@ -826,7 +841,12 @@ func (r *topicStreamReaderImpl) onReadResponse(msg *rawtopicreader.ReadResponse)
 
 	for _, batch := range batches {
 		topic, count := topicreadercommon.BatchMetricSnapshot(batch, r.cfg.Metrics.Received)
+		// Once PushBatches succeeds, a consumer can mutate the public batch.
+		buffered := int64(len(batch.Messages))
+		r.bufferMessages.Add(buffered)
 		if err := r.batcher.PushBatches(batch); err != nil {
+			r.bufferMessages.Add(-buffered)
+
 			return err
 		}
 		if count > 0 {
@@ -844,19 +864,28 @@ func (r *topicStreamReaderImpl) CloseWithError(ctx context.Context, reason error
 		onDone(closeErr)
 	}()
 
-	isFirstClose := false
+	var isFirstClose, started bool
 	r.m.WithLock(func() {
 		if r.closed {
 			return
 		}
 		isFirstClose = true
+		started = r.started
 		r.closed = true
 
 		r.err = reason
+		r.bufferMessages.Retire()
+		r.creditBalance.Retire()
 		r.cancel()
 	})
 	if !isFirstClose {
 		return nil
+	}
+	if !started {
+		// No stream workers exist to finish a stream closed during init.
+		r.committer.ReleasePendingCommits()
+		r.bufferMessages.Close()
+		r.creditBalance.Close()
 	}
 
 	closeErr = r.committer.Close(ctx, reason)
@@ -888,7 +917,7 @@ func (r *topicStreamReaderImpl) onCommitResponse(msg *rawtopicreader.CommitOffse
 		if err != nil {
 			return fmt.Errorf("ydb: can't found session on commit response: %w", err)
 		}
-		partition.SetCommittedOffsetForward(commit.CommittedOffset)
+		r.committer.Acknowledge(partition, commit.CommittedOffset)
 
 		logCtx := r.cfg.BaseContext
 		gtrace.TopicOnReaderCommittedNotify(
@@ -935,6 +964,7 @@ func (r *topicStreamReaderImpl) onStartPartitionSessionRequest(m *rawtopicreader
 		clientSessionCounter.Add(1),
 		m.CommittedOffset,
 	)
+	session.BindCommitMetrics(r.cfg.Metrics.BindCommit)
 	if err := r.sessionController.Add(session); err != nil {
 		return err
 	}
@@ -1008,7 +1038,7 @@ func (r *topicStreamReaderImpl) onStopPartitionSessionRequest(m *rawtopicreader.
 
 	session.SetNoMoreMessages()
 	if !m.Graceful {
-		session.Close()
+		r.committer.ForceStop(session, m.CommittedOffset)
 	}
 
 	return r.batcher.PushRawMessage(session, m)

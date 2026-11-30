@@ -10,6 +10,7 @@ import (
 	"github.com/jonboulle/clockwork"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/background"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/empty"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicreader"
@@ -55,6 +56,10 @@ type Committer struct {
 	waiters  []commitWaiter
 	commits  CommitRanges
 	requests []*commitRequest
+
+	pending       map[*PartitionSession]*commitRangeNode
+	metrics       *config.TopicReaderMetrics
+	metricsClosed bool
 }
 
 func NewCommitterStopped(
@@ -113,6 +118,7 @@ func (c *Committer) Commit(ctx context.Context, commitRange CommitRange) error {
 
 func (c *Committer) pushCommit(commitRange CommitRange) (commitWaiter, error) {
 	var resErr error
+	var count int64
 	waiter := newCommitWaiter(commitRange.PartitionSession, commitRange.CommitOffsetEnd)
 	c.m.WithLock(func() {
 		if err := c.backgroundWorker.Context().Err(); err != nil {
@@ -122,6 +128,7 @@ func (c *Committer) pushCommit(commitRange CommitRange) (commitWaiter, error) {
 		}
 
 		c.commits.Append(&commitRange)
+		count = c.trackCommitNeedLock(commitRange)
 		if c.mode == CommitModeSync {
 			c.addWaiterNeedLock(waiter)
 		}
@@ -131,25 +138,27 @@ func (c *Committer) pushCommit(commitRange CommitRange) (commitWaiter, error) {
 	case c.commitLoopSignal <- struct{}{}:
 	default:
 	}
+	commitRange.reportQueued(count)
 
 	return waiter, resErr
 }
 
-func (c *Committer) pushRequest(request *commitRequest) {
+func (c *Committer) pushRequest(request *commitRequest) int64 {
 	commitRange := request.commitRange
 	if !c.mode.CommitsEnabled() {
 		request.finishSend(xerrors.WithStackTrace(ErrCommitDisabled))
 
-		return
+		return 0
 	}
 	if c.mode == CommitModeSync && commitRange.PartitionSession != nil &&
 		commitRange.PartitionSession.Context().Err() != nil {
 		request.finishSend(xerrors.WithStackTrace(ErrPublicCommitSessionToExpiredSession))
 
-		return
+		return 0
 	}
 
 	var resErr error
+	var count int64
 	c.m.WithLock(func() {
 		if err := c.backgroundWorker.Context().Err(); err != nil {
 			resErr = err
@@ -159,16 +168,19 @@ func (c *Committer) pushRequest(request *commitRequest) {
 
 		c.commits.Append(&commitRange)
 		c.requests = append(c.requests, request)
+		count = c.trackCommitNeedLock(commitRange)
 	})
 	if resErr != nil {
 		request.finishSend(resErr)
 
-		return
+		return 0
 	}
 	select {
 	case c.commitLoopSignal <- struct{}{}:
 	default:
 	}
+
+	return count
 }
 
 func (c *Committer) pushCommitsLoop(ctx context.Context) {

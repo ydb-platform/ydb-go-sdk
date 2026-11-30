@@ -28,7 +28,10 @@ import (
 )
 
 func TestReceivedMessagesCountOnlyAcceptedBatches(t *testing.T) {
-	e := newTopicReaderTestEnv(t)
+	var bufferDeltas []int64
+	e := newTopicReaderTestEnv(t, func(cfg *topicStreamReaderConfig) {
+		cfg.Metrics.BufferMessages = func(n int64) { bufferDeltas = append(bufferDeltas, n) }
+	})
 	closed := errors.New("close after first batch")
 	var counts []int
 	e.reader.cfg.Metrics.Received = func(topic string, n int) {
@@ -48,6 +51,9 @@ func TestReceivedMessagesCountOnlyAcceptedBatches(t *testing.T) {
 	})
 	require.ErrorIs(t, err, closed)
 	require.Equal(t, []int{2}, counts)
+	require.Equal(t, []int64{2, 1, -1}, bufferDeltas)
+	require.ErrorIs(t, e.reader.CloseWithError(e.ctx, closed), closed)
+	require.Equal(t, []int64{2, 1, -1, -2}, bufferDeltas)
 }
 
 func TestTopicStreamReaderImpl_BufferCounterOnStopPartition(t *testing.T) {
@@ -1206,7 +1212,7 @@ type testStreamResult struct {
 	waitOnly            bool
 }
 
-func newTopicReaderTestEnv(t testing.TB) streamEnv {
+func newTopicReaderTestEnv(t testing.TB, options ...func(*topicStreamReaderConfig)) streamEnv {
 	ctx := xtest.Context(t)
 
 	mc := gomock.NewController(t)
@@ -1219,6 +1225,9 @@ func newTopicReaderTestEnv(t testing.TB) streamEnv {
 	cfg.BaseContext = ctx
 	cfg.BufferSizeProtoBytes = initialBufferSizeBytes
 	cfg.CommitterBatchTimeLag = 0
+	for _, opt := range options {
+		opt(&cfg)
+	}
 
 	topicClientMock := NewMockTopicClient(mc)
 	reader := newTopicStreamReaderStopped(topicClientMock, topicreadercommon.NextReaderID(), stream, cfg)

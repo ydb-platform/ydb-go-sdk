@@ -4,7 +4,6 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
@@ -91,17 +90,23 @@ func TestNewStreamListener_SeedsInitialReadRequest(t *testing.T) {
 	cfg.Consumer = "test-consumer"
 	cfg.Selectors = []*topicreadercommon.PublicReadSelector{{Path: "test-topic"}}
 	cfg.BufferSize = bufferSize
+	var credit atomic.Int64
+	granted := make(chan struct{})
+	cfg.Metrics.CreditBalance = func(d int64) {
+		credit.Add(d)
+		if d > 0 {
+			close(granted)
+		}
+	}
 
 	listener, err := newStreamListener(ctx, client, handler, &cfg, &atomic.Int64{})
 	require.NoError(t, err)
 	require.NotNil(t, listener)
-	defer func() {
-		require.NoError(t, listener.Close(ctx, nil))
-	}()
-
-	require.Eventually(t, func() bool {
-		return grpcStream.readRequestBytes.Load() == bufferSize
-	}, time.Second, 10*time.Millisecond)
+	xtest.WaitChannelClosed(t, granted)
+	require.EqualValues(t, bufferSize, grpcStream.readRequestBytes.Load())
+	require.EqualValues(t, bufferSize, credit.Load())
+	require.NoError(t, listener.Close(ctx, nil))
+	require.Zero(t, credit.Load())
 }
 
 func TestStreamListenerReceiveMessagesLoopIgnoresRecvErrorWhileClosing(t *testing.T) {
