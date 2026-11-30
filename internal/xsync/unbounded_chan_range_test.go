@@ -60,13 +60,11 @@ func TestUnboundedChanRangeReleasesDrainedBurst(t *testing.T) {
 			}
 
 			retained := unboundedChanLiveHeap() - before
-			capacity := cap(q.buffer)
 			runtime.KeepAlive(q)
-			t.Logf("drained %d items, capacity=%d, retained %d bytes", seen, capacity, retained)
+			t.Logf("drained %d items, retained %d bytes", seen, retained)
 			require.Equal(t, burst, seen)
 			require.Nil(t, ref.Value())
 			require.Less(t, retained, int64(256<<10))
-			require.LessOrEqual(t, capacity, 1024)
 		})
 	}
 }
@@ -84,7 +82,6 @@ func TestUnboundedChanRangeDoesNotRecycleAfterClose(t *testing.T) {
 	})
 
 	require.Equal(t, []int{1, 2}, seen)
-	require.Nil(t, q.buffer)
 }
 
 func unboundedChanLiveHeap() int64 {

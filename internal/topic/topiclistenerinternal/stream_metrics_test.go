@@ -236,7 +236,7 @@ func TestStreamListener_CommitMetricsRegisterBeforeSend(t *testing.T) {
 
 		event := NewPublicReadMessages(session.ToPublic(), batch, listener)
 		event.Confirm()
-		request := <-commitSent
+		request := xtest.Receive(t, commitSent, "listener commit request")
 		require.Equal(t, session.StreamPartitionSessionID, request.CommitOffsets[0].PartitionSessionID)
 		require.Equal(t, rawtopiccommon.NewOffset(0), request.CommitOffsets[0].Offsets[0].Start)
 		require.Equal(t, rawtopiccommon.NewOffset(5), request.CommitOffsets[0].Offsets[0].End)

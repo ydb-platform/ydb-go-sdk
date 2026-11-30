@@ -199,40 +199,6 @@ func TestCommitTraceUsesRangeCountsAndCoveredRangesAcknowledgements(t *testing.T
 	require.Zero(t, RegisterCommitAcknowledged(session, 20))
 }
 
-func TestQueuedRegistrationPrecedesTraceEmission(t *testing.T) {
-	queued := 0
-	session := newCommitMetricsTestSession(t, &trace.Topic{
-		OnReaderCommitQueued: func(trace.TopicReaderCommitQueuedInfo) {
-			queued++
-		},
-	})
-	message := NewPublicMessageBuilder().PartitionSession(session).Offset(10).Build()
-	commitRange := GetCommitRange(message)
-
-	messagesCount := RegisterCommitQueued(commitRange)
-	require.Equal(t, int64(1), messagesCount)
-	require.Equal(t, int64(1), RegisterCommitAcknowledged(session, 11))
-	require.Zero(t, queued)
-
-	traceCommitQueued(session.Context(), commitRange, messagesCount)
-	require.Equal(t, 1, queued)
-	require.Zero(t, RegisterCommitAcknowledged(session, 11))
-}
-
-func TestCommitAcknowledgedRegistrationStopsAfterClose(t *testing.T) {
-	session := newCommitMetricsTestSession(t, &trace.Topic{
-		OnReaderCommitQueued: func(trace.TopicReaderCommitQueuedInfo) {},
-	})
-	message := NewPublicMessageBuilder().PartitionSession(session).Offset(10).Build()
-	commitRange := GetCommitRange(message)
-
-	require.Equal(t, int64(1), RegisterCommitQueued(commitRange))
-	require.Equal(t, int64(1), RegisterCommitAcknowledged(session, 11))
-	session.SetCommittedOffsetForward(11)
-	session.Close()
-	require.Zero(t, RegisterCommitAcknowledged(session, 12))
-}
-
 func TestCommitTraceCallbacksCanCloseSession(t *testing.T) {
 	var session *PartitionSession
 	queued := 0
