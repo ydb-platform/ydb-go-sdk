@@ -1,3 +1,5 @@
+* Fixed the type of a NULL `sql.Null[uuid.UUID]` query argument in `database/sql`, which was bound as `Optional<String>` instead of `Optional<Uuid>`
+
 ## v3.158.2
 * Reduced Query Service row-index allocations when `ydb.WithQueryProtoWireDecoding(true)` is enabled
 
