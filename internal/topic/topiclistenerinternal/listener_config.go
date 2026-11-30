@@ -12,6 +12,8 @@ import (
 )
 
 type StreamListenerConfig struct {
+	topicreadercommon.ReaderInfo
+
 	CheckError             topic.PublicCheckErrorRetryFunction
 	BufferSize             int
 	Decoders               *topicreadercommon.MultiDecoder
@@ -19,6 +21,7 @@ type StreamListenerConfig struct {
 	Consumer               string
 	ConnectWithoutConsumer bool
 	Tracer                 *trace.Topic
+	Metrics                topicreadercommon.ReaderMetricsConfig
 
 	retryOptions []retry.Option
 	readerID     int64

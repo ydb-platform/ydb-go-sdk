@@ -44,6 +44,9 @@ jobs:
           name: unit
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+      - name: Run OpenTelemetry example tests
+        working-directory: ./examples
+        run: go test -race ./telemetryotel/...
   integration:
     if: (!contains(github.event.pull_request.labels.*.name, 'no tests') && !contains(github.event.pull_request.labels.*.name, 'no integration tests'))
     concurrency:
