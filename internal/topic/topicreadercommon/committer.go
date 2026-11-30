@@ -132,11 +132,7 @@ func (c *Committer) pushCommit(commitRange CommitRange) (commitWaiter, error) {
 		return waiter, resErr
 	}
 
-	traceCtx := c.backgroundWorker.Context()
-	if commitRange.PartitionSession != nil {
-		traceCtx = commitRange.PartitionSession.Context()
-	}
-	traceCommitQueued(traceCtx, commitRange, messagesCount)
+	traceCommitQueued(commitRange, messagesCount)
 
 	select {
 	case c.commitLoopSignal <- struct{}{}:

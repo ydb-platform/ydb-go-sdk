@@ -223,7 +223,7 @@ func TestStreamListener_CommitMetricsRegisterBeforeSend(t *testing.T) {
 		listener := StreamListener(e)
 		queued, acknowledged, notifications := setupListenerCommitMetrics(t, listener)
 		session := listenerMetricStartPartition(t, e, listener)
-		batch := listenerMetricCommitBatch(t, listener.cfg.Decoders, session)
+		batch := listenerMetricCommitBatch(t, listener.cfg.Decoders, session, 0)
 
 		commitSent := make(chan *rawtopicreader.CommitOffsetRequest, 1)
 		StreamMock(e).EXPECT().Send(gomock.AssignableToTypeOf(&rawtopicreader.CommitOffsetRequest{})).
@@ -252,7 +252,8 @@ func TestStreamListener_CommitMetricsRegisterBeforeSend(t *testing.T) {
 		event.Confirm()
 		listenerMetricNoDelta(t, queued)
 		require.NoError(t, listener.Close(ctx, errors.New("test close")))
-		topicreadercommon.TraceCommitQueued(ctx, topicreadercommon.GetCommitRange(batch))
+		lateBatch := listenerMetricCommitBatch(t, listener.cfg.Decoders, session, 5)
+		NewPublicReadMessages(session.ToPublic(), lateBatch, listener).Confirm()
 		listenerMetricNoDelta(t, queued)
 		listenerMetricNoDelta(t, acknowledged)
 	})
@@ -264,7 +265,7 @@ func TestStreamListener_CommitMetricsRegisterBeforeSend(t *testing.T) {
 		listener := StreamListener(e)
 		queued, acknowledged, notifications := setupListenerCommitMetrics(t, listener)
 		session := listenerMetricStartPartition(t, e, listener)
-		batch := listenerMetricCommitBatch(t, listener.cfg.Decoders, session)
+		batch := listenerMetricCommitBatch(t, listener.cfg.Decoders, session, 0)
 
 		StreamMock(e).EXPECT().Send(gomock.AssignableToTypeOf(&rawtopicreader.CommitOffsetRequest{})).
 			DoAndReturn(func(msg rawtopicreader.ClientMessage) error {
@@ -277,7 +278,9 @@ func TestStreamListener_CommitMetricsRegisterBeforeSend(t *testing.T) {
 		require.Equal(t, int64(5), listenerMetricDelta(t, acknowledged))
 		require.Equal(t, int64(5), listenerMetricDelta(t, notifications))
 		require.NoError(t, listener.Close(ctx, errors.New("test close")))
-		topicreadercommon.TraceCommitQueued(ctx, topicreadercommon.GetCommitRange(batch))
+		lateBatch := listenerMetricCommitBatch(t, listener.cfg.Decoders, session, 5)
+		lateEvent := NewPublicReadMessages(session.ToPublic(), lateBatch, listener)
+		require.ErrorIs(t, lateEvent.ConfirmWithAck(ctx), topicreadercommon.ErrPublicCommitSessionToExpiredSession)
 		listenerMetricNoDelta(t, queued)
 		listenerMetricNoDelta(t, acknowledged)
 	})
@@ -545,6 +548,7 @@ func listenerMetricCommitBatch(
 	t *testing.T,
 	decoders *topicreadercommon.MultiDecoder,
 	session *topicreadercommon.PartitionSession,
+	start rawtopiccommon.Offset,
 ) *topicreadercommon.PublicBatch {
 	t.Helper()
 
@@ -554,8 +558,8 @@ func listenerMetricCommitBatch(
 		rawtopicreader.Batch{
 			Codec: rawtopiccommon.CodecRaw,
 			MessageData: []rawtopicreader.MessageData{
-				{Offset: rawtopiccommon.NewOffset(0), Data: []byte("message"), UncompressedSize: 7},
-				{Offset: rawtopiccommon.NewOffset(4), Data: []byte("message"), UncompressedSize: 7},
+				{Offset: start, Data: []byte("message"), UncompressedSize: 7},
+				{Offset: start + 4, Data: []byte("message"), UncompressedSize: 7},
 			},
 		},
 	)

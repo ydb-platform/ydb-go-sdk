@@ -33,15 +33,7 @@ func (r *commitRequest) start() {
 	r.startOnce.Do(func() {
 		messagesCount = r.committer.pushRequest(r)
 	})
-	if messagesCount == 0 {
-		return
-	}
-
-	traceCtx := r.committer.backgroundWorker.Context()
-	if r.commitRange.PartitionSession != nil {
-		traceCtx = r.commitRange.PartitionSession.Context()
-	}
-	traceCommitQueued(traceCtx, r.commitRange, messagesCount)
+	traceCommitQueued(r.commitRange, messagesCount)
 }
 
 // Confirm queues the commit if needed and returns without waiting for its send

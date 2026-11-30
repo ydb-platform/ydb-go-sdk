@@ -111,7 +111,7 @@ func TestSetupCommitMetricsRequiresQueuedTrace(t *testing.T) {
 			t.Fatal("closed session must not emit queued trace")
 		},
 	}, ReaderInfo{})
-	TraceCommitQueued(closedSession.Context(), CommitRange{PartitionSession: closedSession})
+	traceQueuedCommitForTest(CommitRange{PartitionSession: closedSession})
 	require.Nil(t, closedSession.commitMetrics)
 }
 
@@ -174,9 +174,9 @@ func TestCommitTraceUsesRangeCountsAndCoveredRangesAcknowledgements(t *testing.T
 	second := CommitRange{CommitOffsetStart: 10, CommitOffsetEnd: 16, PartitionSession: session}
 	overlapping := CommitRange{CommitOffsetStart: 14, CommitOffsetEnd: 20, PartitionSession: session}
 
-	TraceCommitQueued(session.Context(), first)
-	TraceCommitQueued(session.Context(), second)
-	TraceCommitQueued(session.Context(), overlapping)
+	traceQueuedCommitForTest(first)
+	traceQueuedCommitForTest(second)
+	traceQueuedCommitForTest(overlapping)
 	require.Len(t, queued, 3)
 	require.Equal(t, int64(6), queued[0].MessagesCount)
 	require.Equal(t, int64(6), queued[1].MessagesCount)
@@ -194,7 +194,7 @@ func TestCommitTraceUsesRangeCountsAndCoveredRangesAcknowledgements(t *testing.T
 	require.Zero(t, RegisterCommitAcknowledged(session, 19))
 	require.Equal(t, int64(6), RegisterCommitAcknowledged(session, 20))
 	session.Close()
-	TraceCommitQueued(session.Context(), first)
+	traceQueuedCommitForTest(first)
 	require.Len(t, queued, 3)
 	require.Zero(t, RegisterCommitAcknowledged(session, 20))
 }
@@ -211,9 +211,9 @@ func TestCommitTraceCallbacksCanCloseSession(t *testing.T) {
 	session = newCommitMetricsTestSession(t, tracer)
 	message := NewPublicMessageBuilder().PartitionSession(session).Offset(10).Build()
 
-	TraceCommitQueued(session.Context(), GetCommitRange(message))
+	traceQueuedCommitForTest(GetCommitRange(message))
 	require.Equal(t, 1, queued)
-	TraceCommitQueued(session.Context(), GetCommitRange(message))
+	traceQueuedCommitForTest(GetCommitRange(message))
 	require.Equal(t, 1, queued)
 }
 
@@ -421,6 +421,10 @@ func TestCommitMessageTrackerConcurrentQueueAcknowledge(t *testing.T) {
 	// Everything up to the watermark is complete: a late duplicate adds nothing.
 	require.Zero(t, tracker.Queue(1, 2))
 	require.Zero(t, tracker.Acknowledge(workers*messagesPerWorker+2))
+}
+
+func traceQueuedCommitForTest(commitRange CommitRange) {
+	traceCommitQueued(commitRange, RegisterCommitQueued(commitRange))
 }
 
 func newCommitMetricsTestSession(t testing.TB, tracer *trace.Topic) *PartitionSession {

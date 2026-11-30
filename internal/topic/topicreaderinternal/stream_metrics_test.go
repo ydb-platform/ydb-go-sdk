@@ -261,7 +261,9 @@ func TestTopicReader_CommitMetricsRegisterBeforeSynchronousAckAndClose(t *testin
 	// Registration happened before the callback closed the session, so the
 	// acknowledgement remains reported even after the session is closed.
 	require.NoError(t, test.reader.Close(context.Background()))
-	topicreadercommon.TraceCommitQueued(test.env.ctx, topicreadercommon.GetCommitRange(test.batch))
+	lateMessage := topicreadercommon.NewPublicMessageBuilder().
+		PartitionSession(test.env.partitionSession).Offset(25).Build()
+	require.ErrorIs(t, test.reader.Commit(test.env.ctx, lateMessage), errReaderClosed)
 	readerMetricNoDelta(t, test.queued)
 	readerMetricNoDelta(t, test.acknowledged)
 }

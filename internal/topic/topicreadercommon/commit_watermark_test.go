@@ -96,7 +96,7 @@ func TestCommitMessageTrackerWideSpans(t *testing.T) {
 	})
 	const width int64 = 1 << 32
 	r := CommitRange{PartitionSession: session, CommitOffsetEnd: 1 << 32}
-	TraceCommitQueued(session.Context(), r)
+	traceQueuedCommitForTest(r)
 	c := NewCommitterStopped(&trace.Topic{}, session.Context(), CommitModeAsync, nil)
 	t.Cleanup(func() { require.NoError(t, c.Close(context.Background(), errors.New("test complete"))) })
 	c.NewCommitRequest(r).Confirm()
@@ -116,7 +116,7 @@ func TestCommitAtWatermarkDoesNotAwaitAnotherMetricAck(t *testing.T) {
 			}}
 			session := newCommitMetricsTestSession(t, tracer)
 			r := CommitRange{PartitionSession: session, CommitOffsetStart: 0, CommitOffsetEnd: 5}
-			TraceCommitQueued(ctx, r)
+			traceQueuedCommitForTest(r)
 			require.Equal(t, int64(5), RegisterCommitAcknowledged(session, 5))
 			session.SetCommittedOffsetForward(5)
 			var sent []rawtopicreader.ClientMessage

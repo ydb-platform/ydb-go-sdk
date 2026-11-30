@@ -1,7 +1,6 @@
 package topicreadercommon
 
 import (
-	"context"
 	"math/rand/v2"
 	"sync"
 
@@ -68,24 +67,14 @@ func RegisterCommitQueued(commitRange CommitRange) int64 {
 	return session.commitMetrics.tracker.Queue(commitRange.CommitOffsetStart, commitRange.CommitOffsetEnd)
 }
 
-// TraceCommitQueued records an accepted commit and emits its queued event.
-// Call RegisterCommitQueued separately when registration must happen while a
-// caller-owned admission lock is held.
-func TraceCommitQueued(ctx context.Context, commitRange CommitRange) {
-	messagesCount := RegisterCommitQueued(commitRange)
-	traceCommitQueued(ctx, commitRange, messagesCount)
-}
-
-func traceCommitQueued(ctx context.Context, commitRange CommitRange, messagesCount int64) {
-	session := commitRange.PartitionSession
-	if session == nil || session.commitMetrics == nil {
-		return
-	}
-
-	metrics := session.commitMetrics
+func traceCommitQueued(commitRange CommitRange, messagesCount int64) {
 	if messagesCount <= 0 {
 		return
 	}
+
+	session := commitRange.PartitionSession
+	ctx := session.Context()
+	metrics := session.commitMetrics
 
 	emit := gtrace.TopicOnReaderCommitQueued
 	if metrics.readerInfo.Listener {
