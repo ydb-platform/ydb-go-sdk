@@ -22,6 +22,7 @@ type StreamListenerConfig struct {
 	Tracer                 *trace.Topic
 
 	retryOptions []retry.Option
+	streamTrace  topicreadercommon.StreamTraceFactory
 	readerID     int64
 }
 

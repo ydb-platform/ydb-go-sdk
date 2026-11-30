@@ -92,6 +92,7 @@ func NewReader(
 	if cfg.ReaderInfo.ReaderName == "" {
 		cfg.ReaderInfo.ReaderName = "default"
 	}
+	cfg.streamTrace = topicreadercommon.StreamTrace(cfg.Trace, cfg.ReaderInfo)
 
 	readerConnector := func(ctx context.Context) (batchedStreamReader, error) {
 		stream, err := connector(ctx, readerID, cfg.Trace)

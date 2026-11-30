@@ -31,7 +31,7 @@ func TestListenerEmptyCommitResponseDoesNotWaitForCreditObserver(t *testing.T) {
 			if subscribed {
 				tracer.OnReaderCommittedNotify = func(trace.TopicReaderCommittedNotifyInfo) {}
 			}
-			l.tracer, l.traceQueue = topicreadercommon.StreamTrace(tracer, l.cfg.ReaderInfo, l.closeOnTracePanic)
+			l.tracer, l.traceQueue = topicreadercommon.StreamTrace(tracer, l.cfg.ReaderInfo)(l.closeOnTracePanic)
 			defer func() { require.NoError(t, l.Close(ctx, errors.New("test close"))) }()
 			defer close(release)
 			l.changeCreditBalance(1)

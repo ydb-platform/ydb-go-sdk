@@ -99,7 +99,7 @@ func retainedReaderCommitHeap(t *testing.T, count rawtopiccommon.Offset) int64 {
 	t.Run("close stream", func(t *testing.T) {
 		e := newTopicReaderTestEnv(t)
 		e.reader.cfg.Trace = &trace.Topic{OnReaderCommitQueued: func(trace.TopicReaderCommitQueuedInfo) {}}
-		e.reader.startTrace()
+		startTestStreamTrace(e.reader)
 		partition := rawtopicreader.PartitionSession{PartitionSessionID: 42, Path: "/orders", PartitionID: 1}
 		require.NoError(t, e.reader.onStartPartitionSessionRequest(&rawtopicreader.StartPartitionSessionRequest{
 			PartitionSession: partition,

@@ -50,6 +50,7 @@ func NewTopicListenerReconnector(
 		streamConfig.ReaderInfo.ReaderName = "default"
 	}
 	streamConfig.ReaderInfo.Listener = true
+	streamConfig.streamTrace = topicreadercommon.StreamTrace(streamConfig.Tracer, streamConfig.ReaderInfo)
 	res := &TopicListenerReconnector{
 		streamConfig:        streamConfig,
 		client:              client,

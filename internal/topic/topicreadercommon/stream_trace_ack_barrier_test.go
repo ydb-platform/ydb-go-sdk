@@ -14,7 +14,7 @@ func TestStreamTraceACKBarrierDoesNotAllocate(t *testing.T) {
 	for _, listener := range []bool{false, true} {
 		_, q := StreamTrace(&trace.Topic{
 			OnReaderCommittedNotify: func(trace.TopicReaderCommittedNotifyInfo) {},
-		}, ReaderInfo{Listener: listener}, nil)
+		}, ReaderInfo{Listener: listener})(nil)
 		stop := make(chan struct{})
 		ok := true
 		allocs := testing.AllocsPerRun(1000, func() {
@@ -43,7 +43,7 @@ func TestStreamTraceACKBarrierIgnoresStalledWorkerObservers(t *testing.T) {
 			OnReaderCommittedNotify: func(i trace.TopicReaderCommittedNotifyInfo) {
 				acked <- i.CommittedOffset
 			},
-		}, ReaderInfo{Listener: listener}, nil)
+		}, ReaderInfo{Listener: listener})(nil)
 		if listener {
 			tr.OnListenerCreditBalanceChanged(trace.TopicReaderCreditBalanceChangedInfo{BytesDelta: 1})
 		} else {
@@ -82,7 +82,7 @@ func TestStreamTraceReportsOnePanicAcrossLanes(t *testing.T) {
 			}
 			close(ackDone)
 		},
-	}, ReaderInfo{}, func(error) { reports.Add(1) })
+	}, ReaderInfo{})(func(error) { reports.Add(1) })
 	defer q.Close()
 
 	tr.OnReaderCreditBalanceChanged(trace.TopicReaderCreditBalanceChangedInfo{BytesDelta: 1})

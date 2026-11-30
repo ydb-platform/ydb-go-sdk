@@ -73,6 +73,8 @@ type topicStreamReaderImpl struct {
 type topicStreamReaderConfig struct {
 	topicreadercommon.ReaderInfo
 
+	streamTrace topicreadercommon.StreamTraceFactory
+
 	CommitterBatchTimeLag           time.Duration
 	CommitterBatchCounterTrigger    int
 	BaseContext                     context.Context //nolint:containedctx
@@ -141,7 +143,7 @@ func newTopicStreamReader(
 	if err = reader.initSession(); err != nil {
 		return nil, err
 	}
-	reader.startTrace()
+	reader.startTrace(cfg.streamTrace)
 	if err = reader.startBackgroundWorkers(); err != nil {
 		if reader.traceQueue != nil {
 			reader.traceQueue.Close()
@@ -192,8 +194,11 @@ func newTopicStreamReaderStopped(
 	return res
 }
 
-func (r *topicStreamReaderImpl) startTrace() {
-	r.cfg.Trace, r.traceQueue = topicreadercommon.StreamTrace(r.cfg.Trace, r.cfg.ReaderInfo, func(err error) {
+func (r *topicStreamReaderImpl) startTrace(bind topicreadercommon.StreamTraceFactory) {
+	if bind == nil {
+		return
+	}
+	r.cfg.Trace, r.traceQueue = bind(func(err error) {
 		_ = r.CloseWithError(context.Background(), xerrors.WithStackTrace(err))
 	})
 }

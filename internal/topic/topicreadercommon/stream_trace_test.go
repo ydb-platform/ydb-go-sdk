@@ -26,11 +26,7 @@ func TestStreamTraceSkipsQueueWithDisabledTopicLogging(t *testing.T) {
 		{name: "listener", listener: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, queue := StreamTrace(composed, ReaderInfo{Listener: tc.listener}, nil)
-			if queue != nil {
-				t.Cleanup(queue.Close)
-			}
-			require.Nil(t, queue)
+			require.Nil(t, StreamTrace(composed, ReaderInfo{Listener: tc.listener}))
 		})
 	}
 }
@@ -46,7 +42,7 @@ func TestStreamTraceKeepsEachACKOffset(t *testing.T) {
 		OnReaderCommittedNotify: func(i trace.TopicReaderCommittedNotifyInfo) {
 			observed <- i.CommittedOffset
 		},
-	}, ReaderInfo{}, nil)
+	}, ReaderInfo{})(nil)
 	defer queue.Close()
 	tr.OnReaderCreditBalanceChanged(trace.TopicReaderCreditBalanceChangedInfo{})
 	<-started
@@ -70,7 +66,7 @@ func TestStreamTraceDrainsAfterObserverPanic(t *testing.T) {
 			panic("bad observer")
 		}
 	}
-	tr, queue := StreamTrace(&trace.Topic{OnReaderCreditBalanceChanged: observer}, ReaderInfo{}, func(err error) {
+	tr, queue := StreamTrace(&trace.Topic{OnReaderCreditBalanceChanged: observer}, ReaderInfo{})(func(err error) {
 		retired <- err
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)

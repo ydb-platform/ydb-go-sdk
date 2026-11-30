@@ -296,7 +296,7 @@ func TestStreamListenerCloseFromACKObserver(t *testing.T) {
 		OnReaderCommittedNotify: func(trace.TopicReaderCommittedNotifyInfo) {
 			closed <- listener.Close(sf.Context(e), errors.New("close from ACK observer"))
 		},
-	}, listener.cfg.ReaderInfo, nil)
+	}, listener.cfg.ReaderInfo)(nil)
 	StreamMock(e).EXPECT().Recv().Return(listenerMetricCommitResponse(session, rawydb.StatusSuccess, 5), nil)
 	listener.background.Start("receive", listener.receiveMessagesLoop)
 	require.NoError(t, xtest.Receive(t, closed, "listener.Close from ACK observer"))

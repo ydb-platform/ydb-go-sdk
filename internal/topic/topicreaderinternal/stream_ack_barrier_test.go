@@ -31,7 +31,7 @@ func TestCommitResponseDoesNotWaitForCreditObserver(t *testing.T) {
 			if tc.subscribed {
 				e.reader.cfg.Trace.OnReaderCommittedNotify = func(trace.TopicReaderCommittedNotifyInfo) {}
 			}
-			e.reader.startTrace()
+			startTestStreamTrace(e.reader)
 			e.reader.cfg.Trace.OnReaderCreditBalanceChanged(trace.TopicReaderCreditBalanceChangedInfo{BytesDelta: 1})
 			defer close(release)
 			xtest.WaitChannelClosed(t, started)

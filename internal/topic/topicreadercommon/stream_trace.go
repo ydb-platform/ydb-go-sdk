@@ -13,9 +13,10 @@ type StreamTraceQueue struct {
 	work *xsync.UnboundedChan[func()]
 	// acks is a separate lane, so the receive loop never waits for
 	// unrelated worker observers queued in work.
-	acks   *xsync.UnboundedChan[func()]
-	mu     sync.Mutex
-	closed bool
+	acks    *xsync.UnboundedChan[func()]
+	mu      sync.Mutex
+	closed  bool
+	onPanic atomic.Pointer[func(error)]
 	// ackQueued tells the receive loop that the current response queued an ACK.
 	ackQueued atomic.Bool
 	// One reusable marker per stream keeps the barrier allocation-free.
@@ -27,6 +28,7 @@ func (q *StreamTraceQueue) Close() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.closed = true
+	q.onPanic.Store(nil) // Queued deliveries no longer need to retire this stream.
 	if q.work != nil {
 		q.work.Close()
 	}
@@ -111,24 +113,37 @@ func workerHooks(t *trace.Topic, listener bool) streamHooks {
 	}
 }
 
-// StreamTrace installs one consumer for coalesced worker hooks of this stream and
-// another for ACK hooks. Closing the queue never joins a consumer: an observer
-// may itself be calling Close.
-func StreamTrace(t *trace.Topic, info ReaderInfo, onPanic func(error)) (*trace.Topic, *StreamTraceQueue) {
+// StreamTraceFactory binds each stream's FIFO and panic handler to the same pair
+// of dispatch lanes. A nil factory means there are no asynchronous observers.
+type StreamTraceFactory func(onPanic func(error)) (*trace.Topic, *StreamTraceQueue)
+
+func StreamTrace(t *trace.Topic, info ReaderInfo) StreamTraceFactory {
 	if t == nil {
-		return nil, nil
+		return nil
 	}
 	h := workerHooks(t, info.Listener)
 	if *h.credit == nil && *h.local == nil && *h.received == nil && t.OnReaderCommittedNotify == nil {
-		return t, nil
+		return nil
 	}
-	q := &StreamTraceQueue{}
-	onPanic = firstPanicOnly(onPanic)
+	var work, acks traceLane
+
+	return func(onPanic func(error)) (*trace.Topic, *StreamTraceQueue) {
+		q := &StreamTraceQueue{}
+		if onPanic != nil {
+			onPanic = firstPanicOnly(onPanic)
+			q.onPanic.Store(&onPanic)
+		}
+
+		return q.wrap(t, info, &work, &acks), q
+	}
+}
+
+func (q *StreamTraceQueue) wrap(t *trace.Topic, info ReaderInfo, work, acks *traceLane) *trace.Topic {
 	wrapped := *t
-	h = workerHooks(&wrapped, info.Listener)
+	h := workerHooks(&wrapped, info.Listener)
 	if *h.credit != nil || *h.local != nil || *h.received != nil {
 		q.work = xsync.NewUnboundedChan[func()]()
-		go drainStreamTrace(q.work, onPanic)
+		work.submit(func() { q.drain(q.work) })
 	}
 	if fn := *h.credit; fn != nil {
 		send := coalesceTrace[int](q, fn, func(
@@ -161,14 +176,15 @@ func StreamTrace(t *trace.Topic, info ReaderInfo, onPanic func(error)) (*trace.T
 		*h.received = func(i trace.TopicReaderMessagesReceivedInfo) { send(i.Topic, i) }
 	}
 	if fn := t.OnReaderCommittedNotify; fn != nil {
-		wrapped.OnReaderCommittedNotify = q.startACKLane(fn, onPanic)
+		wrapped.OnReaderCommittedNotify = q.startACKLane(fn)
+		acks.submit(func() { q.drain(q.acks) })
 	}
 
-	return &wrapped, q
+	return &wrapped
 }
 
 func (q *StreamTraceQueue) startACKLane(
-	observe func(trace.TopicReaderCommittedNotifyInfo), onPanic func(error),
+	observe func(trace.TopicReaderCommittedNotifyInfo),
 ) func(trace.TopicReaderCommittedNotifyInfo) {
 	q.acks = xsync.NewUnboundedChan[func()]()
 	q.ackDone = make(chan struct{}, 1)
@@ -179,7 +195,6 @@ func (q *StreamTraceQueue) startACKLane(
 		default:
 		}
 	}
-	go drainStreamTrace(q.acks, onPanic)
 
 	return func(i trace.TopicReaderCommittedNotifyInfo) {
 		q.ackQueued.Store(true)
@@ -189,9 +204,6 @@ func (q *StreamTraceQueue) startACKLane(
 
 // firstPanicOnly retires the stream once even when both lanes panic.
 func firstPanicOnly(onPanic func(error)) func(error) {
-	if onPanic == nil {
-		return nil
-	}
 	var reported atomic.Bool
 
 	return func(err error) {
@@ -201,14 +213,14 @@ func firstPanicOnly(onPanic func(error)) func(error) {
 	}
 }
 
-func drainStreamTrace(q *xsync.UnboundedChan[func()], onPanic func(error)) {
-	q.Range(func(observe func()) {
+func (q *StreamTraceQueue) drain(events *xsync.UnboundedChan[func()]) {
+	events.Range(func(observe func()) {
 		// Retire once on the first panic, but keep delivering the rest of the FIFO,
 		// including compensation. A broken observer must not terminate the application.
+		onPanic := q.onPanic.Load()
 		defer func() {
 			if p := recover(); p != nil && onPanic != nil {
-				onPanic(fmt.Errorf("ydb: topic stream trace panic: %v", p))
-				onPanic = nil
+				(*onPanic)(fmt.Errorf("ydb: topic stream trace panic: %v", p))
 			}
 		}()
 		observe()

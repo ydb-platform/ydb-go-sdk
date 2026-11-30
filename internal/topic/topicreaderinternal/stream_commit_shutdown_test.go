@@ -22,7 +22,7 @@ func TestTopicReaderCompletesACKTraceBeforeReceivingNextResponse(t *testing.T) {
 			offset.Store(info.CommittedOffset)
 		},
 	}
-	e.reader.startTrace()
+	startTestStreamTrace(e.reader)
 	e.Start()
 	observed := make(chan int64, 1)
 	for want := int64(21); want < 121; want++ {
@@ -40,7 +40,7 @@ func TestTopicReaderCloseFromACKObserver(t *testing.T) {
 			closed <- reader.Close(e.ctx)
 		},
 	}
-	e.reader.startTrace()
+	startTestStreamTrace(e.reader)
 	e.Start()
 	e.SendFromServer(readerMetricCommitResponse(&e, 21))
 	require.NoError(t, xtest.Receive(t, closed, "Reader.Close from ACK observer"))
@@ -58,7 +58,7 @@ func TestTopicReaderFinalCommitAcknowledgement(t *testing.T) {
 					received <- info.MessagesCount
 				},
 			}
-			e.reader.startTrace()
+			startTestStreamTrace(e.reader)
 			e.partitionSession.SetupCommitMetrics(e.reader.cfg.Trace, e.reader.cfg.ReaderInfo)
 			require.NoError(t, e.reader.startBackgroundWorkers())
 			reader := newMetricsReader(&e)

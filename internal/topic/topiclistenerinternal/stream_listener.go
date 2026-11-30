@@ -122,7 +122,6 @@ func newStreamListener(
 		},
 	)
 
-	res.tracer, res.traceQueue = topicreadercommon.StreamTrace(res.tracer, config.ReaderInfo, res.closeOnTracePanic)
 	res.startBackground()
 	select {
 	case res.freeBytes <- config.BufferSize:
@@ -233,6 +232,9 @@ func suppressListenerSessionError(ctx context.Context, err error) bool {
 }
 
 func (l *streamListener) startBackground() {
+	if l.cfg.streamTrace != nil {
+		l.tracer, l.traceQueue = l.cfg.streamTrace(l.closeOnTracePanic)
+	}
 	l.background.Start("stream listener send loop", l.sendMessagesLoop)
 	l.background.Start("stream listener receiver", l.receiveMessagesLoop)
 	l.syncCommitter.Start()
