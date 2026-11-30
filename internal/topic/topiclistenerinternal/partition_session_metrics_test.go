@@ -61,8 +61,9 @@ func TestListenerPartitionSessionCountAfterProtocolStop(t *testing.T) {
 					return nil
 				}, nil
 			}
+			stream.cfg.ReaderInfo.ReaderName = "default"
 			reg, err := topicreadercommon.RegisterPartitionSessionCount(
-				stream.cfg.Metrics, "consumer",
+				stream.cfg.Metrics, stream.cfg.ReaderInfo, "consumer",
 				[]*topicreadercommon.PublicReadSelector{{Path: "topic"}}, reconnector.PartitionSessionCounts,
 			)
 			require.NoError(t, err)

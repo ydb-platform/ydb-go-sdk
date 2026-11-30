@@ -16,20 +16,16 @@ type ReaderMetricsConfig struct {
 	Meter         telemetry.Meter
 	Endpoint      string
 	Database      string
-	Name          string
 	PanicCallback func(any)
 }
 
 func RegisterPartitionSessionCount(
 	cfg ReaderMetricsConfig,
+	readerInfo ReaderInfo,
 	consumer string,
 	selectors []*PublicReadSelector,
 	counts func() (map[string]int64, error),
 ) (func(), error) {
-	name := cfg.Name
-	if name == "" {
-		name = "default"
-	}
 	topics := make(map[string]struct{}, len(selectors))
 	database := path.Clean("/" + cfg.Database)
 	for _, selector := range selectors {
@@ -38,7 +34,7 @@ func RegisterPartitionSessionCount(
 	attributes := []telemetry.Attribute{
 		{Key: "endpoint", Value: cfg.Endpoint},
 		{Key: "database", Value: database},
-		{Key: "reader.name", Value: name},
+		{Key: "reader.name", Value: readerInfo.ReaderName},
 	}
 	if consumer != "" {
 		attributes = append(attributes, telemetry.Attribute{Key: "consumer", Value: consumer})

@@ -89,6 +89,9 @@ func NewReader(
 	}
 
 	readerID := topicreadercommon.NextReaderID()
+	if cfg.ReaderInfo.ReaderName == "" {
+		cfg.ReaderInfo.ReaderName = "default"
+	}
 	cfg.trackActiveSessions = cfg.Metrics.Meter != nil
 
 	readerConnector := func(ctx context.Context) (batchedStreamReader, error) {
@@ -118,7 +121,7 @@ func NewReader(
 
 	if cfg.Metrics.Meter != nil {
 		registration, err := topicreadercommon.RegisterPartitionSessionCount(
-			cfg.Metrics, consumer, cfg.ReadSelectors, reader.PartitionSessionCounts,
+			cfg.Metrics, cfg.ReaderInfo, consumer, cfg.ReadSelectors, reader.PartitionSessionCounts,
 		)
 		if err != nil {
 			return Reader{}, xerrors.WithStackTrace(err)

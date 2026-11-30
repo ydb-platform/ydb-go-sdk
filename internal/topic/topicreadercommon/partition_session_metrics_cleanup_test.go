@@ -30,7 +30,8 @@ func TestPartitionSessionGaugeReleasesCollectorWhileUnregisterIsBlocked(t *testi
 		payload := new([1 << 20]byte)
 		payload[0] = 1
 		stop, err := RegisterPartitionSessionCount(
-			ReaderMetricsConfig{Meter: meter}, "consumer", []*PublicReadSelector{{Path: "topic"}},
+			ReaderMetricsConfig{Meter: meter}, ReaderInfo{ReaderName: "default"},
+			"consumer", []*PublicReadSelector{{Path: "topic"}},
 			func() (map[string]int64, error) {
 				return map[string]int64{"topic": int64(payload[0])}, nil
 			},

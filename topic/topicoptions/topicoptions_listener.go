@@ -11,12 +11,13 @@ import (
 // Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
 type ListenerOption func(cfg *topiclistenerinternal.StreamListenerConfig)
 
-// WithListenerReaderName sets the reader.name metric attribute. Empty means "default".
+// WithListenerReaderName sets the reader.name attribute on this listener's
+// partition-session gauge. If omitted or empty, the name defaults to "default".
 //
 // Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
 func WithListenerReaderName(name string) ListenerOption {
 	return func(cfg *topiclistenerinternal.StreamListenerConfig) {
-		cfg.Metrics.Name = name
+		cfg.ReaderInfo.ReaderName = name
 	}
 }
 

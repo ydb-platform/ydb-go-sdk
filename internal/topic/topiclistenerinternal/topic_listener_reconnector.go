@@ -47,6 +47,9 @@ func NewTopicListenerReconnector(
 	streamConfig *StreamListenerConfig,
 	handler EventHandler,
 ) (*TopicListenerReconnector, error) {
+	if streamConfig.ReaderInfo.ReaderName == "" {
+		streamConfig.ReaderInfo.ReaderName = "default"
+	}
 	res := &TopicListenerReconnector{
 		streamConfig:        streamConfig,
 		client:              client,
@@ -57,7 +60,8 @@ func NewTopicListenerReconnector(
 
 	if streamConfig.Metrics.Meter != nil {
 		registration, err := topicreadercommon.RegisterPartitionSessionCount(
-			streamConfig.Metrics, streamConfig.Consumer, streamConfig.Selectors, res.PartitionSessionCounts,
+			streamConfig.Metrics, streamConfig.ReaderInfo, streamConfig.Consumer,
+			streamConfig.Selectors, res.PartitionSessionCounts,
 		)
 		if err != nil {
 			return nil, xerrors.WithStackTrace(err)

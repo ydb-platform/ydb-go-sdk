@@ -52,7 +52,7 @@ func TestPartitionSessionCountSource(t *testing.T) {
 	selectors := []*PublicReadSelector{{Path: "topic"}, {Path: "/Root/db/topic"}, {Path: "empty"}}
 	_, err := RegisterPartitionSessionCount(
 		ReaderMetricsConfig{Meter: meter, Database: "//Root/db/"},
-		"consumer", selectors, func() (map[string]int64, error) {
+		ReaderInfo{ReaderName: "default"}, "consumer", selectors, func() (map[string]int64, error) {
 			return storage.ActiveCountsByTopic(), nil
 		},
 	)
@@ -115,7 +115,7 @@ func TestPartitionSessionCountWithoutConsumer(t *testing.T) {
 
 			return func() error { return nil }, nil
 		}},
-		"", []*PublicReadSelector{{Path: "topic"}}, func() (map[string]int64, error) {
+		ReaderInfo{ReaderName: "default"}, "", []*PublicReadSelector{{Path: "topic"}}, func() (map[string]int64, error) {
 			return map[string]int64{}, nil
 		},
 	)
@@ -150,7 +150,8 @@ func TestPartitionSessionCountStopsOnCancellation(t *testing.T) {
 
 			return func() error { return nil }, nil
 		}},
-		"consumer", []*PublicReadSelector{{Path: "first"}, {Path: "second"}, {Path: "third"}},
+		ReaderInfo{ReaderName: "default"}, "consumer",
+		[]*PublicReadSelector{{Path: "first"}, {Path: "second"}, {Path: "third"}},
 		func() (map[string]int64, error) { return map[string]int64{}, nil },
 	)
 	require.NoError(t, err)
@@ -195,7 +196,8 @@ func TestPartitionSessionCountObservationsAreIndependent(t *testing.T) {
 
 			return func() error { return nil }, nil
 		}},
-		"consumer", []*PublicReadSelector{{Path: "first"}, {Path: "second"}}, func() (map[string]int64, error) {
+		ReaderInfo{ReaderName: "default"}, "consumer", []*PublicReadSelector{{Path: "first"}, {Path: "second"}},
+		func() (map[string]int64, error) {
 			return map[string]int64{}, nil
 		},
 	)

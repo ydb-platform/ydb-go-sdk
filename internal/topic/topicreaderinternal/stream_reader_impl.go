@@ -67,6 +67,8 @@ type topicStreamReaderImpl struct {
 }
 
 type topicStreamReaderConfig struct {
+	topicreadercommon.ReaderInfo
+
 	CommitterBatchTimeLag           time.Duration
 	CommitterBatchCounterTrigger    int
 	BaseContext                     context.Context //nolint:containedctx
