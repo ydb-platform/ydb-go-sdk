@@ -612,7 +612,8 @@ func TestReaderReconnectorCountsReadStopOnce(t *testing.T) {
 	require.NoError(t, r.CloseWithError(e.ctx, errReaderClosed))
 	require.Equal(t, []error{failure, failure, replacementErr}, failures)
 	require.Equal(t, []bool{false, true, false}, retries)
-	require.Len(t, checks, 6)
+	// Close classifies the idle stream failure once more; it was already counted.
+	require.Len(t, checks, 7)
 }
 
 func TestReaderReconnectorIgnoresLocalStreamCancellation(t *testing.T) {
@@ -633,12 +634,15 @@ func TestReaderReconnectorIgnoresLocalStreamCancellation(t *testing.T) {
 func TestReaderReconnectorCountsIdleStop(t *testing.T) {
 	failure := status.Error(codes.PermissionDenied, "access revoked")
 	for _, tc := range []struct {
-		name string
-		err  error
-		want bool
-		read bool
+		name  string
+		err   error
+		want  bool
+		read  bool
+		check bool
 	}{
 		{name: "terminal", err: failure, want: true},
+		{name: "terminal with default callback", err: failure, want: true, check: true},
+		{name: "transient with default callback", err: xerrors.Retryable(failure), check: true},
 		{name: "terminal already observed", err: failure, want: true, read: true},
 		{name: "transient", err: xerrors.Retryable(failure)},
 		{name: "local deadline", err: context.DeadlineExceeded},
@@ -653,6 +657,11 @@ func TestReaderReconnectorCountsIdleStop(t *testing.T) {
 					require.False(t, retry)
 					stops = append(stops, err)
 				},
+			}
+			if tc.check {
+				r.retrySettings.CheckError = func(topic.PublicCheckErrorRetryArgs) topic.PublicCheckRetryResult {
+					return topic.PublicRetryDecisionDefault
+				}
 			}
 			r.initChannelsAndClock()
 			require.NoError(t, e.reader.CloseWithError(e.ctx, tc.err))

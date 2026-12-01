@@ -527,10 +527,11 @@ func (r *readerReconnector) countReconnectDecision(ctx context.Context, retry bo
 }
 
 func (r *readerReconnector) countIdleStreamStop(stream batchedStreamReader) {
-	if r.sessionError == nil || r.retrySettings.CheckError != nil {
+	if r.sessionError == nil {
 		return
 	}
 	// An idle reader can close before any read observes the stream failure.
+	// isRetriableError applies the same policy, including CheckError, as a read.
 	cause := storedStreamError(stream, nil)
 	if cause != nil && !r.isRetriableError(cause) {
 		r.countSessionError(stream, false, cause)
