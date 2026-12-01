@@ -54,6 +54,7 @@ func chainBytes(a, b func(int)) func(int) {
 type TopicReaderMetricsConfig struct {
 	factories          []TopicReaderMetricsFactory
 	endpoint, database string
+	onPanic            func(e any)
 }
 
 func NewTopicReaderMetricsConfig(c *Common, endpoint, database string) TopicReaderMetricsConfig {
@@ -61,7 +62,9 @@ func NewTopicReaderMetricsConfig(c *Common, endpoint, database string) TopicRead
 		database = path.Clean("/" + database)
 	}
 
-	return TopicReaderMetricsConfig{factories: c.topicReaderMetrics, endpoint: endpoint, database: database}
+	return TopicReaderMetricsConfig{
+		factories: c.topicReaderMetrics, endpoint: endpoint, database: database, onPanic: c.PanicCallback(),
+	}
 }
 
 func (c TopicReaderMetricsConfig) Bind(consumer, readerName string, listener bool) TopicReaderMetrics {
@@ -83,6 +86,35 @@ func (c TopicReaderMetricsConfig) Bind(consumer, readerName string, listener boo
 		m.ReceivedBytes = chainBytes(m.ReceivedBytes, next.ReceivedBytes)
 		m.SessionError = chainMetric(m.SessionError, next.SessionError)
 	}
+	if c.onPanic != nil {
+		m.Received = guardMetric(m.Received, c.onPanic)
+		m.Delivered = guardMetric(m.Delivered, c.onPanic)
+		m.SessionError = guardMetric(m.SessionError, c.onPanic)
+		if bytes := m.ReceivedBytes; bytes != nil {
+			m.ReceivedBytes = func(n int) {
+				defer recoverMetric(c.onPanic)
+				bytes(n)
+			}
+		}
+	}
 
 	return m
+}
+
+// guardMetric routes a registry panic to the driver panic callback, as trace hooks do.
+func guardMetric[A, B any](f func(A, B), onPanic func(e any)) func(A, B) {
+	if f == nil {
+		return nil
+	}
+
+	return func(a A, b B) {
+		defer recoverMetric(onPanic)
+		f(a, b)
+	}
+}
+
+func recoverMetric(onPanic func(e any)) {
+	if e := recover(); e != nil {
+		onPanic(e)
+	}
 }
