@@ -1,5 +1,15 @@
 * Added topic reader and listener counters for received and delivered messages, received bytes, and session errors. Use `topicoptions.WithReaderName` or `topicoptions.WithListenerReaderName` to identify each reader. The metrics observability-chain version is now `ydb-sdk-metrics/0.3.0`. See [METRICS.md](METRICS.md).
 
+## v3.158.4
+* Fixed `decimal.Parse` returning shared infinity values on overflow, so modifying a result no longer changes subsequent decimal operations
+
+## v3.158.3
+* Fixed `decimal.Parse` for a string with leading zeros, which were counted as integral digits (for example `010` with precision 2 was parsed as `inf`)
+* Fixed `decimal.Format` and `decimal.Decimal.Format` with `trimTrailingZeros`, which removed trailing zeros of the integer part (for example `1` instead of `10`)
+* Fixed the type of `types.ZeroValue` for a `Dict` type: the value reported the dict value type (for example `Utf8`) instead of `Dict<Int32,Utf8>`
+* Fixed `topicoptions.AlterWithAutoPartitioningWriteSpeedStabilizationWindow`, `AlterWithAutoPartitioningWriteSpeedUpUtilizationPercent` and `AlterWithAutoPartitioningWriteSpeedDownUtilizationPercent` sending an unspecified `set_strategy` in the alter topic request, which replaced the auto partitioning strategy of the topic
+* Fixed direct Query Service protobuf wire decoding accepting malformed known message fields that are unused by the scanned column type
+
 ## v3.158.2
 * Reduced Query Service row-index allocations when `ydb.WithQueryProtoWireDecoding(true)` is enabled
 
