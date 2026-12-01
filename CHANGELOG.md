@@ -1,3 +1,4 @@
+## v3.158.4
 * Fixed `decimal.Parse` returning shared infinity values on overflow, so modifying a result no longer changes subsequent decimal operations
 
 ## v3.158.3
