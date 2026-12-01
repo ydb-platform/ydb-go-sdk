@@ -1,4 +1,6 @@
 * Fixed `sugar.Result`, which dropped non-EOF errors of `NextResultSet` and `NextRow` and always returned `nil` from `Err()`, so a failed read looked like a normal end of rows
+
+## v3.158.3
 * Fixed `decimal.Parse` for a string with leading zeros, which were counted as integral digits (for example `010` with precision 2 was parsed as `inf`)
 * Fixed `decimal.Format` and `decimal.Decimal.Format` with `trimTrailingZeros`, which removed trailing zeros of the integer part (for example `1` instead of `10`)
 * Fixed the type of `types.ZeroValue` for a `Dict` type: the value reported the dict value type (for example `Utf8`) instead of `Dict<Int32,Utf8>`
