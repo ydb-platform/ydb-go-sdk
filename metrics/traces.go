@@ -16,7 +16,7 @@ func WithTraces(config Config) ydb.Option {
 
 	return ydb.MergeOptions(
 		ydb.With(configPkg.WithBuildInfo(observability.MetricsChainName, observability.MetricsChainVersion)),
-		ydb.With(func(c *configPkg.Config) { internalConfig.AddTopicReaderMetrics(&c.Common, topicMetrics) }),
+		ydb.With(func(c *configPkg.Config) { internalConfig.SetTopicReaderMetrics(&c.Common, topicMetrics) }),
 		ydb.WithTraceDriver(driver(config)),
 		ydb.WithTraceTable(table(config)),
 		ydb.WithTraceQuery(query(config)),

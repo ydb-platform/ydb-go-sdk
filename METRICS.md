@@ -15,7 +15,7 @@ Pull readers and listeners share four cumulative counters. Each series carries t
 
 Each distinct `topic` and `reader.name` value produces its own series. Use a small set of stable logical reader names and read a bounded set of topics.
 
-`metrics.WithTraces` reads the topic detail mask once when the option is created. For pull readers, `trace.TopicReaderMessageEvents` enables messages and bytes and `trace.TopicReaderStreamEvents` enables session errors. For listeners, `trace.TopicListenerStreamEvents` enables all four counters.
+`metrics.WithTraces` reads the topic detail mask once when the option is created. Topic reader metrics go to one registry: if a driver gets several `metrics.WithTraces` options, the last one wins. For pull readers, `trace.TopicReaderMessageEvents` enables messages and bytes and `trace.TopicReaderStreamEvents` enables session errors. For listeners, `trace.TopicListenerStreamEvents` enables all four counters.
 
 Registries implementing `metrics.RegistryWithDescriptors` receive the names and units above. When a reader has no consumer, the attribute is omitted. Legacy registries build names through `WithSystem` using their own separator and receive `reader_name`, `error_type`, and an empty `consumer` value for a reader without a consumer.
 
