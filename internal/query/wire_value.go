@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -154,25 +155,37 @@ func decodeOwnedPart(frame []byte, meta *Ydb_Query.ExecuteQueryResponsePart) (*w
 
 func stripWireValueRows(data []byte, part *wirePart, base int) ([]byte, error) {
 	metadata := make([]byte, 0, 128)
-	offset := 0
-	for len(data) > 0 {
-		field, wireType, tagLen := protowire.ConsumeTag(data)
+	rowCount := 0
+	for remaining := data; len(remaining) > 0; {
+		field, wireType, tagLen := protowire.ConsumeTag(remaining)
 		if tagLen < 0 {
 			return nil, protowire.ParseError(tagLen)
 		}
-		valueLen := protowire.ConsumeFieldValue(field, wireType, data[tagLen:])
+		valueLen := protowire.ConsumeFieldValue(field, wireType, remaining[tagLen:])
 		if valueLen < 0 {
 			return nil, protowire.ParseError(valueLen)
 		}
 		if field == wirevalue.ResultSetRowsField && wireType == wirevalue.ResultSetRowsWireType {
+			rowCount++
+		} else {
+			metadata = append(metadata, remaining[:tagLen+valueLen]...)
+		}
+		remaining = remaining[tagLen+valueLen:]
+	}
+	part.rows = slices.Grow(part.rows, rowCount)
+	offset := 0
+	// The first pass validated every field; row payloads remain lazily decoded.
+	for rowCount > 0 {
+		field, wireType, tagLen := protowire.ConsumeTag(data)
+		var valueLen int
+		if field == wirevalue.ResultSetRowsField && wireType == wirevalue.ResultSetRowsWireType {
 			row, n := protowire.ConsumeBytes(data[tagLen:])
-			if n < 0 {
-				return nil, protowire.ParseError(n)
-			}
+			valueLen = n
 			start := base + offset + tagLen + n - len(row)
 			part.rows = append(part.rows, rowSpan{start: uint32(start), end: uint32(start + len(row))})
+			rowCount--
 		} else {
-			metadata = append(metadata, data[:tagLen+valueLen]...)
+			valueLen = protowire.ConsumeFieldValue(field, wireType, data[tagLen:])
 		}
 		offset += tagLen + valueLen
 		data = data[tagLen+valueLen:]
