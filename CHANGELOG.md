@@ -1,4 +1,5 @@
 * Fixed `topicoptions.AlterWithAutoPartitioningWriteSpeedStabilizationWindow`, `AlterWithAutoPartitioningWriteSpeedUpUtilizationPercent` and `AlterWithAutoPartitioningWriteSpeedDownUtilizationPercent` sending an unspecified `set_strategy` in the alter topic request, which replaced the auto partitioning strategy of the topic
+* Fixed direct Query Service protobuf wire decoding accepting malformed known message fields that are unused by the scanned column type
 
 ## v3.158.2
 * Reduced Query Service row-index allocations when `ydb.WithQueryProtoWireDecoding(true)` is enabled
