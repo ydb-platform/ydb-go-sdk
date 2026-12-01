@@ -22,7 +22,7 @@ func (r *result) NextResultSet(ctx context.Context) bool {
 	var err error
 	r.rs, err = r.r.NextResultSet(ctx)
 	if err != nil {
-		if !xerrors.Is(err, io.EOF) {
+		if !xerrors.Is(err, io.EOF) && r.err == nil {
 			r.err = err
 		}
 
@@ -40,7 +40,7 @@ func (r *result) NextRow() bool {
 	var err error
 	r.row, err = r.rs.NextRow(context.Background())
 	if err != nil {
-		if !xerrors.Is(err, io.EOF) {
+		if !xerrors.Is(err, io.EOF) && r.err == nil {
 			r.err = err
 		}
 

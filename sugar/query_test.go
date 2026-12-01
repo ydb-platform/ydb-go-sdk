@@ -101,6 +101,33 @@ func TestResultErr(t *testing.T) {
 	}
 }
 
+type resultSequenceStub struct {
+	query.Result
+
+	results []resultStub
+}
+
+func (r *resultSequenceStub) NextResultSet(context.Context) (query.ResultSet, error) {
+	next := r.results[0]
+	r.results = r.results[1:]
+
+	return next.rs, next.err
+}
+
+func TestResultErrKeepsFirstError(t *testing.T) {
+	errRow := errors.New("row decoding failed")
+	errStream := errors.New("stream broken")
+	res := sugar.Result(&resultSequenceStub{results: []resultStub{
+		{rs: resultSetStub{err: errRow}},
+		{err: errStream},
+	}})
+
+	require.True(t, res.NextResultSet(context.Background()))
+	require.False(t, res.NextRow())
+	require.False(t, res.NextResultSet(context.Background()))
+	require.ErrorIs(t, res.Err(), errRow)
+}
+
 type rowTestStruct struct {
 	ID  uint64 `sql:"id"`
 	Str string `sql:"myStr"`
