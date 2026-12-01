@@ -532,7 +532,7 @@ func (r *readerReconnector) countIdleStreamStop(stream batchedStreamReader) {
 	}
 	// An idle reader can close before any read observes the stream failure.
 	cause := storedStreamError(stream, nil)
-	if cause != nil && !xerrors.IsContextError(cause) && !r.isRetriableError(cause) {
+	if cause != nil && !r.isRetriableError(cause) {
 		r.countSessionError(stream, false, cause)
 	}
 }
@@ -549,7 +549,9 @@ func storedStreamError(stream batchedStreamReader, fallback error) error {
 }
 
 func (r *readerReconnector) countSessionError(stream batchedStreamReader, retry bool, err error) {
-	if err == nil || xerrors.Is(err, errReaderClosed, errReconnect, errUnconnected, errReconnectRequestOutdated) {
+	// Local cancellation is not a session failure; a server Canceled status is.
+	if err == nil || xerrors.IsContextError(err) ||
+		xerrors.Is(err, errReaderClosed, errReconnect, errUnconnected, errReconnectRequestOutdated) {
 		return
 	}
 	s, ok := stream.(*topicStreamReaderImpl)

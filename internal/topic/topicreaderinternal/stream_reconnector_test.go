@@ -615,6 +615,21 @@ func TestReaderReconnectorCountsReadStopOnce(t *testing.T) {
 	require.Len(t, checks, 6)
 }
 
+func TestReaderReconnectorIgnoresLocalStreamCancellation(t *testing.T) {
+	e := newTopicReaderTestEnv(t)
+	var stops []error
+	r := &readerReconnector{
+		streamVal:    e.reader,
+		tracer:       &trace.Topic{},
+		sessionError: func(_ bool, err error) { stops = append(stops, err) },
+	}
+	r.initChannelsAndClock()
+	require.NoError(t, e.reader.CloseWithError(e.ctx, xerrors.WithStackTrace(context.Canceled)))
+	_, err := r.ReadMessageBatch(e.ctx, ReadMessageBatchOptions{})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, stops)
+}
+
 func TestReaderReconnectorCountsIdleStop(t *testing.T) {
 	failure := status.Error(codes.PermissionDenied, "access revoked")
 	for _, tc := range []struct {
