@@ -523,6 +523,10 @@ func (r *readerReconnector) countReconnectDecision(ctx context.Context, retry bo
 		return
 	}
 	cause = storedStreamError(request.oldReader, request.reason)
+	if xerrors.Is(cause, errReconnect) {
+		// This reconnect retired a healthy stream, so the request carries the failure.
+		cause = request.reason
+	}
 	r.countSessionError(request.oldReader, retry, cause)
 }
 

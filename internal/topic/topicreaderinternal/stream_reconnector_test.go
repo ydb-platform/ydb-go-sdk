@@ -616,6 +616,31 @@ func TestReaderReconnectorCountsReadStopOnce(t *testing.T) {
 	require.Len(t, checks, 7)
 }
 
+func TestReaderReconnectorCountsRetryOfHealthyStream(t *testing.T) {
+	e := newTopicReaderTestEnv(t)
+	replacement := NewMockbatchedStreamReader(gomock.NewController(t))
+	replacement.EXPECT().CloseWithError(gomock.Any(), gomock.Any()).Return(nil)
+	failure := xerrors.Retryable(status.Error(codes.Unavailable, "transaction initialization failed"))
+	var retries []error
+	r := &readerReconnector{
+		streamVal:      e.reader,
+		readerConnect:  readerConnectFuncMock(readerConnectFuncAnswer{stream: replacement}),
+		connectTimeout: time.Second,
+		tracer:         &trace.Topic{},
+		sessionError: func(retry bool, err error) {
+			require.True(t, retry)
+			retries = append(retries, err)
+		},
+	}
+	r.initChannelsAndClock()
+	// A transactional read fails outside the stream, which stays healthy until the reconnect retires it.
+	r.fireReconnectOnRetryableError(e.reader, failure)
+	request := xtest.Receive(t, r.reconnectFromBadStream, "transactional read retry")
+	require.NoError(t, r.reconnect(e.ctx, request.reason, request.oldReader))
+	require.NoError(t, r.CloseWithError(e.ctx, errReaderClosed))
+	require.Equal(t, []error{failure}, retries)
+}
+
 func TestReaderReconnectorIgnoresLocalStreamCancellation(t *testing.T) {
 	e := newTopicReaderTestEnv(t)
 	var stops []error
