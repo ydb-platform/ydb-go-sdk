@@ -1,3 +1,5 @@
+* Fixed direct Query Service protobuf wire decoding accepting malformed known message fields that are unused by the scanned column type
+
 ## v3.158.2
 * Reduced Query Service row-index allocations when `ydb.WithQueryProtoWireDecoding(true)` is enabled
 
