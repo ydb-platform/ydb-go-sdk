@@ -1,3 +1,5 @@
+* Fixed `decimal.Parse` returning shared infinity values on overflow, so modifying a result no longer changes subsequent decimal operations
+
 ## v3.158.3
 * Fixed `decimal.Parse` for a string with leading zeros, which were counted as integral digits (for example `010` with precision 2 was parsed as `inf`)
 * Fixed `decimal.Format` and `decimal.Decimal.Format` with `trimTrailingZeros`, which removed trailing zeros of the integer part (for example `1` instead of `10`)

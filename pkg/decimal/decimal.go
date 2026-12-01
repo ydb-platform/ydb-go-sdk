@@ -215,10 +215,10 @@ func Parse(s string, precision, scale uint32) (*big.Int, error) {
 		if !dot && v.Cmp(zero) > 0 { // leading zeros do not take integral digits
 			if integral == 0 {
 				if neg {
-					return neginf, nil
+					return v.Set(neginf), nil
 				}
 
-				return inf, nil
+				return v.Set(inf), nil
 			}
 			integral--
 		}
