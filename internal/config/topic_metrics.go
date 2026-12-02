@@ -16,9 +16,7 @@ type TopicReaderMetricsFactory func(labels TopicReaderLabels, listener bool) Top
 
 // SetTopicReaderMetrics installs the topic reader metrics; the last metrics.WithTraces wins.
 func SetTopicReaderMetrics(c *Common, factory TopicReaderMetricsFactory) {
-	if factory != nil {
-		c.topicReaderMetrics = factory
-	}
+	c.topicReaderMetrics = factory
 }
 
 type TopicReaderMetricsConfig struct {

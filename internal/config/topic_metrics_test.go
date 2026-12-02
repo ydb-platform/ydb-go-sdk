@@ -23,4 +23,7 @@ func TestTopicReaderMetricsLastFactoryWins(t *testing.T) {
 	m.ReceivedBytes(72)
 	require.Equal(t, [2]int{0, 72}, calls)
 	require.Nil(t, m.Received)
+
+	SetTopicReaderMetrics(&c, nil)
+	require.Nil(t, NewTopicReaderMetricsConfig(&c, "host:2135", "db").Bind("consumer", "", true).ReceivedBytes)
 }
