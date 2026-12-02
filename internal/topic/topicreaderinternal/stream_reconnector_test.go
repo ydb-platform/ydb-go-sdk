@@ -641,6 +641,25 @@ func TestReaderReconnectorCountsRetryOfHealthyStream(t *testing.T) {
 	require.Equal(t, []error{failure}, retries)
 }
 
+func TestReaderReconnectorCountsStopOfHealthyStream(t *testing.T) {
+	e := newTopicReaderTestEnv(t)
+	failure := xerrors.Retryable(status.Error(codes.Unavailable, "transaction initialization failed"))
+	var stops []error
+	r := &readerReconnector{
+		streamVal: e.reader,
+		tracer:    &trace.Topic{},
+		sessionError: func(retry bool, err error) {
+			require.False(t, retry)
+			stops = append(stops, err)
+		},
+	}
+	r.initChannelsAndClock()
+	// The reconnect timeout expires while the stream itself stays healthy.
+	r.countReconnectDecision(e.ctx, false, newReconnectRequest(e.reader, failure))
+	require.NoError(t, r.CloseWithError(e.ctx, failure))
+	require.Equal(t, []error{failure}, stops)
+}
+
 func TestReaderReconnectorIgnoresLocalStreamCancellation(t *testing.T) {
 	e := newTopicReaderTestEnv(t)
 	var stops []error
@@ -671,7 +690,7 @@ func TestReaderReconnectorCountsIdleStop(t *testing.T) {
 		{name: "terminal already observed", err: failure, want: true, read: true},
 		{name: "transient", err: xerrors.Retryable(failure)},
 		{name: "local deadline", err: context.DeadlineExceeded},
-		{name: "user close", err: errReaderClosed},
+		{name: "user close", err: errReaderClosed, check: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newTopicReaderTestEnv(t)
@@ -684,7 +703,9 @@ func TestReaderReconnectorCountsIdleStop(t *testing.T) {
 				},
 			}
 			if tc.check {
-				r.retrySettings.CheckError = func(topic.PublicCheckErrorRetryArgs) topic.PublicCheckRetryResult {
+				r.retrySettings.CheckError = func(args topic.PublicCheckErrorRetryArgs) topic.PublicCheckRetryResult {
+					require.NotErrorIs(t, args.Error, errReaderClosed)
+
 					return topic.PublicRetryDecisionDefault
 				}
 			}

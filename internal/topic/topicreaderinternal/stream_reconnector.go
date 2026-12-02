@@ -523,8 +523,8 @@ func (r *readerReconnector) countReconnectDecision(ctx context.Context, retry bo
 		return
 	}
 	cause = storedStreamError(request.oldReader, request.reason)
-	if xerrors.Is(cause, errReconnect) {
-		// This reconnect retired a healthy stream, so the request carries the failure.
+	if cause == nil || xerrors.Is(cause, errReconnect) {
+		// The stream is healthy or was retired healthy, so the request carries the failure.
 		cause = request.reason
 	}
 	r.countSessionError(request.oldReader, retry, cause)
@@ -537,7 +537,7 @@ func (r *readerReconnector) countIdleStreamStop(stream batchedStreamReader) {
 	// An idle reader can close before any read observes the stream failure.
 	// isRetriableError applies the same policy, including CheckError, as a read.
 	cause := storedStreamError(stream, nil)
-	if cause != nil && !r.isRetriableError(cause) {
+	if isSessionFailure(cause) && !r.isRetriableError(cause) {
 		r.countSessionError(stream, false, cause)
 	}
 }
@@ -553,10 +553,14 @@ func storedStreamError(stream batchedStreamReader, fallback error) error {
 	return s.err
 }
 
+// isSessionFailure excludes local cancellation and SDK close markers; a server Canceled status is a failure.
+func isSessionFailure(err error) bool {
+	return err != nil && !xerrors.IsContextError(err) &&
+		!xerrors.Is(err, errReaderClosed, errReconnect, errUnconnected, errReconnectRequestOutdated)
+}
+
 func (r *readerReconnector) countSessionError(stream batchedStreamReader, retry bool, err error) {
-	// Local cancellation is not a session failure; a server Canceled status is.
-	if err == nil || xerrors.IsContextError(err) ||
-		xerrors.Is(err, errReaderClosed, errReconnect, errUnconnected, errReconnectRequestOutdated) {
+	if !isSessionFailure(err) {
 		return
 	}
 	s, ok := stream.(*topicStreamReaderImpl)
