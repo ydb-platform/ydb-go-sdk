@@ -612,8 +612,8 @@ func TestReaderReconnectorCountsReadStopOnce(t *testing.T) {
 	require.NoError(t, r.CloseWithError(e.ctx, errReaderClosed))
 	require.Equal(t, []error{failure, failure, replacementErr}, failures)
 	require.Equal(t, []bool{false, true, false}, retries)
-	// Close classifies the idle stream failure once more; it was already counted.
-	require.Len(t, checks, 7)
+	// Close skips the retry policy for a stream whose stop was already counted.
+	require.Len(t, checks, 6)
 }
 
 func TestReaderReconnectorCountsRetryOfHealthyStream(t *testing.T) {
@@ -639,6 +639,35 @@ func TestReaderReconnectorCountsRetryOfHealthyStream(t *testing.T) {
 	require.NoError(t, r.reconnect(e.ctx, request.reason, request.oldReader))
 	require.NoError(t, r.CloseWithError(e.ctx, errReaderClosed))
 	require.Equal(t, []error{failure}, retries)
+}
+
+func TestReaderReconnectorCountsDecisionsOfRetiredStream(t *testing.T) {
+	e := newTopicReaderTestEnv(t)
+	failure := xerrors.Retryable(status.Error(codes.Unavailable, "transaction initialization failed"))
+	lateErr := status.Error(codes.PermissionDenied, "access revoked")
+	replacementErr := status.Error(codes.Unauthenticated, "token expired")
+	type decision struct {
+		retry bool
+		err   error
+	}
+	var decisions []decision
+	r := &readerReconnector{
+		streamVal:      e.reader,
+		readerConnect:  readerConnectFuncMock(readerConnectFuncAnswer{err: replacementErr}),
+		connectTimeout: time.Second,
+		tracer:         &trace.Topic{},
+		sessionError: func(retry bool, err error) {
+			decisions = append(decisions, decision{retry: retry, err: err})
+		},
+	}
+	r.initChannelsAndClock()
+	r.fireReconnectOnRetryableError(e.reader, failure)
+	request := xtest.Receive(t, r.reconnectFromBadStream, "transactional read retry")
+	// The old stream fails during the backoff, after the retry decision.
+	require.NoError(t, e.reader.CloseWithError(e.ctx, lateErr))
+	require.ErrorIs(t, r.reconnect(e.ctx, request.reason, request.oldReader), replacementErr)
+	require.NoError(t, r.CloseWithError(e.ctx, errReaderClosed))
+	require.Equal(t, []decision{{retry: true, err: failure}, {retry: false, err: replacementErr}}, decisions)
 }
 
 func TestReaderReconnectorCountsStopOfHealthyStream(t *testing.T) {

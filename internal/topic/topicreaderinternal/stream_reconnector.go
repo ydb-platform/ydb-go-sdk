@@ -212,7 +212,7 @@ func (r *readerReconnector) readWithReconnections(
 			continue
 		}
 		if r.sessionError != nil && err != nil && ctx.Err() == nil {
-			if cause := storedStreamError(stream, nil); errors.Is(err, cause) {
+			if cause := storedStreamError(stream); errors.Is(err, cause) {
 				r.countSessionError(stream, false, cause)
 			}
 		}
@@ -522,30 +522,27 @@ func (r *readerReconnector) countReconnectDecision(ctx context.Context, retry bo
 
 		return
 	}
-	cause = storedStreamError(request.oldReader, request.reason)
-	if cause == nil || xerrors.Is(cause, errReconnect) {
-		// The stream is healthy or was retired healthy, so the request carries the failure.
-		cause = request.reason
-	}
-	r.countSessionError(request.oldReader, retry, cause)
+	// The retry policy acted on the request reason, not on a later stream failure.
+	r.countSessionError(request.oldReader, retry, request.reason)
 }
 
 func (r *readerReconnector) countIdleStreamStop(stream batchedStreamReader) {
-	if r.sessionError == nil {
+	s, ok := stream.(*topicStreamReaderImpl)
+	if r.sessionError == nil || !ok || s.stopReported.Load() {
 		return
 	}
 	// An idle reader can close before any read observes the stream failure.
 	// isRetriableError applies the same policy, including CheckError, as a read.
-	cause := storedStreamError(stream, nil)
+	cause := storedStreamError(s)
 	if isSessionFailure(cause) && !r.isRetriableError(cause) {
-		r.countSessionError(stream, false, cause)
+		r.countSessionError(s, false, cause)
 	}
 }
 
-func storedStreamError(stream batchedStreamReader, fallback error) error {
+func storedStreamError(stream batchedStreamReader) error {
 	s, ok := stream.(*topicStreamReaderImpl)
 	if !ok {
-		return fallback
+		return nil
 	}
 	s.m.RLock()
 	defer s.m.RUnlock()
@@ -564,9 +561,15 @@ func (r *readerReconnector) countSessionError(stream batchedStreamReader, retry 
 		return
 	}
 	s, ok := stream.(*topicStreamReaderImpl)
-	if retry || !ok || s.stopReported.CompareAndSwap(false, true) {
-		r.sessionError(retry, err)
+	switch {
+	case !ok:
+	case retry:
+		// A retried stream is retired, so its later failures are not new decisions.
+		s.stopReported.Store(true)
+	case !s.stopReported.CompareAndSwap(false, true):
+		return
 	}
+	r.sessionError(retry, err)
 }
 
 func (r *readerReconnector) fireReconnectOnRetryableError(stream batchedStreamReader, err error) {
