@@ -748,6 +748,7 @@ func WithIgnoreTruncated() Option {
 // Warning: WithPanicCallback must be defined on start of all options
 // (before `WithTrace{Driver,Table,Scheme,Scripting,Coordination,Ratelimiter}` and other options)
 // If not defined - panic would not intercept with driver
+// Topic reader metric registry calls from metrics.WithTraces run outside its recovery scope.
 func WithPanicCallback(panicCallback func(e any)) Option {
 	return func(ctx context.Context, d *Driver) error {
 		d.panicCallback = panicCallback

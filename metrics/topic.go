@@ -76,7 +76,7 @@ func (c *topicReaderCounters) bind(
 ) (m internalConfig.TopicReaderMetrics) {
 	if details&topicMessageEvents != 0 {
 		messages := func(vec CounterVec) func(string, int) {
-			// Bound per topic for this reader; its selectors bound the topic set.
+			// Bound per topic for this reader (racing first uses may bind twice); its selectors bound the topic set.
 			var byTopic sync.Map
 
 			return func(topic string, count int) {
