@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/background"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicreader"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/gtrace"
@@ -83,6 +84,7 @@ type PartitionWorker struct {
 	// Tracing and logging fields
 	tracer     *trace.Topic
 	listenerID string
+	metrics    config.TopicReaderMetrics
 
 	messageQueue *xsync.UnboundedChan[unifiedMessage]
 	bgWorker     *background.Worker
@@ -141,7 +143,7 @@ func (w *PartitionWorker) Start(ctx context.Context) {
 }
 
 // AddUnifiedMessage adds a unified message to the processing queue
-func (w *PartitionWorker) AddUnifiedMessage(msg unifiedMessage) {
+func (w *PartitionWorker) AddUnifiedMessage(msg unifiedMessage) bool {
 	// Merge adjacent batches from the same server message without reordering control messages.
 	accepted := w.messageQueue.SendWithMerge(msg, func(last, next unifiedMessage) (unifiedMessage, bool) {
 		if last.BatchMessage == nil || next.BatchMessage == nil ||
@@ -162,6 +164,8 @@ func (w *PartitionWorker) AddUnifiedMessage(msg unifiedMessage) {
 	if !accepted {
 		w.freeBatchCredit(msg)
 	}
+
+	return accepted
 }
 
 // AddRawServerMessage sends a raw server message
@@ -177,12 +181,16 @@ func (w *PartitionWorker) AddMessagesBatch(
 	metadata rawtopiccommon.ServerMessageMetadata,
 	batch *topicreadercommon.PublicBatch,
 ) {
-	w.AddUnifiedMessage(unifiedMessage{
+	topic, count := topicreadercommon.BatchMetricSnapshot(batch, w.metrics.Received)
+	accepted := w.AddUnifiedMessage(unifiedMessage{
 		BatchMessage: &batchMessage{
 			ServerMessageMetadata: metadata,
 			Batch:                 batch,
 		},
 	})
+	if accepted && count > 0 {
+		w.metrics.Received(topic, count)
+	}
 }
 
 // Close stops the worker gracefully
@@ -357,6 +365,9 @@ func (w *PartitionWorker) callUserHandler(
 		messagesCount,
 	)
 
+	if w.metrics.Delivered != nil && messagesCount > 0 {
+		w.metrics.Delivered(session.Topic, messagesCount)
+	}
 	if err := w.userHandler.OnReadMessages(ctx, event); err != nil {
 		handlerErr := xerrors.WithStackTrace(err)
 		handlerTraceDone(handlerErr)

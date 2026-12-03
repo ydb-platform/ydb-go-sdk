@@ -217,6 +217,35 @@ func TestTopicListenerReconnectorRetryCallbackCanRetryPermanentError(t *testing.
 	require.NoError(t, stream.Close(ctx, ErrUserCloseTopic))
 }
 
+func TestTopicListenerReconnectorCountsSessionDecisions(t *testing.T) {
+	ctx := xtest.ContextWithCommonTimeout(xtest.Context(t), t)
+	first := status.Error(codes.DeadlineExceeded, "session timed out")
+	last := status.Error(codes.Unavailable, "replacement failed")
+	cfg := NewStreamListenerConfig()
+	setListenerRetryBackoff(&cfg, listenerTestBackoff{})
+	var checks, failures []error
+	var retries []bool
+	cfg.CheckError = func(args topic.PublicCheckErrorRetryArgs) topic.PublicCheckRetryResult {
+		checks = append(checks, args.Error)
+		if errors.Is(args.Error, first) {
+			return topic.PublicRetryDecisionRetry
+		}
+
+		return topic.PublicRetryDecisionStop
+	}
+	cfg.Metrics.SessionError = func(retry bool, err error) {
+		retries = append(retries, retry)
+		failures = append(failures, err)
+	}
+	lr := &TopicListenerReconnector{streamConfig: &cfg, client: freshStreamTopicClient{openError: last}}
+	_, err := lr.retryConnect(ctx, first)
+	require.ErrorIs(t, err, last)
+	require.Equal(t, []bool{true, false}, retries)
+	require.Equal(t, checks, failures)
+	require.ErrorIs(t, failures[0], first)
+	require.ErrorIs(t, failures[1], last)
+}
+
 func TestTopicListenerReconnectorResetsBackoffAfterStatusCodeChange(t *testing.T) {
 	ctx := xtest.Context(t)
 	backoffCalls := make(chan int, 2)
@@ -676,6 +705,7 @@ func TestTopicListenerReconnectorCloseDuringInitialBackoff(t *testing.T) {
 	ctx := xtest.Context(t)
 	backoffCalls := make(chan int, 1)
 	cfg := NewStreamListenerConfig()
+	cfg.Metrics.SessionError = func(bool, error) { t.Error("unexpected reconnect decision during shutdown") }
 	setListenerRetryBackoff(&cfg, listenerTestBackoff{delay: time.Hour, calls: backoffCalls})
 	listener, err := NewTopicListenerReconnector(
 		freshStreamTopicClient{openError: status.Error(codes.Canceled, "initial stream interrupted")},

@@ -336,6 +336,7 @@ func (c *Client) StartListener(
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	cfg.Metrics = c.cfg.ReaderMetrics.Bind(cfg.Consumer, cfg.ReaderName, true)
 
 	return topiclistener.NewTopicListener(&c.rawClient, &cfg, handler)
 }
@@ -365,7 +366,9 @@ func (c *Client) StartReader(
 	}
 	opts = append(defaultOpts, opts...)
 
-	internalReader, err := topicreaderinternal.NewReader(&c.rawClient, connector, consumer, readSelectors, opts...)
+	internalReader, err := topicreaderinternal.NewReader(
+		&c.rawClient, connector, c.cfg.ReaderMetrics, consumer, readSelectors, opts...,
+	)
 	if err != nil {
 		return nil, err
 	}

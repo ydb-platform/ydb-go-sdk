@@ -12,10 +12,17 @@ type Config struct {
 	config.Common
 
 	Trace              *trace.Topic
+	ReaderMetrics      config.TopicReaderMetricsConfig
 	MaxGrpcMessageSize int
 }
 
 type Option func(c *Config)
+
+func WithReaderMetrics(common *config.Common, endpoint, database string) Option {
+	return func(c *Config) {
+		c.ReaderMetrics = config.NewTopicReaderMetricsConfig(common, endpoint, database)
+	}
+}
 
 func PublicWithTrace(t trace.Topic) Option { //nolint:gocritic
 	return func(c *Config) {

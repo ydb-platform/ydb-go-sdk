@@ -43,6 +43,7 @@ type readerReconnector struct {
 	initErr                    error
 	tracer                     *trace.Topic
 	readerConnect              readerConnectFunc
+	sessionError               func(retry bool, err error)
 	reconnectFromBadStream     chan reconnectRequest
 	connectTimeout             time.Duration
 	readerID                   int64
@@ -60,6 +61,7 @@ func newReaderReconnector(
 	connectTimeout time.Duration,
 	retrySettings topic.RetrySettings,
 	tracer *trace.Topic,
+	sessionError func(retry bool, err error),
 ) *readerReconnector {
 	res := &readerReconnector{
 		readerID:       readerID,
@@ -69,6 +71,7 @@ func newReaderReconnector(
 		connectTimeout: connectTimeout,
 		logContext:     logContext,
 		tracer:         tracer,
+		sessionError:   sessionError,
 		retrySettings:  retrySettings,
 	}
 
@@ -208,6 +211,11 @@ func (r *readerReconnector) readWithReconnections(
 
 			continue
 		}
+		if r.sessionError != nil && err != nil && ctx.Err() == nil {
+			if cause := storedStreamError(stream); errors.Is(err, cause) {
+				r.countSessionError(stream, false, cause)
+			}
+		}
 
 		return res, err
 	}
@@ -245,6 +253,7 @@ func (r *readerReconnector) CloseWithError(ctx context.Context, reason error) er
 		// Make I/O calls outside the lock
 		if streamVal != nil {
 			streamCloseErr := streamVal.CloseWithError(ctx, xerrors.WithStackTrace(errReaderClosed))
+			r.countIdleStreamStop(streamVal)
 			if streamCancel != nil {
 				streamCancel(errReaderClosed)
 			}
@@ -328,6 +337,7 @@ func (r *readerReconnector) reconnectionLoop(ctx context.Context) {
 					return
 				}
 			} else {
+				r.countReconnectDecision(ctx, false, request)
 				_ = r.CloseWithError(ctx, stopRetryReason)
 				logCtx := r.logContext
 				gtrace.TopicOnReaderReconnect(r.tracer, &logCtx, request.reason)(stopRetryReason)
@@ -376,7 +386,7 @@ func (r *readerReconnector) reconnect(ctx context.Context, reason error, oldRead
 		_ = oldReader.CloseWithError(ctx, xerrors.WithStackTrace(errReconnect))
 	}
 
-	newStream, newStreamClose, err := r.connectWithTimeout()
+	newStream, newStreamClose, err := r.connectWithTimeout(newReconnectRequest(oldReader, reason))
 
 	switch {
 	case err == nil:
@@ -399,6 +409,9 @@ func (r *readerReconnector) reconnect(ctx context.Context, reason error, oldRead
 		})
 	default:
 		// unretriable error
+		if r.sessionError != nil && ctx.Err() == nil {
+			r.countSessionError(nil, false, err)
+		}
 		_ = r.CloseWithError(ctx, err)
 	}
 
@@ -430,12 +443,15 @@ func (r *readerReconnector) checkErrRetryMode(err error, retriesDuration time.Du
 	return topic.RetryDecision(err, r.retrySettings, retriesDuration)
 }
 
-func (r *readerReconnector) connectWithTimeout() (_ batchedStreamReader, _ context.CancelCauseFunc, err error) {
+func (r *readerReconnector) connectWithTimeout(
+	request reconnectRequest,
+) (_ batchedStreamReader, _ context.CancelCauseFunc, err error) {
 	bgContext := r.background.Context()
 
 	if err = bgContext.Err(); err != nil {
 		return nil, nil, err
 	}
+	r.countReconnectDecision(bgContext, true, request)
 
 	connectionContext, cancel := context.WithCancelCause(xcontext.ValueOnly(bgContext))
 
@@ -486,6 +502,74 @@ func (r *readerReconnector) WaitInit(ctx context.Context) error {
 	case <-r.background.Done():
 		return r.background.CloseReason()
 	}
+}
+
+func (r *readerReconnector) countReconnectDecision(ctx context.Context, retry bool, request reconnectRequest) {
+	if r.sessionError == nil || request.reason == nil || ctx.Err() != nil {
+		return
+	}
+
+	// Several reads can request the same reconnect. A previous connect failure
+	// can also leave the initial errUnconnected request in the queue.
+	var cause error
+	r.m.WithRLock(func() {
+		if request.oldReader == r.streamVal {
+			cause = r.streamErr
+		}
+	})
+	if cause != nil {
+		r.countSessionError(nil, retry, cause)
+
+		return
+	}
+	// The retry policy acted on the request reason, not on a later stream failure.
+	r.countSessionError(request.oldReader, retry, request.reason)
+}
+
+func (r *readerReconnector) countIdleStreamStop(stream batchedStreamReader) {
+	s, ok := stream.(*topicStreamReaderImpl)
+	if r.sessionError == nil || !ok || s.stopReported.Load() {
+		return
+	}
+	// An idle reader can close before any read observes the stream failure.
+	// isRetriableError applies the same policy, including CheckError, as a read.
+	cause := storedStreamError(s)
+	if isSessionFailure(cause) && !r.isRetriableError(cause) {
+		r.countSessionError(s, false, cause)
+	}
+}
+
+func storedStreamError(stream batchedStreamReader) error {
+	s, ok := stream.(*topicStreamReaderImpl)
+	if !ok {
+		return nil
+	}
+	s.m.RLock()
+	defer s.m.RUnlock()
+
+	return s.err
+}
+
+// isSessionFailure excludes local cancellation and SDK close markers; a server Canceled status is a failure.
+func isSessionFailure(err error) bool {
+	return err != nil && !xerrors.IsContextError(err) &&
+		!xerrors.Is(err, errReaderClosed, errReconnect, errUnconnected, errReconnectRequestOutdated)
+}
+
+func (r *readerReconnector) countSessionError(stream batchedStreamReader, retry bool, err error) {
+	if !isSessionFailure(err) {
+		return
+	}
+	s, ok := stream.(*topicStreamReaderImpl)
+	switch {
+	case !ok:
+	case retry:
+		// A retried stream is retired, so its later failures are not new decisions.
+		s.stopReported.Store(true)
+	case !s.stopReported.CompareAndSwap(false, true):
+		return
+	}
+	r.sessionError(retry, err)
 }
 
 func (r *readerReconnector) fireReconnectOnRetryableError(stream batchedStreamReader, err error) {

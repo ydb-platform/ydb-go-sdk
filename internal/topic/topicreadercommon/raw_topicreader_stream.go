@@ -15,19 +15,27 @@ type RawTopicReaderStream interface {
 var _ RawTopicReaderStream = &SyncedStream{}
 
 type SyncedStream struct {
-	m      sync.Mutex
-	stream RawTopicReaderStream
+	m             sync.Mutex
+	stream        RawTopicReaderStream
+	receivedBytes func(int)
 }
 
-func NewSyncedStream(stream RawTopicReaderStream) *SyncedStream {
+func NewSyncedStream(stream RawTopicReaderStream, receivedBytes func(int)) *SyncedStream {
 	return &SyncedStream{
-		stream: stream,
+		stream:        stream,
+		receivedBytes: receivedBytes,
 	}
 }
 
 func (s *SyncedStream) Recv() (rawtopicreader.ServerMessage, error) {
-	// not need synced
-	return s.stream.Recv()
+	msg, err := s.stream.Recv()
+	if s.receivedBytes != nil && err == nil {
+		if response, ok := msg.(*rawtopicreader.ReadResponse); ok && response.BytesSize > 0 {
+			s.receivedBytes(response.BytesSize)
+		}
+	}
+
+	return msg, err
 }
 
 func (s *SyncedStream) Send(msg rawtopicreader.ClientMessage) error {

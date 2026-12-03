@@ -1,6 +1,7 @@
 package metrics
 
-// Counter counts value
+// Counter counts values. Implementations may also expose Add(int64) or
+// Add(float64) for batched increments.
 type Counter interface {
 	Inc()
 }
