@@ -1778,6 +1778,18 @@ func TestZeroValue(t *testing.T) {
 		require.Equal(t, "0", v.Yql())
 	})
 
+	t.Run("WidePrimitive", func(t *testing.T) {
+		for _, tt := range []types.Type{types.Date32, types.Datetime64, types.Timestamp64, types.Interval64} {
+			require.Equal(t, tt, ZeroValue(tt).Type())
+		}
+	})
+
+	t.Run("ConstructedEmptyTypes", func(t *testing.T) {
+		for _, tt := range []types.Type{types.NewVoid(), types.NewEmptyList(), types.NewEmptyDict()} {
+			require.Equal(t, tt, ZeroValue(tt).Type())
+		}
+	})
+
 	t.Run("Optional", func(t *testing.T) {
 		v := ZeroValue(types.NewOptional(types.Int32))
 		require.NotNil(t, v)
@@ -1810,6 +1822,7 @@ func TestZeroValue(t *testing.T) {
 	t.Run("Dict", func(t *testing.T) {
 		v := ZeroValue(types.NewDict(types.Int32, types.Text))
 		require.NotNil(t, v)
+		require.Equal(t, "Dict<Int32,Utf8>", v.Type().Yql())
 	})
 
 	t.Run("EmptyDict", func(t *testing.T) {
@@ -1937,6 +1950,22 @@ func TestDate32Value(t *testing.T) {
 		v := Date32ValueFromTime(now)
 		require.NotNil(t, v)
 		require.Equal(t, types.Date32, v.Type())
+	})
+
+	t.Run("FromTimeBeforeEpoch", func(t *testing.T) {
+		for _, tt := range []struct {
+			t   time.Time
+			exp int32
+		}{
+			{t: time.Date(1970, 1, 1, 12, 0, 0, 0, time.UTC), exp: 0},
+			{t: time.Date(1969, 12, 31, 0, 0, 0, 0, time.UTC), exp: -1},
+			{t: time.Date(1969, 12, 31, 12, 0, 0, 0, time.UTC), exp: -1},
+			{t: time.Date(1969, 12, 30, 23, 59, 59, 0, time.UTC), exp: -2},
+		} {
+			v := Date32ValueFromTime(tt.t)
+			require.Equal(t, Date32Value(tt.exp), v)
+			require.Equal(t, fmt.Sprintf("Date32(%q)", tt.t.Format(LayoutDate)), v.Yql())
+		}
 	})
 }
 

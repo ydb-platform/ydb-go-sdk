@@ -212,14 +212,16 @@ func Parse(s string, precision, scale uint32) (*big.Int, error) {
 		v.Mul(v, ten)
 		v.Add(v, big.NewInt(int64(c-'0')))
 
-		if !dot && v.Cmp(zero) > 0 && integral == 0 {
-			if neg {
-				return neginf, nil
-			}
+		if !dot && v.Cmp(zero) > 0 { // leading zeros do not take integral digits
+			if integral == 0 {
+				if neg {
+					return v.Set(neginf), nil
+				}
 
-			return inf, nil
+				return v.Set(inf), nil
+			}
+			integral--
 		}
-		integral--
 	}
 	//nolint:nestif
 	if len(s) > 0 { // Characters remaining.
@@ -300,7 +302,7 @@ func Format(x *big.Int, precision, scale uint32, trimTrailingZeros bool) string 
 		d := int(digit.Int64())
 		if d != 0 || scale == 0 || pos > 0 {
 			const numbers = "0123456789"
-			if d != 0 {
+			if d != 0 || scale == 0 { // scale == 0: integer part, its zeros are significant
 				trimTrailingZeros = false
 			}
 			if !trimTrailingZeros {
