@@ -1,5 +1,8 @@
 * Added automatic long polling for endpoint discovery when supported by the server
 
+## v3.158.6
+* Fixed `options.WithAlterColumnFamilies` filling `add_column_families` instead of `alter_column_families` in the alter table request
+
 ## v3.158.5
 * Fixed `db.Discovery().WhoAmI()`, which did not request user groups from the server, so `WhoAmI.Groups` was always empty
 
