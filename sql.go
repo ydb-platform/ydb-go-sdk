@@ -116,6 +116,16 @@ func WithTxControl(ctx context.Context, txControl *tx.Control) context.Context {
 	return tx.WithTxControl(ctx, txControl)
 }
 
+// WithOnTxBegin registers a callback on the context passed to [sql.DB.BeginTx] or [sql.Conn.BeginTx].
+// The Query Service driver calls it synchronously with the native transaction identifier before BeginTx returns.
+// The callback parameter can be declared as [table.TransactionIdentifier].
+// BeginTx skips the callback for fake transactions (see [WithFakeTx]) and Table Service transactions.
+//
+// Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
+func WithOnTxBegin(ctx context.Context, onBegin func(transaction tx.Identifier)) context.Context {
+	return xquery.WithOnTxBegin(ctx, onBegin)
+}
+
 // WithCommitTxContext modifies context to request commit along with the query execution.
 // When used inside a database/sql transaction, the next ExecContext or QueryContext call
 // will commit the transaction together with the query in a single RPC call.

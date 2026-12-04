@@ -1,3 +1,5 @@
+* Added `ydb.WithOnTxBegin` to capture the native transaction identifier when `database/sql` starts a Query Service transaction
+
 ## v3.158.5
 * Fixed `db.Discovery().WhoAmI()`, which did not request user groups from the server, so `WhoAmI.Groups` was always empty
 
