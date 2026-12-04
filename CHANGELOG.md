@@ -1,3 +1,5 @@
+* Fixed panic in `types.ZeroValue` for `Date32`, `Datetime64`, `Timestamp64`, `Interval64`, `Void`, `EmptyList` and `EmptyDict` types
+
 ## v3.158.9
 * Fixed `Date32` value built from a `time.Time` before the Unix epoch with a non-midnight time of day: it was rounded to the next day (for example `1969-12-31T12:00:00Z` became `1970-01-01`)
 
