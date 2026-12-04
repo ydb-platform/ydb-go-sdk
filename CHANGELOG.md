@@ -1,6 +1,23 @@
 * Deprecated `trace.Driver.OnConnDial` and `trace.Driver.OnConnPark`. The driver no longer emits these events
 * Changed `WithConnectionTTL` to use gRPC idle mode so active streams keep their transport open even between messages
 
+## v3.158.13
+* Fixed `topic.Client.Create` not sending operation params (sync operation mode, `ydb.WithOperationTimeout` and `ydb.WithOperationCancelAfter` values) in the create topic request
+* Fixed `sugar.Result`, which dropped non-EOF errors of `NextResultSet` and `NextRow` and always returned `nil` from `Err()`, so a failed read looked like a normal end of rows
+
+## v3.158.12
+* Fixed corrupted non-ASCII characters in `sugar.KV.Keys` patterns that contain a character class (for example `ключ[12]`), so such patterns matched no keys
+* Fixed panic `reflect.Value.Bytes of unaddressable byte array` in `database/sql` query arguments of a byte array type (for example `[32]byte`), which are now bound as `String` like byte slices
+
+## v3.158.11
+* Fixed scanning of a `NULL` optional value into a non-pointer destination: the destination kept its previous value instead of being reset to the zero value
+
+## v3.158.10
+* Fixed panic in `types.ZeroValue` for `Date32`, `Datetime64`, `Timestamp64`, `Interval64`, `Void`, `EmptyList` and `EmptyDict` types
+
+## v3.158.9
+* Fixed `Date32` value built from a `time.Time` before the Unix epoch with a non-midnight time of day: it was rounded to the next day (for example `1969-12-31T12:00:00Z` became `1970-01-01`)
+
 ## v3.158.8
 * Fixed `operation.Client.Get`, which returned an error for any operation whose metadata is not `Ydb.Query.ExecuteScriptMetadata` (for example a build index operation) and did not fill `ID` and `ConsumedUnits` of the result
 
