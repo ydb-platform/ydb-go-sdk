@@ -2814,15 +2814,14 @@ func TestBalancerDiscoveryDropDestroysParkedConnection(t *testing.T) {
 	node2Conn := connByNodeID(balancer, node2)
 	require.NotNil(t, node2Conn)
 
-	require.Eventually(t, func() bool {
+	isParked := func() bool {
 		return node2Conn.State() == state.Offline &&
 			node2Channel.GetState() == connectivity.Idle && server.activeGRPCConns() == 1
-	}, time.Second, 10*time.Millisecond, "connection TTL must park the node transport")
+	}
+	require.Eventually(t, isParked, time.Second, 10*time.Millisecond, "connection TTL must park the node transport")
 	dialWhoAmI(t, balancer, node2)
 	require.Same(t, node2Channel, channels[node2], "the RPC must reuse the idle channel")
-	require.Eventually(t, func() bool {
-		return node2Channel.GetState() == connectivity.Idle
-	}, time.Second, 10*time.Millisecond)
+	require.Eventually(t, isParked, time.Second, 10*time.Millisecond)
 
 	// Discovery #2: keep both nodes and establish the quarantine generation.
 	require.NoError(t, balancer.clusterDiscoveryAttemptWithDial(ctx))
