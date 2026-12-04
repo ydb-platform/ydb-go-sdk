@@ -2,6 +2,7 @@ package balancer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -74,7 +75,8 @@ type Balancer struct {
 	policy          policy.Policy
 	discoveryConfig *discoveryConfig.Config
 	pool            *conn.Pool
-	discoveryLoop   discoveryController
+	discoveryLoop   *discoveryWorker
+	pollAt          time.Time // Only the discovery worker reads and updates the next poll time.
 
 	address string
 	cc      atomic.Pointer[grpc.ClientConn]
@@ -186,7 +188,7 @@ func (b *Balancer) clusterDiscoveryAttemptWithDial(ctx context.Context, hash []b
 		b.driverConfig.Database(),
 	)
 	defer func() {
-		onDone(finalErr)
+		onDone(discoveryTraceError(ctx, finalErr))
 	}()
 
 	cc, err := b.discoveryConn(ctx)
@@ -209,12 +211,13 @@ func (b *Balancer) clusterDiscoveryAttempt(
 		b.driverConfig.Database(),
 	)
 	defer func() {
-		onDone(finalErr)
+		onDone(discoveryTraceError(ctx, finalErr))
 	}()
 
 	snapshot, err := b.discover(ctx, cc, hash)
 	if err != nil {
-		if len(hash) > 0 && ctx.Err() != nil && xerrors.IsTransportError(err, codes.DeadlineExceeded, codes.Canceled) {
+		if len(hash) > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) &&
+			(errors.Is(err, context.DeadlineExceeded) || xerrors.IsTransportError(err, codes.DeadlineExceeded)) {
 			return hash, nil
 		}
 
@@ -226,6 +229,9 @@ func (b *Balancer) clusterDiscoveryAttempt(
 		if err != nil {
 			return nil, xerrors.WithStackTrace(err)
 		}
+	}
+	if len(hash) == 0 {
+		b.acknowledgeDiscovery()
 	}
 	b.applyDiscoveredEndpoints(ctx, snapshot.Endpoints, snapshot.Location)
 
@@ -367,7 +373,7 @@ func (b *Balancer) Close(ctx context.Context) (err error) {
 	}()
 
 	if discoveryLoop != nil {
-		discoveryLoop.Stop()
+		discoveryLoop.stop()
 	}
 
 	b.releaseStateConns(ctx, oldState)
@@ -379,33 +385,34 @@ func (b *Balancer) Close(ctx context.Context) (err error) {
 	return nil
 }
 
-func makeDiscoveryFunc(
-	driverConfig *config.Config, discoveryConfig *discoveryConfig.Config,
-) func(ctx context.Context, cc *grpc.ClientConn, hash []byte) (internalDiscovery.Snapshot, error) {
-	return func(ctx context.Context, cc *grpc.ClientConn, hash []byte) (internalDiscovery.Snapshot, error) {
-		ctx, traceID, err := meta.TraceID(ctx)
-		if err == nil {
-			ctx, err = driverConfig.Meta().DiscoveryContext(ctx)
-		}
-		if err != nil {
-			return internalDiscovery.Snapshot{}, xerrors.WithStackTrace(
-				fmt.Errorf("failed to enrich context with meta, traceID %q: %w", traceID, err),
-			)
-		}
-
-		snapshot, err := internalDiscovery.Discover(ctx,
-			Ydb_Discovery_V1.NewDiscoveryServiceClient(cc), discoveryConfig, hash,
-		)
-		if err != nil {
-			return internalDiscovery.Snapshot{}, xerrors.WithStackTrace(
-				fmt.Errorf("failed to discover database %q (address %q, traceID %q): %w",
-					driverConfig.Database(), driverConfig.Endpoint(), traceID, err,
-				),
-			)
-		}
-
-		return snapshot, nil
+func (b *Balancer) discoverEndpoints(
+	ctx context.Context, cc *grpc.ClientConn, hash []byte,
+) (internalDiscovery.Snapshot, error) {
+	ctx, traceID, err := meta.TraceID(ctx)
+	if err == nil {
+		ctx, err = b.driverConfig.Meta().DiscoveryContext(ctx)
 	}
+	if err != nil {
+		return internalDiscovery.Snapshot{}, xerrors.WithStackTrace(
+			fmt.Errorf("failed to enrich context with meta, traceID %q: %w", traceID, err),
+		)
+	}
+
+	if len(hash) > 0 {
+		b.pollAt = b.discoveryConfig.Clock().Now().Add(minPollInterval)
+	}
+	snapshot, err := internalDiscovery.Discover(ctx,
+		Ydb_Discovery_V1.NewDiscoveryServiceClient(cc), b.discoveryConfig, hash,
+	)
+	if err != nil {
+		return internalDiscovery.Snapshot{}, xerrors.WithStackTrace(
+			fmt.Errorf("failed to discover database %q (address %q, traceID %q): %w",
+				b.driverConfig.Database(), b.driverConfig.Endpoint(), traceID, err,
+			),
+		)
+	}
+
+	return snapshot, nil
 }
 
 func New(ctx context.Context, driverConfig *config.Config, pool *conn.Pool, opts ...discoveryConfig.Option) (
@@ -448,7 +455,7 @@ func New(ctx context.Context, driverConfig *config.Config, pool *conn.Pool, opts
 		b.random = xrand.New(xrand.WithSeed(time.Now().UnixNano()))
 	}
 
-	b.discover = makeDiscoveryFunc(b.driverConfig, b.discoveryConfig)
+	b.discover = b.discoverEndpoints
 	if !policy.SingleConnection() && b.discoveryConfig.Interval() <= 0 {
 		return nil, xerrors.WithStackTrace(errPeriodicDiscoveryDisabled)
 	}
@@ -462,7 +469,7 @@ func New(ctx context.Context, driverConfig *config.Config, pool *conn.Pool, opts
 		if err != nil {
 			return nil, xerrors.WithStackTrace(err)
 		}
-		b.discoveryLoop = b.startDiscovery(hash)
+		b.startDiscovery(hash)
 	}
 
 	return b, nil
@@ -548,18 +555,16 @@ func (b *Balancer) connections() *connectionsState {
 }
 
 func (b *Balancer) forceDiscovery() {
-	discoveryLoop := b.currentDiscoveryLoop()
-
-	if discoveryLoop != nil {
-		discoveryLoop.Force()
-	}
-}
-
-func (b *Balancer) currentDiscoveryLoop() discoveryController {
+	var interrupt context.CancelFunc
 	b.closeMu.Lock()
-	defer b.closeMu.Unlock()
+	if w := b.discoveryLoop; w != nil {
+		interrupt = w.interrupt
+	}
+	b.closeMu.Unlock()
 
-	return b.discoveryLoop
+	if interrupt != nil {
+		interrupt()
+	}
 }
 
 func (b *Balancer) nextConn(ctx context.Context) (c conn.Conn, err error) {

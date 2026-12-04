@@ -61,9 +61,7 @@ func Discover(
 
 	response, err := client.ListEndpoints(ctx, &request)
 	if err != nil {
-		return Snapshot{}, xerrors.WithStackTrace(
-			xerrors.TransportError(err),
-		)
+		return Snapshot{}, xerrors.WithStackTrace(xerrors.Transport(err))
 	}
 
 	if response.GetOperation().GetStatus() != Ydb.StatusIds_SUCCESS {

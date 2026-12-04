@@ -132,6 +132,13 @@ func TestDiscover(t *testing.T) {
 		require.True(t, xerrors.IsTransportError(err, grpcCodes.Unavailable))
 		require.True(t, retry.Check(err).MustRetry(true), "must retry")
 	})
+	t.Run("CanceledByInterceptor", func(t *testing.T) {
+		client := NewMockDiscoveryServiceClient(gomock.NewController(t))
+		client.EXPECT().ListEndpoints(gomock.Any(), gomock.Any()).Return(nil, context.Canceled)
+		snapshot, err := Discover(xtest.Context(t), client, config.New(), nil)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, Snapshot{}, snapshot)
+	})
 	t.Run("OperationError", func(t *testing.T) {
 		ctx := xtest.Context(t)
 		ctrl := gomock.NewController(t)
@@ -214,6 +221,33 @@ func TestDiscover(t *testing.T) {
 			),
 		}, snapshot.Endpoints)
 	})
+}
+
+func TestClientDiscover(t *testing.T) {
+	client := NewMockDiscoveryServiceClient(gomock.NewController(t))
+	client.EXPECT().ListEndpoints(gomock.Any(), &Ydb_Discovery.ListEndpointsRequest{
+		Database: "test",
+	}).Return(&Ydb_Discovery.ListEndpointsResponse{
+		Operation: &Ydb_Operations.Operation{
+			Ready:  true,
+			Status: Ydb.StatusIds_SUCCESS,
+			Result: xtest.Must(anypb.New(&Ydb_Discovery.ListEndpointsResult{
+				Endpoints:    []*Ydb_Discovery.EndpointInfo{{Address: "node", Port: 2135}},
+				SnapshotHash: []byte("current hash"),
+			})),
+		},
+	}, nil)
+	cfg := config.New(
+		config.WithDatabase("test"),
+		config.WithMeta(meta.New("test", nil, nil)),
+	)
+	discoveryClient := &Client{config: cfg, client: client}
+
+	endpoints, err := discoveryClient.Discover(t.Context())
+
+	require.NoError(t, err)
+	require.Len(t, endpoints, 1)
+	require.Equal(t, "node:2135", endpoints[0].Address())
 }
 
 func TestBridgePileState(t *testing.T) {

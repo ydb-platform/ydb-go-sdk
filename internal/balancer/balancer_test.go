@@ -201,7 +201,7 @@ func TestApplyDiscoveredEndpointsMaxConnections(t *testing.T) {
 	require.ElementsMatch(t, []uint32{1, 2}, activeNodeIDs(b), "healthy active set must remain sticky")
 
 	forceCalls := 0
-	b.discoveryLoop = &stubDiscoveryLoop{forceFn: func() { forceCalls++ }}
+	b.discoveryLoop = &discoveryWorker{stop: func() {}, interrupt: func() { forceCalls++ }}
 	banned := connByNodeID(b, 1)
 	b.ban(ctx, banned, errors.New("overloaded"))
 	b.ban(ctx, banned, errors.New("duplicate overloaded"))
@@ -557,8 +557,8 @@ func TestBalancer_Close(t *testing.T) {
 
 		stopCalled := make(chan struct{})
 		closeMuFreeDuringStop := false
-		b.discoveryLoop = &stubDiscoveryLoop{
-			stopFn: func() {
+		b.discoveryLoop = &discoveryWorker{
+			stop: func() {
 				if b.closeMu.TryLock() {
 					closeMuFreeDuringStop = true
 					b.closeMu.Unlock()
@@ -680,7 +680,7 @@ func TestBalancer_CloseRacesWithNextConnDiscoveryLoop(t *testing.T) {
 	b := &Balancer{
 		driverConfig:  cfg,
 		pool:          pool,
-		discoveryLoop: &stubDiscoveryLoop{},
+		discoveryLoop: &discoveryWorker{stop: func() {}, interrupt: func() {}},
 	}
 	connections := newConnectionsState(
 		[]conn.Conn{baseConn},
@@ -795,23 +795,6 @@ func (c *blockingStateConn) State() state.State {
 	<-c.releaseState
 
 	return state.Destroyed
-}
-
-type stubDiscoveryLoop struct {
-	stopFn  func()
-	forceFn func()
-}
-
-func (s *stubDiscoveryLoop) Stop() {
-	if s.stopFn != nil {
-		s.stopFn()
-	}
-}
-
-func (s *stubDiscoveryLoop) Force() {
-	if s.forceFn != nil {
-		s.forceFn()
-	}
 }
 
 // Mock resolver
@@ -962,8 +945,8 @@ func TestBalancerForceDiscovery(t *testing.T) {
 	forceCalled := false
 	closeMuFreeDuringForce := false
 	b := &Balancer{}
-	b.discoveryLoop = &stubDiscoveryLoop{
-		forceFn: func() {
+	b.discoveryLoop = &discoveryWorker{
+		interrupt: func() {
 			forceCalled = true
 			if b.closeMu.TryLock() {
 				closeMuFreeDuringForce = true
@@ -1000,7 +983,7 @@ func TestBalancerForcesDiscoveryWhenMostConnectionsAreBanned(t *testing.T) {
 	defer func() { require.NoError(t, pool.RemoveRef(ctx)) }()
 	balancer := &Balancer{
 		driverConfig: config.New(), pool: pool,
-		discoveryLoop: &stubDiscoveryLoop{forceFn: func() {
+		discoveryLoop: &discoveryWorker{stop: func() {}, interrupt: func() {
 			forceCalls++
 		}},
 	}
