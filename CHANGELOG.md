@@ -1,3 +1,4 @@
+## v3.158.7
 * Fixed `ydb.WithDefaultQueryMode` connector option being ignored for `data`, `scan`, `scheme` and `scripting` modes: the option now selects the table service processor, as the `go_query_mode` DSN parameter does
 
 ## v3.158.6
