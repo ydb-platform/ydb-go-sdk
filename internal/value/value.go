@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/big"
 	"reflect"
 	"sort"
@@ -558,7 +559,8 @@ func Date32Value(v int32) date32Value {
 }
 
 func Date32ValueFromTime(t time.Time) date32Value {
-	return date32Value(uint64(t.Unix() / 24 / 60 / 60))
+	// floor, not truncation: a time before the epoch belongs to the earlier day
+	return date32Value(math.Floor(float64(t.Unix()) / 24 / 60 / 60))
 }
 
 type datetimeValue uint32
@@ -1846,8 +1848,8 @@ func (v *optionalValue) castTo(dst any) error {
 
 	if inner.Kind() != reflect.Pointer {
 		if v.value == nil {
-			if ptr.CanAddr() {
-				ptr.SetZero()
+			if inner.CanSet() {
+				inner.SetZero()
 			}
 
 			return nil
@@ -3117,7 +3119,7 @@ func YSONValue(v []byte) ysonValue {
 	return v
 }
 
-//nolint:funlen
+//nolint:funlen,gocyclo
 func zeroPrimitiveValue(t types.Primitive) Value {
 	switch t {
 	case types.Bool:
@@ -3156,14 +3158,26 @@ func zeroPrimitiveValue(t types.Primitive) Value {
 	case types.Date:
 		return DateValue(0)
 
+	case types.Date32:
+		return Date32Value(0)
+
 	case types.Datetime:
 		return DatetimeValue(0)
+
+	case types.Datetime64:
+		return Datetime64Value(0)
 
 	case types.Timestamp:
 		return TimestampValue(0)
 
+	case types.Timestamp64:
+		return Timestamp64Value(0)
+
 	case types.Interval:
 		return IntervalValue(0)
+
+	case types.Interval64:
+		return Interval64Value(0)
 
 	case types.Text:
 		return TextValue("")
@@ -3217,10 +3231,10 @@ func ZeroValue(t types.Type) Value {
 	case types.Optional:
 		return NullValue(t.InnerType())
 
-	case *types.Void:
+	case types.Void, *types.Void:
 		return VoidValue()
 
-	case *types.List, *types.EmptyList:
+	case *types.List, types.EmptyList, *types.EmptyList:
 		return &listValue{
 			t: t,
 		}
@@ -3232,7 +3246,7 @@ func ZeroValue(t types.Type) Value {
 		return &dictValue{
 			t: t,
 		}
-	case *types.EmptyDict:
+	case types.EmptyDict, *types.EmptyDict:
 		return &dictValue{
 			t: t,
 		}

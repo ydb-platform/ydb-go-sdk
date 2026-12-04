@@ -404,6 +404,37 @@ func TestParse(t *testing.T) {
 	}
 }
 
+func TestParseOverflowReturnsCopy(t *testing.T) {
+	for _, tt := range []struct {
+		s         string
+		precision uint32
+		scale     uint32
+	}{
+		{s: "10", precision: 1, scale: 0},
+		{s: "-10", precision: 1, scale: 0},
+		{s: "05", precision: 1, scale: 1},
+		{s: "-05", precision: 1, scale: 1},
+	} {
+		t.Run(tt.s, func(t *testing.T) {
+			want := Inf()
+			if tt.s[0] == '-' {
+				want.Neg(want)
+			}
+
+			got, err := Parse(tt.s, tt.precision, tt.scale)
+			require.NoError(t, err)
+			require.Equal(t, 0, want.Cmp(got))
+			// Restore shared state if the regression is present.
+			defer got.Set(want)
+			got.SetInt64(0)
+
+			next, err := Parse(tt.s, tt.precision, tt.scale)
+			require.NoError(t, err)
+			require.Equal(t, 0, want.Cmp(next), "mutating a previous result changed infinity")
+		})
+	}
+}
+
 func TestIsInfNaNErr(t *testing.T) {
 	t.Run("IsInf", func(t *testing.T) {
 		require.True(t, IsInf(Inf()))
