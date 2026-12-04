@@ -1,3 +1,4 @@
+## v3.158.10
 * Fixed panic in `types.ZeroValue` for `Date32`, `Datetime64`, `Timestamp64`, `Interval64`, `Void`, `EmptyList` and `EmptyDict` types
 
 ## v3.158.9
