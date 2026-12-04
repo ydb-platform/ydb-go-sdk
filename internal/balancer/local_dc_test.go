@@ -120,6 +120,17 @@ func TestDetectLocalDC(t *testing.T) {
 		require.Equal(t, "", res)
 		require.Error(t, err)
 	})
+	t.Run("Canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(ctx)
+		cancel()
+
+		dc, err := detectLocalDC(ctx, []endpoint.Endpoint{
+			&mock.Endpoint{LocationField: "a", AddrField: "127.0.0.1:0"},
+			&mock.Endpoint{LocationField: "b", AddrField: "127.0.0.2:0"},
+		})
+		require.Empty(t, dc)
+		require.ErrorIs(t, err, context.Canceled)
+	})
 	t.Run("OneDC", func(t *testing.T) {
 		res, err := detectLocalDC(ctx, []endpoint.Endpoint{
 			&mock.Endpoint{LocationField: "a"},
@@ -151,7 +162,7 @@ func TestLocalDCDiscovery(t *testing.T) {
 		},
 	}
 
-	_, err := r.clusterDiscoveryAttempt(ctx, nil, nil)
+	_, err := r.clusterDiscoveryAttempt(ctx, nil, discoveryAttempt{})
 	require.NoError(t, err)
 
 	for range 100 {

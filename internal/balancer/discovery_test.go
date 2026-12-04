@@ -20,11 +20,29 @@ import (
 	userBalancers "github.com/ydb-platform/ydb-go-sdk/v3/balancers"
 	"github.com/ydb-platform/ydb-go-sdk/v3/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/state"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery"
 	discoveryConfig "github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/mock"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
+
+func TestDiscoveryPeriodicSchedule(t *testing.T) {
+	const interval = 10 * time.Second
+	d := newDiscoveryTest(t, interval, "")
+	d.advance(interval)
+	first := d.next("")
+	d.clock.Advance(4 * time.Second)
+	first.reply <- discoveryReply{node: 1}
+
+	d.advance(6 * time.Second)
+	slow := d.next("")
+	d.clock.Advance(24 * time.Second)
+	slow.reply <- discoveryReply{node: 1}
+	d.next("").reply <- discoveryReply{node: 1}
+	d.advance(6 * time.Second)
+	d.next("")
+}
 
 func TestAdaptiveDiscovery(t *testing.T) {
 	const interval = 2 * time.Second
@@ -45,7 +63,7 @@ func TestAdaptiveDiscovery(t *testing.T) {
 	pollB.reply <- discoveryReply{hash: "C", node: 4}
 	d.next("C").reply <- discoveryReply{node: 5}
 
-	d.advance(interval)
+	d.advance(interval - 750*time.Millisecond)
 	periodic := d.next("")
 	require.Equal(t, []uint32{5}, activeNodeIDs(d.balancer))
 	periodic.reply <- discoveryReply{hash: "D", node: 6}
@@ -75,7 +93,9 @@ func TestDiscoveryPollErrorRecovery(t *testing.T) {
 
 	d.advance(time.Second)
 	d.next("").reply <- discoveryReply{hash: "C", node: 3}
-	d.advance(interval - time.Second)
+	d.advance(interval - 2*time.Second)
+	d.next("").reply <- discoveryReply{hash: "C", node: 3}
+	d.advance(time.Second)
 	d.next("C").reply <- discoveryReply{hash: "D", node: 4}
 	d.advance(250 * time.Millisecond)
 	d.next("D").reply <- discoveryReply{err: unavailable}
@@ -181,7 +201,7 @@ func TestDiscoveryForcePreservesBackoff(t *testing.T) {
 	require.Equal(t, []uint32{1}, activeNodeIDs(d.balancer))
 	recovery.reply <- discoveryReply{node: 2}
 
-	d.advance(interval)
+	d.advance(interval - 3*time.Second)
 	d.next("").reply <- discoveryReply{err: unavailable}
 	d.advance(time.Second)
 	d.next("")
@@ -205,7 +225,7 @@ func TestDiscoveryPollDeadlineKeepsSnapshot(t *testing.T) {
 		poll = d.next("B")
 		require.Same(t, state, d.balancer.connections())
 	}
-	d.expire(poll, deadlines, 10*time.Second)
+	d.expire(poll, deadlines, 9*time.Second)
 	full := d.next("")
 	require.Same(t, state, d.balancer.connections())
 	full.reply <- discoveryReply{hash: "C", node: 3}
@@ -217,20 +237,39 @@ func TestDiscoveryPollDeadlineKeepsSnapshot(t *testing.T) {
 	require.Equal(t, []uint32{4}, activeNodeIDs(d.balancer))
 }
 
-func TestDiscoveryFullRefreshContinuesWhenHashChanges(t *testing.T) {
-	const interval = 30 * time.Second
+func TestDiscoveryPollsKeepDroppedConnectionsUntilFullRefresh(t *testing.T) {
+	const interval = 4 * time.Second
 	d := newDiscoveryTest(t, interval, "A")
-	hashes := []string{"A", "B", "C", "D"}
-	for i, hash := range hashes[:len(hashes)-1] {
-		poll := d.next(hash)
-		d.clock.Advance(10 * time.Second)
-		poll.reply <- discoveryReply{hash: hashes[i+1], node: uint32(i + 2)}
-	}
+	poll := d.next("A")
+	dropped := connByNodeID(d.balancer, 1)
+	require.NotNil(t, dropped)
+
+	d.clock.Advance(time.Second)
+	poll.reply <- discoveryReply{hash: "B", node: 2}
+	poll = d.next("B")
+	returning := connByNodeID(d.balancer, 2)
+	require.NotNil(t, returning)
+
+	d.clock.Advance(time.Second)
+	poll.reply <- discoveryReply{hash: "C", node: 3}
+	poll = d.next("C")
+	require.NotEqual(t, state.Destroyed, dropped.State())
+
+	d.clock.Advance(time.Second)
+	poll.reply <- discoveryReply{hash: "D", node: 4}
+	poll = d.next("D")
+	require.NotEqual(t, state.Destroyed, returning.State())
+
+	d.clock.Advance(time.Second)
+	poll.reply <- discoveryReply{hash: "E", node: 2}
 	full := d.next("")
-	require.Equal(t, []uint32{4}, activeNodeIDs(d.balancer))
-	full.reply <- discoveryReply{hash: "D", node: 5}
-	d.next("D")
-	require.Equal(t, []uint32{5}, activeNodeIDs(d.balancer))
+	require.NotEqual(t, state.Destroyed, dropped.State())
+	require.Same(t, returning, connByNodeID(d.balancer, 2))
+
+	full.reply <- discoveryReply{hash: "E", node: 2}
+	d.next("E")
+	require.Equal(t, state.Destroyed, dropped.State())
+	require.Same(t, returning, connByNodeID(d.balancer, 2))
 }
 
 func TestDiscoveryFullDeadlineAndClose(t *testing.T) {

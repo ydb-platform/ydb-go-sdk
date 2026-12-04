@@ -147,7 +147,7 @@ func TestApplyDiscoveredEndpoints(t *testing.T) {
 	e2 := endpoint.New("e2.example:2135", endpoint.WithIPV6([]string{"2001:db8::2"}), endpoint.WithID(2))
 
 	// call with two endpoints
-	b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e1, e2}, "")
+	b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e1, e2}, "", discoveryAttempt{})
 
 	// connectionsState should be updated and reflect the endpoints
 	after := b.connections()
@@ -161,7 +161,7 @@ func TestApplyDiscoveredEndpoints(t *testing.T) {
 
 	// partially replace endpoints
 	e3 := endpoint.New("e3.example:2135", endpoint.WithIPV6([]string{"2001:db8::3"}), endpoint.WithID(1))
-	b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e2, e3}, "")
+	b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e2, e3}, "", discoveryAttempt{})
 	// connectionsState should be updated and reflect the endpoints
 	after = b.connections()
 	require.NotNil(t, after)
@@ -194,20 +194,20 @@ func TestApplyDiscoveredEndpointsMaxConnections(t *testing.T) {
 		endpoint.New("node-2", endpoint.WithID(2)),
 		endpoint.New("node-3", endpoint.WithID(3)),
 	}
-	b.applyDiscoveredEndpoints(ctx, endpoints, "")
+	b.applyDiscoveredEndpoints(ctx, endpoints, "", discoveryAttempt{})
 	require.Equal(t, []uint32{1, 2}, activeNodeIDs(b))
 
-	b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{endpoints[2], endpoints[1], endpoints[0]}, "")
+	b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{endpoints[2], endpoints[1], endpoints[0]}, "", discoveryAttempt{})
 	require.ElementsMatch(t, []uint32{1, 2}, activeNodeIDs(b), "healthy active set must remain sticky")
 
 	forceCalls := 0
-	b.discoveryLoop = &discoveryWorker{stop: func() {}, interrupt: func() { forceCalls++ }}
+	b.discoveryLoop = &discoveryWorker{wait: ctx, stop: func() {}, interrupt: func() { forceCalls++ }}
 	banned := connByNodeID(b, 1)
 	b.ban(ctx, banned, errors.New("overloaded"))
 	b.ban(ctx, banned, errors.New("duplicate overloaded"))
 	require.Equal(t, 1, forceCalls, "only the first ban transition must force discovery")
 
-	b.applyDiscoveredEndpoints(ctx, endpoints, "")
+	b.applyDiscoveredEndpoints(ctx, endpoints, "", discoveryAttempt{})
 	require.Equal(t, []uint32{2, 3}, activeNodeIDs(b), "a banned connection must free its active-set slot")
 }
 
@@ -233,7 +233,7 @@ func TestMaxConnectionsWithNodeIDSoftLimit(t *testing.T) {
 		endpoint.New("preferred", endpoint.WithID(1), endpoint.WithLocation("preferred")),
 		endpoint.New("excluded", endpoint.WithID(2), endpoint.WithLocation("excluded")),
 	}
-	b.applyDiscoveredEndpoints(ctx, endpoints, "")
+	b.applyDiscoveredEndpoints(ctx, endpoints, "", discoveryAttempt{})
 	require.Equal(t, []uint32{1}, activeNodeIDs(b))
 
 	pinned, err := b.nextConn(userBalancers.WithNodeID(ctx, 2))
@@ -259,7 +259,7 @@ func TestMaxConnectionsWithNodeIDSoftLimit(t *testing.T) {
 	require.Nil(t, selected)
 	require.Equal(t, state.Banned, pinned.State(), "a pinned request must not revive a banned connection")
 
-	b.applyDiscoveredEndpoints(ctx, endpoints, "")
+	b.applyDiscoveredEndpoints(ctx, endpoints, "", discoveryAttempt{})
 	selected, err = b.nextConn(strictPin)
 	require.ErrorIs(t, err, ErrNoEndpoints)
 	require.Nil(t, selected)
@@ -298,7 +298,7 @@ func TestWithNodeIDCountsRPC(t *testing.T) {
 		endpoint.New("127.0.0.1:1", endpoint.WithID(1), endpoint.WithLocation("local")),
 		endpoint.New("127.0.0.1:2", endpoint.WithID(2), endpoint.WithLocation("local")),
 		endpoint.New("127.0.0.1:3", endpoint.WithID(3), endpoint.WithLocation("remote")),
-	}, "")
+	}, "", discoveryAttempt{})
 	b.connections().elector.rand = &electorDrawsRand{t: t}
 	pinnedCtx := userBalancers.WithNodeID(conn.WithoutWrapping(ctx), 3)
 	target, err := b.nextConn(pinnedCtx)
@@ -392,7 +392,7 @@ func TestApplyDiscoveredEndpointsKeepsFilteredConnectionsUntilDiscoveryDropsThem
 	e1 := endpoint.New("e1.example:2135", endpoint.WithID(1))
 	e2 := endpoint.New("e2.example:2135", endpoint.WithID(2))
 
-	b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e1, e2}, "")
+	b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e1, e2}, "", discoveryAttempt{})
 	require.Len(t, b.connections().All(), 2)
 	require.Equal(t, []policy.EndpointPriority{
 		{Key: e1.Key()},
@@ -405,7 +405,7 @@ func TestApplyDiscoveredEndpointsKeepsFilteredConnectionsUntilDiscoveryDropsThem
 			return candidate.NodeID() == 1
 		},
 	)
-	b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e1, e2}, "")
+	b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e1, e2}, "", discoveryAttempt{})
 	require.Len(t, b.connections().All(), 2, "selection policy must not change connection ownership")
 	require.Equal(t, []policy.EndpointPriority{
 		{Key: e1.Key()},
@@ -415,10 +415,10 @@ func TestApplyDiscoveredEndpointsKeepsFilteredConnectionsUntilDiscoveryDropsThem
 	require.NoError(t, err)
 	require.Equal(t, e2.Key(), selected.Endpoint().Key())
 
-	b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e1}, "")
+	b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e1}, "", discoveryAttempt{})
 	require.NotNil(t, connInQuarantine(b, 2), "filtered-out conn must stay in quarantine until released")
 
-	b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e1}, "")
+	b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e1}, "", discoveryAttempt{})
 	require.Nil(t, connInQuarantine(b, 2), "filtered-out conn must be released after quarantine cycle")
 }
 
@@ -435,7 +435,7 @@ func TestApplyDiscoveredEndpointsClosedPool(t *testing.T) {
 	require.NotPanics(t, func() {
 		b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{
 			endpoint.New("node:2135", endpoint.WithID(1)),
-		}, "")
+		}, "", discoveryAttempt{})
 	})
 }
 
@@ -537,7 +537,7 @@ func TestBalancer_Close(t *testing.T) {
 		require.NotPanics(t, func() {
 			b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{
 				endpoint.New("late-discovery:2135", endpoint.WithID(1)),
-			}, "")
+			}, "", discoveryAttempt{})
 		})
 	})
 
@@ -649,7 +649,7 @@ func TestBalancer_Close(t *testing.T) {
 			nil,
 		))
 
-		b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e}, "")
+		b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e}, "", discoveryAttempt{})
 		require.Nil(t, b.connectionsState.Load())
 
 		c2 := pool.Get(e)
@@ -939,26 +939,6 @@ func TestNew(t *testing.T) {
 		require.ErrorIs(t, err, errPeriodicDiscoveryDisabled)
 		require.Nil(t, b)
 	})
-}
-
-func TestBalancerForceDiscovery(t *testing.T) {
-	forceCalled := false
-	closeMuFreeDuringForce := false
-	b := &Balancer{}
-	b.discoveryLoop = &discoveryWorker{
-		interrupt: func() {
-			forceCalled = true
-			if b.closeMu.TryLock() {
-				closeMuFreeDuringForce = true
-				b.closeMu.Unlock()
-			}
-		},
-	}
-
-	b.forceDiscovery()
-
-	require.True(t, forceCalled)
-	require.True(t, closeMuFreeDuringForce, "closeMu must be released before discovery loop Force")
 }
 
 func TestBalancerForcesDiscoveryWhenMostConnectionsAreBanned(t *testing.T) {
@@ -1580,7 +1560,7 @@ func TestNextState(t *testing.T) {
 	)
 
 	// Discovery #1: [a, b, c] — first acquire, nothing to release from quarantine.
-	quarantine, active = nextState(ctx, pool, quarantine, active, []endpoint.Endpoint{a, b, c})
+	quarantine, active = nextState(ctx, pool, quarantine, active, nil, []endpoint.Endpoint{a, b, c})
 	require.Empty(t, quarantine)
 	requireConnKeys(t, []endpoint.Endpoint{a, b, c}, active)
 	require.Equal(t, 1, pool.count(a.Key()))
@@ -1590,7 +1570,7 @@ func TestNextState(t *testing.T) {
 	connA, connB, connC := active[0], active[1], active[2]
 
 	// Discovery #2: same set — previous active moves to quarantine, Get bumps refs again.
-	quarantine, active = nextState(ctx, pool, quarantine, active, []endpoint.Endpoint{a, b, c})
+	quarantine, active = nextState(ctx, pool, quarantine, active, nil, []endpoint.Endpoint{a, b, c})
 	requireConnKeys(t, []endpoint.Endpoint{a, b, c}, quarantine)
 	requireConnKeys(t, []endpoint.Endpoint{a, b, c}, active)
 	require.Same(t, connA, quarantine[0])
@@ -1601,7 +1581,7 @@ func TestNextState(t *testing.T) {
 	require.Equal(t, 2, pool.count(c.Key()))
 
 	// Discovery #3: drop c — release quarantine, c stays referenced only from new quarantine.
-	quarantine, active = nextState(ctx, pool, quarantine, active, []endpoint.Endpoint{a, b})
+	quarantine, active = nextState(ctx, pool, quarantine, active, nil, []endpoint.Endpoint{a, b})
 	requireConnKeys(t, []endpoint.Endpoint{a, b, c}, quarantine)
 	requireConnKeys(t, []endpoint.Endpoint{a, b}, active)
 	require.Equal(t, 2, pool.count(a.Key()))
@@ -1609,7 +1589,7 @@ func TestNextState(t *testing.T) {
 	require.Equal(t, 1, pool.count(c.Key()))
 
 	// Discovery #4: same [a, b] — release full quarantine; c ref drops to zero.
-	quarantine, active = nextState(ctx, pool, quarantine, active, []endpoint.Endpoint{a, b})
+	quarantine, active = nextState(ctx, pool, quarantine, active, nil, []endpoint.Endpoint{a, b})
 	requireConnKeys(t, []endpoint.Endpoint{a, b}, quarantine)
 	requireConnKeys(t, []endpoint.Endpoint{a, b}, active)
 	require.Equal(t, 2, pool.count(a.Key()))
@@ -1617,7 +1597,7 @@ func TestNextState(t *testing.T) {
 	require.Equal(t, 0, pool.count(c.Key()))
 
 	// Discovery #5: c returns — new Get for c, a/b keep elevated refs.
-	quarantine, active = nextState(ctx, pool, quarantine, active, []endpoint.Endpoint{a, b, c})
+	quarantine, active = nextState(ctx, pool, quarantine, active, nil, []endpoint.Endpoint{a, b, c})
 	requireConnKeys(t, []endpoint.Endpoint{a, b}, quarantine)
 	requireConnKeys(t, []endpoint.Endpoint{a, b, c}, active)
 	require.Equal(t, 2, pool.count(a.Key()))
@@ -1626,7 +1606,7 @@ func TestNextState(t *testing.T) {
 	require.Same(t, connC, active[2])
 
 	// Discovery #6: cluster empty — active set moves to quarantine, one ref each.
-	quarantine, active = nextState(ctx, pool, quarantine, active, nil)
+	quarantine, active = nextState(ctx, pool, quarantine, active, nil, nil)
 	requireConnKeys(t, []endpoint.Endpoint{a, b, c}, quarantine)
 	require.Empty(t, active)
 	require.Equal(t, 1, pool.count(a.Key()))
@@ -1634,7 +1614,7 @@ func TestNextState(t *testing.T) {
 	require.Equal(t, 1, pool.count(c.Key()))
 
 	// Discovery #7: still empty — release quarantine, all refs reach zero.
-	quarantine, active = nextState(ctx, pool, quarantine, active, nil)
+	quarantine, active = nextState(ctx, pool, quarantine, active, nil, nil)
 	require.Empty(t, quarantine)
 	require.Empty(t, active)
 	require.Equal(t, 0, pool.count(a.Key()))
@@ -1647,7 +1627,7 @@ func TestNextStateClosedPool(t *testing.T) {
 	pool := conn.NewPool(ctx, config.New())
 	require.NoError(t, pool.RemoveRef(ctx))
 
-	newQuarantine, newActive := nextState(ctx, pool, nil, nil, []endpoint.Endpoint{
+	newQuarantine, newActive := nextState(ctx, pool, nil, nil, nil, []endpoint.Endpoint{
 		endpoint.New("node:2135", endpoint.WithID(1)),
 	})
 
@@ -1676,6 +1656,17 @@ func TestNewReturnsDiscoveryStartError(t *testing.T) {
 	require.Nil(t, balancer)
 }
 
+func TestDiscoveryCredentialsDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 0)
+	defer cancel()
+	b := &Balancer{driverConfig: config.New(config.WithCredentials(errorCredentials{err: context.DeadlineExceeded}))}
+
+	hash, err := b.clusterDiscoveryAttempt(ctx, nil, discoveryAttempt{hash: []byte("current")})
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Empty(t, hash)
+}
+
 func TestClusterDiscoveryAttemptReturnsLocalDCDetectorError(t *testing.T) {
 	expectedErr := errors.New("local DC detection failed")
 	p := policy.PreferNearestDC(
@@ -1692,7 +1683,7 @@ func TestClusterDiscoveryAttemptReturnsLocalDCDetectorError(t *testing.T) {
 		},
 	}
 
-	_, err := balancer.clusterDiscoveryAttempt(t.Context(), nil, nil)
+	_, err := balancer.clusterDiscoveryAttempt(t.Context(), nil, discoveryAttempt{})
 
 	require.ErrorIs(t, err, expectedErr)
 }
@@ -1718,12 +1709,12 @@ func TestPolicyUsesFreshDiscoveryEndpointBeforePoolGet(t *testing.T) {
 	})
 
 	first := locationEndpoints("preferred", "fallback")
-	balancer.applyDiscoveredEndpoints(ctx, first, "")
+	balancer.applyDiscoveredEndpoints(ctx, first, "", discoveryAttempt{})
 	reused := balancer.connections().elector.connections[first[1].Key()]
 	require.NotNil(t, reused)
 
 	second := locationEndpoints("fallback", "preferred")
-	balancer.applyDiscoveredEndpoints(ctx, second, "")
+	balancer.applyDiscoveredEndpoints(ctx, second, "", discoveryAttempt{})
 
 	selected, err := balancer.nextConn(ctx)
 	require.NoError(t, err)
@@ -1753,7 +1744,7 @@ func TestDiscoveryReuseIPAndHostName(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, balancer.pool.RemoveRef(ctx)) })
 
 	check := func() {
-		_, err := balancer.clusterDiscoveryAttempt(ctx, nil, nil)
+		_, err := balancer.clusterDiscoveryAttempt(ctx, nil, discoveryAttempt{})
 		require.NoError(t, err)
 		selected, err := balancer.nextConn(ctx)
 		require.NoError(t, err)
@@ -2770,14 +2761,14 @@ func TestBalancerDiscoveryDropClosesGRPC(t *testing.T) {
 	require.Equal(t, state.Online, node2Conn.State())
 
 	// Discovery #2: same cluster — quarantine cycle, refs increment.
-	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, nil)
+	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, discoveryAttempt{})
 	require.NoError(t, err)
 	require.ElementsMatch(t, []uint32{node1, node2}, activeNodeIDs(balancer))
 	require.Equal(t, 0, events.closedCount(node2))
 
 	// Discovery #3: node 2 disappears — moved to quarantine, gRPC still alive.
 	server.setNodeIDs([]uint32{node1})
-	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, nil)
+	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, discoveryAttempt{})
 	require.NoError(t, err)
 	require.Equal(t, []uint32{node1}, activeNodeIDs(balancer))
 	require.Equal(t, 0, events.closedCount(node2), "gRPC must not close on first discovery after drop")
@@ -2787,7 +2778,7 @@ func TestBalancerDiscoveryDropClosesGRPC(t *testing.T) {
 	require.Same(t, node2Conn, quarantined)
 
 	// Discovery #4: same cluster — quarantine released, dropped node gRPC must close.
-	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, nil)
+	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, discoveryAttempt{})
 	require.NoError(t, err)
 	require.Equal(t, []uint32{node1}, activeNodeIDs(balancer))
 
@@ -2849,21 +2840,21 @@ func TestBalancerDiscoveryDropDestroysParkedConnection(t *testing.T) {
 	require.Equal(t, 0, events.closedCount(node2), "parking must preserve the pooled wrapper")
 
 	// Discovery #2: keep both nodes and establish the quarantine generation.
-	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, nil)
+	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, discoveryAttempt{})
 	require.NoError(t, err)
 	require.Same(t, node2Conn, connByNodeID(balancer, node2))
 	require.Equal(t, state.Offline, node2Conn.State())
 
 	// Discovery #3: node 2 disappears but remains referenced by quarantine.
 	server.setNodeIDs([]uint32{node1})
-	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, nil)
+	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, discoveryAttempt{})
 	require.NoError(t, err)
 	require.Same(t, node2Conn, connInQuarantine(balancer, node2))
 	require.Equal(t, state.Offline, node2Conn.State())
 	require.Equal(t, 0, events.closedCount(node2))
 
 	// Discovery #4: release quarantine and destroy the already parked wrapper.
-	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, nil)
+	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, discoveryAttempt{})
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
 		return node2Conn.State() == state.Destroyed && events.closedCount(node2) == 1
