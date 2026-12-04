@@ -1,3 +1,5 @@
+* Changed `WithConnectionTTL` to use gRPC idle mode so active streams keep their transport open even between messages
+
 ## v3.158.14
 * Fixed stream context cleanup when reading the first scripting, table read or scan query response fails
 * Fixed lost operation and context errors in Discovery().Discover

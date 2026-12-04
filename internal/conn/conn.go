@@ -4,11 +4,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/jonboulle/clockwork"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -23,7 +23,6 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/meta"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/operation"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/stack"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xcontext"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
@@ -49,7 +48,6 @@ type Conn interface {
 type (
 	connConfig interface {
 		Trace() *trace.Driver
-		DialTimeout() time.Duration
 		GrpcDialOptions() []grpc.DialOption
 	}
 	grpcClientConnInterface interface {
@@ -59,18 +57,13 @@ type (
 		GetState() connectivity.State
 	}
 	conn struct {
-		mtx                     sync.RWMutex
 		config                  connConfig // ro access
 		grpcConn                grpcClientConnInterface
-		done                    chan struct{}
+		initErr                 error
 		endpoint                endpoint.Endpoint // ro access
-		closed                  bool
 		state                   atomic.Uint32
 		inFlight                atomic.Int64
 		lastClusterAnnouncement atomic.Int64
-		childStreams            *xcontext.CancelsGuard
-		usage                   *usageTracker
-		onClose                 []func(*conn)
 	}
 )
 
@@ -98,46 +91,41 @@ func (c *conn) Endpoint() endpoint.Endpoint {
 
 func SetState(ctx context.Context, c Conn, s state.State) state.State {
 	if cc, ok := c.(*conn); ok {
-		return cc.setState(ctx, s)
+		cc.setState(ctx, s)
 	}
 
 	return s
 }
 
-func (c *conn) setState(ctx context.Context, s state.State) state.State {
-	if state := state.State(c.state.Swap(uint32(s))); state != s {
+func (c *conn) setState(ctx context.Context, s state.State) bool {
+	for {
+		old := c.state.Load()
+		if state.State(old) == state.Destroyed || old == uint32(s) {
+			return false
+		}
+
+		if !c.state.CompareAndSwap(old, uint32(s)) {
+			continue
+		}
+
 		gtrace.DriverOnConnStateChange(
 			c.config.Trace(), &ctx,
 			stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*conn).setState"),
-			c.Endpoint(), state,
+			c.Endpoint(), state.State(old),
 		)(s)
+
+		return true
 	}
-
-	return s
-}
-
-func (c *conn) unban(ctx context.Context) state.State {
-	var newState state.State
-	c.mtx.RLock()
-	cc := c.grpcConn
-	c.mtx.RUnlock()
-	if isAvailable(cc) {
-		newState = state.Online
-	} else {
-		newState = state.Offline
-	}
-
-	c.setState(ctx, newState)
-
-	return newState
 }
 
 func (c *conn) Unban(ctx context.Context) {
-	gtrace.DriverOnConnAllow(
+	onDone := gtrace.DriverOnConnAllow(
 		c.config.Trace(), &ctx,
 		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*conn).Unban"),
 		c.Endpoint(), c.State(),
-	)(c.unban(ctx))
+	)
+	c.setState(ctx, state.Offline)
+	onDone(c.State())
 }
 
 func (c *conn) Ban(ctx context.Context) {
@@ -145,52 +133,25 @@ func (c *conn) Ban(ctx context.Context) {
 }
 
 func (c *conn) State() (s state.State) {
-	return state.State(c.state.Load())
+	s = state.State(c.state.Load())
+	if (s == state.Offline || s == state.Created) && isAvailable(c.grpcConn) {
+		return state.Online
+	}
+
+	return s
 }
 
 func (c *conn) InFlight() int64 {
 	return c.inFlight.Load()
 }
 
-func (c *conn) realConn(ctx context.Context) (cc grpcClientConnInterface, err error) {
-	if c.isClosed() {
-		return nil, xerrors.WithStackTrace(errClosedConnection)
-	}
-
-	c.mtx.Lock()
-	defer c.mtx.Unlock()
-
-	if c.grpcConn != nil {
-		return c.grpcConn, nil
-	}
-
-	return c.dial(ctx)
-}
-
-// c.mtx must be locked
-func (c *conn) dial(ctx context.Context) (cc grpcClientConnInterface, err error) {
-	if c.closed {
-		return nil, xerrors.WithStackTrace(errClosedConnection)
-	}
-
-	onDone := gtrace.DriverOnConnDial(
-		c.config.Trace(), &ctx,
-		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*conn).dial"),
-		c.Endpoint(),
-	)
-	defer func() {
-		onDone(err)
-	}()
-
-	if dialTimeout := c.config.DialTimeout(); dialTimeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = xcontext.WithTimeout(ctx, dialTimeout)
-		defer cancel()
-	}
-
+func (c *conn) newClient() (grpcClientConnInterface, error) {
 	address := c.endpoint.Address()
+	if !strings.Contains(address, "://") && !strings.HasPrefix(address, "unix:") {
+		address = "passthrough:///" + address
+	}
 
-	dialOpts := append([]grpc.DialOption{}, c.config.GrpcDialOptions()...)
+	dialOpts := append([]grpc.DialOption{grpc.WithLocalDNSResolution()}, c.config.GrpcDialOptions()...)
 
 	dialOpts = append(dialOpts, grpc.WithStatsHandler(statsHandler{}))
 
@@ -199,64 +160,39 @@ func (c *conn) dial(ctx context.Context) (cc grpcClientConnInterface, err error)
 	}
 	dialOpts = append(dialOpts, grpc.WithChainStreamInterceptor(FallbackCodecStreamInterceptor))
 
-	//nolint:staticcheck,nolintlint
-	cc, err = grpc.DialContext(ctx, address, dialOpts...)
+	cc, err := grpc.NewClient(address, dialOpts...)
 	if err != nil {
-		if xerrors.IsContextError(err) {
-			return nil, xerrors.WithStackTrace(err)
-		}
-
 		return nil, xerrors.WithStackTrace(
 			xerrors.Retryable(
 				xerrors.Transport(err),
 				xerrors.WithName(
-					stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*conn).dial").String(),
+					stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*conn).newClient").String(),
 				),
 			),
 		)
 	}
 
-	c.grpcConn = cc
-	c.setState(ctx, state.Online)
-
-	return c.grpcConn, nil
+	return cc, nil
 }
 
 func isAvailable(raw grpcClientConnInterface) bool {
 	return raw != nil && raw.GetState() == connectivity.Ready
 }
 
-// conn must be locked
-func (c *conn) close(ctx context.Context) (err error) {
-	if c.grpcConn == nil {
-		return nil
-	}
-
-	defer func() {
-		c.grpcConn = nil
-		c.setState(ctx, state.Offline)
-	}()
-
-	err = c.grpcConn.Close()
-	if err == nil || !UseWrapping(ctx) {
-		return err
-	}
-
-	return xerrors.WithStackTrace(err)
+func (c *conn) isClosed() bool {
+	return state.State(c.state.Load()) == state.Destroyed
 }
 
-func (c *conn) isClosed() bool {
-	c.mtx.RLock()
-	defer c.mtx.RUnlock()
+func (c *conn) checkOpen() error {
+	if c.isClosed() {
+		return errClosedConnection
+	}
 
-	return c.closed
+	return c.initErr
 }
 
 func (c *conn) Close(ctx context.Context) (err error) {
-	c.mtx.Lock()
-	defer c.mtx.Unlock()
-
-	if c.closed {
+	if !c.setState(ctx, state.Destroyed) {
 		return nil
 	}
 
@@ -265,19 +201,12 @@ func (c *conn) Close(ctx context.Context) (err error) {
 		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*conn).Close"),
 		c.Endpoint(),
 	)
-	defer func() {
-		c.closed = true
+	defer func() { onDone(err) }()
 
-		c.setState(ctx, state.Destroyed)
-
-		for _, onClose := range c.onClose {
-			onClose(c)
-		}
-
-		onDone(err)
-	}()
-
-	err = c.close(ctx)
+	if c.grpcConn == nil {
+		return nil
+	}
+	err = c.grpcConn.Close()
 
 	if !UseWrapping(ctx) {
 		return err
@@ -305,6 +234,18 @@ func replyWrapper(reply any) (opID string, issues []trace.Issue) {
 	return opID, issues
 }
 
+func rpcContextError(ctx context.Context, err error) error {
+	if xerrors.IsContextError(err) {
+		return err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil &&
+		(status.Code(err) == codes.Canceled || status.Code(err) == codes.DeadlineExceeded) {
+		return ctxErr
+	}
+
+	return nil
+}
+
 //nolint:funlen
 func invoke(
 	ctx context.Context,
@@ -330,11 +271,7 @@ func invoke(
 
 	err = cc.Invoke(ctx, method, req, reply, opts...)
 	if err != nil {
-		if xerrors.IsContextError(err) {
-			return opID, issues, xerrors.WithStackTrace(err)
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil &&
-			(status.Code(err) == codes.Canceled || status.Code(err) == codes.DeadlineExceeded) {
+		if ctxErr := rpcContextError(ctx, err); ctxErr != nil {
 			return opID, issues, xerrors.WithStackTrace(ctxErr)
 		}
 
@@ -406,9 +343,6 @@ func (c *conn) Invoke(
 	c.inFlight.Add(1)
 	defer c.inFlight.Add(-1)
 
-	stopUsage := c.startUsage()
-	defer stopUsage()
-
 	var (
 		opID   string
 		issues []trace.Issue
@@ -417,7 +351,6 @@ func (c *conn) Invoke(
 			stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*conn).Invoke"),
 			c.Endpoint(), trace.Method(method),
 		)
-		cc grpcClientConnInterface
 		md = metadata.MD{}
 	)
 	defer func() {
@@ -425,8 +358,7 @@ func (c *conn) Invoke(
 		onDone(err, issues, opID, c.State(), md)
 	}()
 
-	cc, err = c.realConn(ctx)
-	if err != nil {
+	if err := c.checkOpen(); err != nil {
 		return xerrors.WithStackTrace(err)
 	}
 
@@ -435,7 +367,7 @@ func (c *conn) Invoke(
 		method,
 		req,
 		res,
-		cc,
+		c.grpcConn,
 		c.Address(),
 		c.NodeID(),
 		append(opts, grpc.Trailer(&md))...,
@@ -459,9 +391,6 @@ func (c *conn) NewStream(
 		}
 	}()
 
-	stopUsage := c.startUsage()
-	defer stopUsage()
-
 	var (
 		onDone = gtrace.DriverOnConnNewStream(
 			c.config.Trace(), &ctx,
@@ -475,8 +404,7 @@ func (c *conn) NewStream(
 		onDone(finalErr, c.State())
 	}()
 
-	cc, err := c.realConn(ctx)
-	if err != nil {
+	if err := c.checkOpen(); err != nil {
 		return nil, xerrors.WithStackTrace(err)
 	}
 
@@ -487,29 +415,21 @@ func (c *conn) NewStream(
 
 	ctx, sentMark := markContext(meta.WithTraceID(ctx, traceID))
 
-	grpcCtx, cancel := c.childStreams.WithCancel(ctx)
-	defer func() {
-		if finalErr != nil {
-			cancel()
-		}
-	}()
-
 	s := &grpcClientStream{
 		parentConn: c,
 		requestCtx: ctx,
-		grpcCancel: cancel,
 		wrapping:   useWrapping,
 		traceID:    traceID,
 		sentMark:   sentMark,
 	}
 
-	s.stream, err = cc.NewStream(grpcCtx, desc, method, append(opts, grpc.OnFinish(func(err error) {
+	s.stream, err = c.grpcConn.NewStream(ctx, desc, method, append(opts, grpc.OnFinish(func(err error) {
 		stopInFlight()
 		s.finish(err)
 	}))...)
 	if err != nil {
-		if xerrors.IsContextError(err) {
-			return nil, xerrors.WithStackTrace(err)
+		if ctxErr := rpcContextError(ctx, err); ctxErr != nil {
+			return nil, xerrors.WithStackTrace(ctxErr)
 		}
 
 		if !useWrapping {
@@ -534,45 +454,11 @@ func (c *conn) NewStream(
 	return s, nil
 }
 
-type option func(c *conn)
-
-func withOnClose(onClose func(*conn)) option {
-	return func(c *conn) {
-		if onClose != nil {
-			c.onClose = append(c.onClose, onClose)
-		}
-	}
-}
-
-func withUsageTracker(clock clockwork.Clock, enabled bool) option {
-	return func(c *conn) {
-		if enabled {
-			c.usage = newUsageTracker(clock)
-		}
-	}
-}
-
-func newConn(e endpoint.Endpoint, config connConfig, opts ...option) *conn {
-	c := &conn{
-		endpoint:     e,
-		config:       config,
-		done:         make(chan struct{}),
-		childStreams: xcontext.NewCancelsGuard(),
-		onClose: []func(*conn){
-			func(c *conn) {
-				c.childStreams.Cancel()
-			},
-		},
-	}
-
+func newConn(e endpoint.Endpoint, config connConfig) *conn {
+	c := &conn{endpoint: e, config: config}
+	c.grpcConn, c.initErr = c.newClient()
 	c.state.Store(uint32(state.Created))
 	c.lastClusterAnnouncement.Store(time.Now().Unix())
-
-	for _, opt := range opts {
-		if opt != nil {
-			opt(c)
-		}
-	}
 
 	return c
 }
