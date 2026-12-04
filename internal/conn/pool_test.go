@@ -11,10 +11,12 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/state"
@@ -25,6 +27,7 @@ import (
 
 // mockConfig implements the Config interface for testing
 type mockConfig struct {
+	dialTimeout   time.Duration
 	connectionTTL time.Duration
 	driverTrace   *trace.Driver
 	grpcDialOpts  []grpc.DialOption
@@ -32,6 +35,10 @@ type mockConfig struct {
 
 func (m *mockConfig) ConnectionTTL() time.Duration {
 	return m.connectionTTL
+}
+
+func (m *mockConfig) DialTimeout() time.Duration {
+	return m.dialTimeout
 }
 
 func (m *mockConfig) Trace() *trace.Driver {
@@ -265,31 +272,20 @@ func TestPool_ConfigMethods(t *testing.T) {
 func TestPool_ConnectionTTL(t *testing.T) {
 	const ttl = 50 * time.Millisecond
 
-	listener := bufconn.Listen(1 << 20)
-	server := grpc.NewServer()
-	healthpb.RegisterHealthServer(server, health.NewServer())
-	t.Cleanup(server.Stop)
-	t.Cleanup(func() { _ = listener.Close() })
-	go func() { _ = server.Serve(listener) }()
+	dialOpts := healthDialOptions(t)
 
 	t.Run("IdlesAndReusesChannel", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		pool := NewPool(ctx, &mockConfig{
 			connectionTTL: ttl,
-			grpcDialOpts: []grpc.DialOption{
-				grpc.WithTransportCredentials(insecure.NewCredentials()),
-				grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
-					return listener.DialContext(ctx)
-				}),
-			},
+			grpcDialOpts:  dialOpts,
 		})
 		defer func() { require.NoError(t, pool.RemoveRef(ctx)) }()
 
 		e := endpoint.New("passthrough:///idle")
 		cc := pool.Get(e).(*conn)
-		channel := cc.grpcConn
-		require.Equal(t, connectivity.Idle, channel.GetState())
+		require.Nil(t, cc.grpcConn)
 		client := healthpb.NewHealthClient(cc)
 
 		streamCtx, stopStream := context.WithCancel(ctx)
@@ -298,6 +294,7 @@ func TestPool_ConnectionTTL(t *testing.T) {
 		require.NoError(t, err)
 		_, err = stream.Recv()
 		require.NoError(t, err)
+		channel := cc.grpcConn
 		require.Never(t, func() bool {
 			return channel.GetState() != connectivity.Ready
 		}, 3*ttl, time.Millisecond)
@@ -324,13 +321,7 @@ func TestPool_ConnectionTTL(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		pool := NewPool(ctx, &mockConfig{
-			grpcDialOpts: []grpc.DialOption{
-				grpc.WithTransportCredentials(insecure.NewCredentials()),
-				grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
-					return listener.DialContext(ctx)
-				}),
-				grpc.WithIdleTimeout(ttl),
-			},
+			grpcDialOpts: append(dialOpts, grpc.WithIdleTimeout(ttl)),
 		})
 		defer func() { require.NoError(t, pool.RemoveRef(ctx)) }()
 
@@ -341,6 +332,38 @@ func TestPool_ConnectionTTL(t *testing.T) {
 			return cc.grpcConn.GetState() == connectivity.Idle
 		}, time.Second, time.Millisecond)
 	})
+}
+
+func TestPool_PutCancelsRedirectedStream(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	dialOpts := healthDialOptions(t)
+	target, err := grpc.NewClient("passthrough:///target", dialOpts...)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, target.Close()) }()
+
+	pool := NewPool(ctx, &mockConfig{
+		grpcDialOpts: append(dialOpts, grpc.WithStreamInterceptor(func(
+			ctx context.Context, desc *grpc.StreamDesc, _ *grpc.ClientConn, method string,
+			_ grpc.Streamer, opts ...grpc.CallOption,
+		) (grpc.ClientStream, error) {
+			return target.NewStream(ctx, desc, method, opts...)
+		})),
+	})
+	defer func() { require.NoError(t, pool.RemoveRef(ctx)) }()
+
+	cc := pool.Get(endpoint.New("passthrough:///origin"))
+	stream, err := healthpb.NewHealthClient(cc).Watch(WithoutWrapping(ctx), &healthpb.HealthCheckRequest{})
+	require.NoError(t, err)
+	_, err = stream.Recv()
+	require.NoError(t, err)
+
+	pool.Put(ctx, cc)
+	_, err = stream.Recv()
+	require.Equal(t, codes.Canceled, status.Code(err))
+	require.NoError(t, ctx.Err())
+	_, err = healthpb.NewHealthClient(target).Check(ctx, &healthpb.HealthCheckRequest{})
+	require.NoError(t, err)
 }
 
 func TestEndpointsToConnections(t *testing.T) {
@@ -1020,4 +1043,21 @@ func (m *mockGrpcConn) Close() error {
 
 func (m *mockGrpcConn) GetState() connectivity.State {
 	return connectivity.Ready
+}
+
+func healthDialOptions(t *testing.T) []grpc.DialOption {
+	t.Helper()
+	listener := bufconn.Listen(1 << 20)
+	server := grpc.NewServer()
+	healthpb.RegisterHealthServer(server, health.NewServer())
+	t.Cleanup(server.Stop)
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() { _ = server.Serve(listener) }()
+
+	return []grpc.DialOption{
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return listener.DialContext(ctx)
+		}),
+	}
 }
