@@ -1,5 +1,8 @@
 * Fixed `database/sql` statements prepared in a transaction (`sql.Tx.PrepareContext`, `sql.Tx.StmtContext`) being executed outside of that transaction
 
+## v3.158.8
+* Fixed `operation.Client.Get`, which returned an error for any operation whose metadata is not `Ydb.Query.ExecuteScriptMetadata` (for example a build index operation) and did not fill `ID` and `ConsumedUnits` of the result
+
 ## v3.158.7
 * Fixed `ydb.WithDefaultQueryMode` connector option being ignored for `data`, `scan`, `scheme` and `scripting` modes: the option now selects the table service processor, as the `go_query_mode` DSN parameter does
 
