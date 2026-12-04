@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/resolver"
 	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 
@@ -60,6 +62,8 @@ type (
 		config                  connConfig // ro access
 		grpcConn                grpcClientConnInterface
 		initErr                 error
+		lifetime                context.Context //nolint:containedctx
+		cancel                  context.CancelFunc
 		endpoint                endpoint.Endpoint // ro access
 		mu                      sync.Mutex
 		state                   state.State
@@ -163,7 +167,9 @@ func (c *conn) InFlight() int64 {
 
 func (c *conn) newClient() (grpcClientConnInterface, error) {
 	address := c.endpoint.Address()
-	if !strings.Contains(address, "://") && !strings.HasPrefix(address, "unix:") {
+	scheme, port, hasColon := strings.Cut(address, ":")
+	_, portErr := strconv.ParseUint(port, 10, 16)
+	if !hasColon || strings.HasPrefix(address, "[") || (portErr == nil && resolver.Get(strings.ToLower(scheme)) == nil) {
 		address = "passthrough:///" + address
 	}
 
@@ -206,6 +212,10 @@ func (c *conn) checkOpen() error {
 func (c *conn) Close(ctx context.Context) (err error) {
 	if !c.setState(ctx, state.Destroyed) {
 		return nil
+	}
+
+	if c.cancel != nil {
+		c.cancel()
 	}
 
 	onDone := gtrace.DriverOnConnClose(
@@ -435,17 +445,23 @@ func (c *conn) NewStream(
 		sentMark:   sentMark,
 	}
 
-	s.stream, err = c.grpcConn.NewStream(ctx, desc, method, append(opts, grpc.OnFinish(func(err error) {
+	streamCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(c.lifetime, cancel)
+	defer stop()
+
+	s.stream, err = c.grpcConn.NewStream(streamCtx, desc, method, append(opts, grpc.OnFinish(func(err error) {
+		cancel()
 		stopInFlight()
 		s.finish(err)
 	}))...)
 	if err != nil {
-		if ctxErr := rpcContextError(ctx, err); ctxErr != nil {
-			return nil, xerrors.WithStackTrace(ctxErr)
-		}
-
+		cancel()
 		if !useWrapping {
 			return nil, err
+		}
+
+		if ctxErr := rpcContextError(ctx, err); ctxErr != nil {
+			return nil, xerrors.WithStackTrace(ctxErr)
 		}
 
 		if sentMark.canRetry() {
@@ -468,6 +484,7 @@ func (c *conn) NewStream(
 
 func newConn(e endpoint.Endpoint, config connConfig) *conn {
 	c := &conn{endpoint: e, config: config, state: state.Created}
+	c.lifetime, c.cancel = context.WithCancel(context.Background())
 	c.grpcConn, c.initErr = c.newClient()
 	c.lastClusterAnnouncement.Store(time.Now().Unix())
 
