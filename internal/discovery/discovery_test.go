@@ -29,7 +29,8 @@ func TestDiscover(t *testing.T) {
 		clock := clockwork.NewFakeClock()
 		client := NewMockDiscoveryServiceClient(ctrl)
 		client.EXPECT().ListEndpoints(gomock.Any(), &Ydb_Discovery.ListEndpointsRequest{
-			Database: "test",
+			Database:     "test",
+			SnapshotHash: []byte("previous hash"),
 		}).Return(&Ydb_Discovery.ListEndpointsResponse{
 			Operation: &Ydb_Operations.Operation{
 				Ready:  true,
@@ -73,6 +74,7 @@ func TestDiscover(t *testing.T) {
 						},
 					},
 					SelfLocation: "AZ0",
+					SnapshotHash: []byte("current hash"),
 					PileStates: []*Ydb_Bridge.PileState{
 						{PileName: "pile-a", State: Ydb_Bridge.PileState_PRIMARY},
 						{PileName: "pile-b", State: Ydb_Bridge.PileState_SYNCHRONIZED},
@@ -80,13 +82,14 @@ func TestDiscover(t *testing.T) {
 				})),
 			},
 		}, nil)
-		endpoints, location, err := Discover(ctx, client, config.New(
+		snapshot, err := Discover(ctx, client, config.New(
 			config.WithDatabase("test"),
 			config.WithSecure(false),
 			config.WithClock(clock),
-		))
+		), []byte("previous hash"))
 		require.NoError(t, err)
-		require.EqualValues(t, "AZ0", location)
+		require.Equal(t, []byte("current hash"), snapshot.Hash)
+		require.EqualValues(t, "AZ0", snapshot.Location)
 		require.EqualValues(t, []endpoint.Endpoint{
 			endpoint.New("node3:3",
 				endpoint.WithMetadata(endpoint.Metadata{BridgePileState: endpoint.PileStatePrimary}),
@@ -108,7 +111,7 @@ func TestDiscover(t *testing.T) {
 				endpoint.WithMetadata(endpoint.Metadata{BridgePileState: endpoint.PileStateUnknown}),
 				endpoint.WithLastUpdated(clock.Now()),
 			),
-		}, endpoints)
+		}, snapshot.Endpoints)
 	})
 	t.Run("TransportError", func(t *testing.T) {
 		ctx := xtest.Context(t)
@@ -117,12 +120,11 @@ func TestDiscover(t *testing.T) {
 		client.EXPECT().ListEndpoints(gomock.Any(), &Ydb_Discovery.ListEndpointsRequest{
 			Database: "test",
 		}).Return(nil, status.Error(grpcCodes.Unavailable, ""))
-		endpoints, location, err := Discover(ctx, client, config.New(
+		snapshot, err := Discover(ctx, client, config.New(
 			config.WithDatabase("test"),
-		))
+		), nil)
 		require.Error(t, err)
-		require.Empty(t, endpoints)
-		require.Equal(t, "", location)
+		require.Equal(t, Snapshot{}, snapshot)
 		require.True(t, xerrors.IsTransportError(err, grpcCodes.Unavailable))
 		require.True(t, retry.Check(err).MustRetry(true), "must retry")
 	})
@@ -138,12 +140,11 @@ func TestDiscover(t *testing.T) {
 				Status: Ydb.StatusIds_UNAVAILABLE,
 			},
 		}, nil)
-		endpoints, location, err := Discover(ctx, client, config.New(
+		snapshot, err := Discover(ctx, client, config.New(
 			config.WithDatabase("test"),
-		))
+		), nil)
 		require.Error(t, err)
-		require.Empty(t, endpoints)
-		require.Equal(t, "", location)
+		require.Equal(t, Snapshot{}, snapshot)
 		require.True(t, xerrors.IsOperationError(err, Ydb.StatusIds_UNAVAILABLE))
 	})
 	t.Run("WithAddressMutator", func(t *testing.T) {
@@ -173,15 +174,15 @@ func TestDiscover(t *testing.T) {
 				})),
 			},
 		}, nil)
-		endpoints, location, err := Discover(ctx, client, config.New(
+		snapshot, err := Discover(ctx, client, config.New(
 			config.WithDatabase("test"),
 			config.WithAddressMutator(func(address string) string {
 				return "u-" + address
 			}),
 			config.WithClock(clock),
-		))
+		), nil)
 		require.NoError(t, err)
-		require.EqualValues(t, "AZ0", location)
+		require.EqualValues(t, "AZ0", snapshot.Location)
 		require.EqualValues(t, []endpoint.Endpoint{
 			endpoint.New("u-node1:1",
 				endpoint.WithLocalDC(false),
@@ -192,7 +193,7 @@ func TestDiscover(t *testing.T) {
 				endpoint.WithLocation("AZ0"),
 				endpoint.WithLastUpdated(clock.Now()),
 			),
-		}, endpoints)
+		}, snapshot.Endpoints)
 	})
 }
 

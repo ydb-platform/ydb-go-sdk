@@ -1,3 +1,5 @@
+* Added automatic long polling for endpoint discovery when supported by the server
+
 ## v3.158.4
 * Fixed `decimal.Parse` returning shared infinity values on overflow, so modifying a result no longer changes subsequent decimal operations
 

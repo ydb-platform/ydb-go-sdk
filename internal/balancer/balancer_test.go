@@ -35,6 +35,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer/policy"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/state"
+	internalDiscovery "github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery"
 	discoveryConfig "github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/mock"
@@ -200,7 +201,7 @@ func TestApplyDiscoveredEndpointsMaxConnections(t *testing.T) {
 	require.ElementsMatch(t, []uint32{1, 2}, activeNodeIDs(b), "healthy active set must remain sticky")
 
 	forceCalls := 0
-	b.discoveryRepeater = &stubRepeater{forceFn: func() { forceCalls++ }}
+	b.discoveryLoop = &stubDiscoveryLoop{forceFn: func() { forceCalls++ }}
 	banned := connByNodeID(b, 1)
 	b.ban(ctx, banned, errors.New("overloaded"))
 	b.ban(ctx, banned, errors.New("duplicate overloaded"))
@@ -556,7 +557,7 @@ func TestBalancer_Close(t *testing.T) {
 
 		stopCalled := make(chan struct{})
 		closeMuFreeDuringStop := false
-		b.discoveryRepeater = &stubRepeater{
+		b.discoveryLoop = &stubDiscoveryLoop{
 			stopFn: func() {
 				if b.closeMu.TryLock() {
 					closeMuFreeDuringStop = true
@@ -567,7 +568,7 @@ func TestBalancer_Close(t *testing.T) {
 		}
 
 		require.NoError(t, b.Close(ctx))
-		require.True(t, closeMuFreeDuringStop, "closeMu must be released before repeater Stop")
+		require.True(t, closeMuFreeDuringStop, "closeMu must be released before discovery loop Stop")
 		<-stopCalled
 	})
 
@@ -657,7 +658,7 @@ func TestBalancer_Close(t *testing.T) {
 	})
 }
 
-func TestBalancer_CloseRacesWithNextConnRepeater(t *testing.T) {
+func TestBalancer_CloseRacesWithNextConnDiscoveryLoop(t *testing.T) {
 	ctx := t.Context()
 	cfg := config.New()
 	pool := conn.NewPool(ctx, cfg)
@@ -677,9 +678,9 @@ func TestBalancer_CloseRacesWithNextConnRepeater(t *testing.T) {
 	}
 
 	b := &Balancer{
-		driverConfig:      cfg,
-		pool:              pool,
-		discoveryRepeater: &stubRepeater{},
+		driverConfig:  cfg,
+		pool:          pool,
+		discoveryLoop: &stubDiscoveryLoop{},
 	}
 	connections := newConnectionsState(
 		[]conn.Conn{baseConn},
@@ -796,18 +797,18 @@ func (c *blockingStateConn) State() state.State {
 	return state.Destroyed
 }
 
-type stubRepeater struct {
+type stubDiscoveryLoop struct {
 	stopFn  func()
 	forceFn func()
 }
 
-func (s *stubRepeater) Stop() {
+func (s *stubDiscoveryLoop) Stop() {
 	if s.stopFn != nil {
 		s.stopFn()
 	}
 }
 
-func (s *stubRepeater) Force() {
+func (s *stubDiscoveryLoop) Force() {
 	if s.forceFn != nil {
 		s.forceFn()
 	}
@@ -941,7 +942,7 @@ func TestNew(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, b.connections().All(), 1)
 		require.Equal(t, "bootstrap:2135", b.connections().All()[0].Endpoint().Address())
-		require.Nil(t, b.discoveryRepeater)
+		require.Nil(t, b.discoveryLoop)
 		require.NoError(t, b.Close(ctx))
 	})
 	t.Run("non-single policy requires periodic discovery", func(t *testing.T) {
@@ -961,7 +962,7 @@ func TestBalancerForceDiscovery(t *testing.T) {
 	forceCalled := false
 	closeMuFreeDuringForce := false
 	b := &Balancer{}
-	b.discoveryRepeater = &stubRepeater{
+	b.discoveryLoop = &stubDiscoveryLoop{
 		forceFn: func() {
 			forceCalled = true
 			if b.closeMu.TryLock() {
@@ -974,7 +975,7 @@ func TestBalancerForceDiscovery(t *testing.T) {
 	b.forceDiscovery()
 
 	require.True(t, forceCalled)
-	require.True(t, closeMuFreeDuringForce, "closeMu must be released before repeater Force")
+	require.True(t, closeMuFreeDuringForce, "closeMu must be released before discovery loop Force")
 }
 
 func TestBalancerForcesDiscoveryWhenMostConnectionsAreBanned(t *testing.T) {
@@ -999,7 +1000,7 @@ func TestBalancerForcesDiscoveryWhenMostConnectionsAreBanned(t *testing.T) {
 	defer func() { require.NoError(t, pool.RemoveRef(ctx)) }()
 	balancer := &Balancer{
 		driverConfig: config.New(), pool: pool,
-		discoveryRepeater: &stubRepeater{forceFn: func() {
+		discoveryLoop: &stubDiscoveryLoop{forceFn: func() {
 			forceCalls++
 		}},
 	}
@@ -1700,15 +1701,15 @@ func TestClusterDiscoveryAttemptReturnsLocalDCDetectorError(t *testing.T) {
 	balancer := &Balancer{
 		driverConfig: config.New(),
 		policy:       p,
-		discover: func(context.Context, *grpc.ClientConn) ([]endpoint.Endpoint, string, error) {
-			return []endpoint.Endpoint{endpoint.New("node:2135")}, "", nil
+		discover: func(context.Context, *grpc.ClientConn, []byte) (internalDiscovery.Snapshot, error) {
+			return internalDiscovery.Snapshot{Endpoints: []endpoint.Endpoint{endpoint.New("node:2135")}}, nil
 		},
 		localDCDetector: func(context.Context, []endpoint.Endpoint) (string, error) {
 			return "", expectedErr
 		},
 	}
 
-	err := balancer.clusterDiscoveryAttempt(t.Context(), nil)
+	_, err := balancer.clusterDiscoveryAttempt(t.Context(), nil, nil)
 
 	require.ErrorIs(t, err, expectedErr)
 }
@@ -1760,16 +1761,17 @@ func TestDiscoveryReuseIPAndHostName(t *testing.T) {
 		driverConfig: cfg,
 		policy:       cfg.Balancer(),
 		pool:         conn.NewPool(ctx, cfg),
-		discover: func(context.Context, *grpc.ClientConn) ([]endpoint.Endpoint, string, error) {
+		discover: func(context.Context, *grpc.ClientConn, []byte) (internalDiscovery.Snapshot, error) {
 			copy := discovered
 
-			return []endpoint.Endpoint{&copy}, "", nil
+			return internalDiscovery.Snapshot{Endpoints: []endpoint.Endpoint{&copy}}, nil
 		},
 	}
 	t.Cleanup(func() { require.NoError(t, balancer.pool.RemoveRef(ctx)) })
 
 	check := func() {
-		require.NoError(t, balancer.clusterDiscoveryAttempt(ctx, nil))
+		_, err := balancer.clusterDiscoveryAttempt(ctx, nil, nil)
+		require.NoError(t, err)
 		selected, err := balancer.nextConn(ctx)
 		require.NoError(t, err)
 		require.Equal(t, discovered.AddrField, selected.Endpoint().Address())
@@ -2785,13 +2787,15 @@ func TestBalancerDiscoveryDropClosesGRPC(t *testing.T) {
 	require.Equal(t, state.Online, node2Conn.State())
 
 	// Discovery #2: same cluster — quarantine cycle, refs increment.
-	require.NoError(t, balancer.clusterDiscoveryAttemptWithDial(ctx))
+	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, nil)
+	require.NoError(t, err)
 	require.ElementsMatch(t, []uint32{node1, node2}, activeNodeIDs(balancer))
 	require.Equal(t, 0, events.closedCount(node2))
 
 	// Discovery #3: node 2 disappears — moved to quarantine, gRPC still alive.
 	server.setNodeIDs([]uint32{node1})
-	require.NoError(t, balancer.clusterDiscoveryAttemptWithDial(ctx))
+	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, nil)
+	require.NoError(t, err)
 	require.Equal(t, []uint32{node1}, activeNodeIDs(balancer))
 	require.Equal(t, 0, events.closedCount(node2), "gRPC must not close on first discovery after drop")
 
@@ -2800,7 +2804,8 @@ func TestBalancerDiscoveryDropClosesGRPC(t *testing.T) {
 	require.Same(t, node2Conn, quarantined)
 
 	// Discovery #4: same cluster — quarantine released, dropped node gRPC must close.
-	require.NoError(t, balancer.clusterDiscoveryAttemptWithDial(ctx))
+	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, nil)
+	require.NoError(t, err)
 	require.Equal(t, []uint32{node1}, activeNodeIDs(balancer))
 
 	require.Eventually(t, func() bool {
@@ -2861,19 +2866,22 @@ func TestBalancerDiscoveryDropDestroysParkedConnection(t *testing.T) {
 	require.Equal(t, 0, events.closedCount(node2), "parking must preserve the pooled wrapper")
 
 	// Discovery #2: keep both nodes and establish the quarantine generation.
-	require.NoError(t, balancer.clusterDiscoveryAttemptWithDial(ctx))
+	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, nil)
+	require.NoError(t, err)
 	require.Same(t, node2Conn, connByNodeID(balancer, node2))
 	require.Equal(t, state.Offline, node2Conn.State())
 
 	// Discovery #3: node 2 disappears but remains referenced by quarantine.
 	server.setNodeIDs([]uint32{node1})
-	require.NoError(t, balancer.clusterDiscoveryAttemptWithDial(ctx))
+	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, nil)
+	require.NoError(t, err)
 	require.Same(t, node2Conn, connInQuarantine(balancer, node2))
 	require.Equal(t, state.Offline, node2Conn.State())
 	require.Equal(t, 0, events.closedCount(node2))
 
 	// Discovery #4: release quarantine and destroy the already parked wrapper.
-	require.NoError(t, balancer.clusterDiscoveryAttemptWithDial(ctx))
+	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, nil)
+	require.NoError(t, err)
 	require.Eventually(t, func() bool {
 		return node2Conn.State() == state.Destroyed && events.closedCount(node2) == 1
 	}, time.Second, 10*time.Millisecond, "Discovery removal must destroy a parked connection")

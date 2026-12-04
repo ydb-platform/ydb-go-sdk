@@ -39,7 +39,7 @@ const (
 
 	// SpanNameDriverInitialize is the span name for the very first
 	// cluster-discovery attempt that the driver runs at initialization.
-	// Subsequent periodic discovery refreshes from the driver's repeater
+	// Subsequent periodic discovery refreshes from the driver's discovery loop
 	// do NOT produce this span.
 	SpanNameDriverInitialize = "ydb.Driver.Initialize"
 

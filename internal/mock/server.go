@@ -41,6 +41,15 @@ func WithClusterNodes(nodeIDs ...uint32) ServerOption {
 	}
 }
 
+// WithListEndpoints runs f with the request and prepared discovery result before it is sent.
+func WithListEndpoints(
+	f func(context.Context, *Ydb_Discovery.ListEndpointsRequest, *Ydb_Discovery.ListEndpointsResult) error,
+) ServerOption {
+	return func(m *server) {
+		m.listEndpoints = f
+	}
+}
+
 // WithExecuteQueryPartDelay inserts a sleep before each ExecuteQuery response
 // part is sent. Useful for benchmarks that compare query result prefetch.
 func WithExecuteQueryPartDelay(delay time.Duration) ServerOption {
@@ -73,6 +82,7 @@ type server struct {
 	tableSessionID atomic.Uint64
 
 	clusterNodeIDs []uint32
+	listEndpoints  func(context.Context, *Ydb_Discovery.ListEndpointsRequest, *Ydb_Discovery.ListEndpointsResult) error
 
 	// nodeShutdownSignal unblocks AttachSession handlers waiting to send a
 	// NodeShutdown hint (see TriggerNodeShutdown).
@@ -199,15 +209,21 @@ type discoverySrv struct {
 	Ydb_Discovery_V1.UnimplementedDiscoveryServiceServer
 
 	endpoints []*Ydb_Discovery.EndpointInfo
+	prepare   func(context.Context, *Ydb_Discovery.ListEndpointsRequest, *Ydb_Discovery.ListEndpointsResult) error
 }
 
 func (m *discoverySrv) ListEndpoints(
-	_ context.Context,
-	_ *Ydb_Discovery.ListEndpointsRequest,
+	ctx context.Context,
+	req *Ydb_Discovery.ListEndpointsRequest,
 ) (*Ydb_Discovery.ListEndpointsResponse, error) {
 	res := &Ydb_Discovery.ListEndpointsResult{
 		Endpoints:    m.endpoints,
 		SelfLocation: "",
+	}
+	if m.prepare != nil {
+		if err := m.prepare(ctx, req, res); err != nil {
+			return nil, err
+		}
 	}
 
 	return &Ydb_Discovery.ListEndpointsResponse{
@@ -633,6 +649,7 @@ func Server(tb testing.TB, opts ...ServerOption) *server {
 
 	Ydb_Discovery_V1.RegisterDiscoveryServiceServer(m.grpcServer, &discoverySrv{
 		endpoints: discoveryEndpoints(host, uint32(port), nodeIDs),
+		prepare:   m.listEndpoints,
 	})
 	Ydb_Table_V1.RegisterTableServiceServer(m.grpcServer, &tableSrv{mock: m})
 	Ydb_Query_V1.RegisterQueryServiceServer(m.grpcServer, &querySrv{mock: m})
