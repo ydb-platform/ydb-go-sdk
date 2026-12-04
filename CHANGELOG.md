@@ -1,6 +1,9 @@
 * Deprecated `trace.Driver.OnConnDial` and `trace.Driver.OnConnPark`. The driver no longer emits these events
 * Changed `WithConnectionTTL` to use gRPC idle mode so active streams keep their transport open even between messages
 
+## v3.158.5
+* Fixed `db.Discovery().WhoAmI()`, which did not request user groups from the server, so `WhoAmI.Groups` was always empty
+
 ## v3.158.4
 * Fixed `decimal.Parse` returning shared infinity values on overflow, so modifying a result no longer changes subsequent decimal operations
 

@@ -176,7 +176,7 @@ func (c *Client) WhoAmI(ctx context.Context) (whoAmI *discovery.WhoAmI, err erro
 		onDone = gtrace.DiscoveryOnWhoAmI(c.config.Trace(), &ctx,
 			stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery.(*Client).WhoAmI"),
 		)
-		request            = Ydb_Discovery.WhoAmIRequest{}
+		request            = Ydb_Discovery.WhoAmIRequest{IncludeGroups: true}
 		response           *Ydb_Discovery.WhoAmIResponse
 		whoAmIResultResult Ydb_Discovery.WhoAmIResult
 	)
