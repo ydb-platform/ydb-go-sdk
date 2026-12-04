@@ -1,3 +1,5 @@
+* Fixed panic `reflect.Value.Bytes of unaddressable byte array` in `database/sql` query arguments of a byte array type (for example `[32]byte`), which are now bound as `String` like byte slices
+
 ## v3.158.11
 * Fixed scanning of a `NULL` optional value into a non-pointer destination: the destination kept its previous value instead of being reset to the zero value
 
