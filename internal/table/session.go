@@ -1312,7 +1312,11 @@ func (s *Session) StreamReadTable(
 		}
 		stream Ydb_Table_V1.TableService_StreamReadTableClient
 	)
+	ctx, cancel := xcontext.WithCancel(ctx)
 	defer func() {
+		if err != nil {
+			cancel()
+		}
 		onDone(xerrors.HideEOF(err))
 	}()
 
@@ -1322,12 +1326,8 @@ func (s *Session) StreamReadTable(
 		}
 	}
 
-	ctx, cancel := xcontext.WithCancel(ctx)
-
 	stream, err = s.client.StreamReadTable(ctx, &request)
 	if err != nil {
-		cancel()
-
 		return nil, xerrors.WithStackTrace(err)
 	}
 
@@ -1401,7 +1401,11 @@ func (s *Session) StreamExecuteScanQuery(ctx context.Context, sql string, parame
 		stream      Ydb_Table_V1.TableService_StreamExecuteScanQueryClient
 		callOptions []grpc.CallOption
 	)
+	ctx, cancel := xcontext.WithCancel(ctx)
 	defer func() {
+		if err != nil {
+			cancel()
+		}
 		onDone(xerrors.HideEOF(err))
 	}()
 
@@ -1418,12 +1422,8 @@ func (s *Session) StreamExecuteScanQuery(ctx context.Context, sql string, parame
 		}
 	}
 
-	ctx, cancel := xcontext.WithCancel(ctx)
-
 	stream, err = s.client.StreamExecuteScanQuery(ctx, &request, callOptions...)
 	if err != nil {
-		cancel()
-
 		return nil, xerrors.WithStackTrace(err)
 	}
 

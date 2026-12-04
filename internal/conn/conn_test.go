@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"os/exec"
 	"testing"
 	"time"
 
@@ -19,9 +21,11 @@ import (
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
 	grpcCodes "google.golang.org/grpc/codes"
-	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	grpc_testing "google.golang.org/grpc/interop/grpc_testing"
+	"google.golang.org/grpc/resolver"
+	"google.golang.org/grpc/resolver/manual"
 	"google.golang.org/grpc/stats"
 	grpcStatus "google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
@@ -279,7 +283,6 @@ func TestConn_StateManagement(t *testing.T) {
 		e := endpoint.New("test-endpoint:2135")
 		c := newConn(e, config)
 		t.Cleanup(func() { require.NoError(t, c.Close(context.Background())) })
-		require.NoError(t, c.initErr)
 		require.Equal(t, state.Created, c.State())
 	})
 
@@ -290,7 +293,6 @@ func TestConn_StateManagement(t *testing.T) {
 		e := endpoint.New("test-endpoint:2135", endpoint.WithID(123))
 		c := newConn(e, config)
 		t.Cleanup(func() { require.NoError(t, c.Close(context.Background())) })
-		require.NoError(t, c.initErr)
 		require.Equal(t, "test-endpoint:2135", c.Address())
 		require.Equal(t, uint32(123), c.NodeID())
 		require.NotNil(t, c.Endpoint())
@@ -306,20 +308,51 @@ func TestConn_StateManagement(t *testing.T) {
 func TestConnResolverTargets(t *testing.T) {
 	for address, target := range map[string]string{
 		"node.example:2135":        "passthrough:///node.example:2135",
+		"node.example:ydb":         "passthrough:///node.example:ydb",
 		"[::1]:2135":               "passthrough:///[::1]:2135",
+		"test-resolver:123":        "test-resolver:///123",
 		"unix-abstract:ydb.sock":   "unix-abstract:///ydb.sock",
 		"unix:123":                 "unix:///123",
 		"dns:///node.example:2135": "dns:///node.example:2135",
 	} {
 		t.Run(address, func(t *testing.T) {
 			c := newConn(endpoint.New(address), &mockConfig{
-				grpcDialOpts: []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())},
+				grpcDialOpts: []grpc.DialOption{
+					grpc.WithTransportCredentials(insecure.NewCredentials()),
+					grpc.WithResolvers(manual.NewBuilderWithScheme("test-resolver")),
+				},
 			})
 			defer func() { require.NoError(t, c.Close(t.Context())) }()
-			require.NoError(t, c.initErr)
-			require.Equal(t, target, c.grpcConn.(*grpc.ClientConn).CanonicalTarget())
+			cc, err := c.realConn(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, target, cc.(*grpc.ClientConn).CanonicalTarget())
 		})
 	}
+}
+
+func TestConnDefaultResolver(t *testing.T) {
+	const child = "YDB_TEST_DEFAULT_RESOLVER"
+	if os.Getenv(child) == "" {
+		// SetDefaultScheme changes process-wide gRPC behavior even if the previous scheme is restored.
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")
+		cmd.Env = append(os.Environ(), child+"=1")
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+
+		return
+	}
+
+	resolver.SetDefaultScheme("test-default")
+	c := newConn(endpoint.New("node.example:2135"), &mockConfig{
+		grpcDialOpts: []grpc.DialOption{
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithResolvers(manual.NewBuilderWithScheme("test-default")),
+		},
+	})
+	defer func() { require.NoError(t, c.Close(t.Context())) }()
+	cc, err := c.realConn(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, "test-default:///node.example:2135", cc.(*grpc.ClientConn).CanonicalTarget())
 }
 
 func TestConn_CloseBeforeFirstRPC(t *testing.T) {
@@ -338,14 +371,13 @@ func TestConn_CloseBeforeFirstRPC(t *testing.T) {
 			}),
 		},
 	})
-	require.NoError(t, c.initErr)
-	require.Equal(t, connectivity.Idle, c.grpcConn.GetState())
+	require.Nil(t, c.grpcConn)
 	require.NoError(t, c.Close(ctx))
-	require.Equal(t, connectivity.Shutdown, c.grpcConn.GetState())
 
 	require.ErrorIs(t, c.Invoke(ctx, "/test", nil, nil), errClosedConnection)
 	_, err := c.NewStream(ctx, &grpc.StreamDesc{}, "/test")
 	require.ErrorIs(t, err, errClosedConnection)
+	require.Nil(t, c.grpcConn)
 	require.Empty(t, dialed)
 }
 
@@ -511,9 +543,27 @@ func TestConnInvokeReleasesLoadOnErrors(t *testing.T) {
 	}
 }
 
+func TestConnBlockingDialTimeout(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	pool := NewPool(ctx, &mockConfig{
+		dialTimeout: 50 * time.Millisecond,
+		grpcDialOpts: []grpc.DialOption{
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithResolvers(manual.NewBuilderWithScheme("pending")),
+			grpc.WithBlock(), //nolint:staticcheck,nolintlint
+		},
+	})
+	defer func() { require.NoError(t, pool.RemoveRef(ctx)) }()
+	cc := pool.Get(endpoint.New("pending:///test"))
+
+	require.ErrorIs(t, cc.Invoke(ctx, "/test", nil, nil), context.DeadlineExceeded)
+	require.NoError(t, ctx.Err())
+}
+
 func TestConnCountsRPCWhileLazyDialIsWaiting(t *testing.T) {
-	for _, stream := range []bool{false, true} {
-		t.Run(fmt.Sprint(stream), func(t *testing.T) {
+	for _, closeConn := range []bool{false, true} {
+		t.Run(fmt.Sprint(closeConn), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			const address = "node.invalid:2135"
@@ -521,6 +571,7 @@ func TestConnCountsRPCWhileLazyDialIsWaiting(t *testing.T) {
 			c := newConn(endpoint.New(address), &mockConfig{
 				grpcDialOpts: []grpc.DialOption{
 					grpc.WithTransportCredentials(insecure.NewCredentials()),
+					grpc.WithBlock(), //nolint:staticcheck,nolintlint
 					grpc.WithContextDialer(func(ctx context.Context, target string) (net.Conn, error) {
 						select {
 						case entered <- target:
@@ -536,7 +587,7 @@ func TestConnCountsRPCWhileLazyDialIsWaiting(t *testing.T) {
 			load := requireInFlightCounter(t, c)
 			result := make(chan error, 1)
 			go func() {
-				if stream {
+				if closeConn {
 					_, err := c.NewStream(ctx, &grpc.StreamDesc{}, "/test")
 					result <- err
 				} else {
@@ -550,9 +601,15 @@ func TestConnCountsRPCWhileLazyDialIsWaiting(t *testing.T) {
 				t.Fatal("dial did not start")
 			}
 			require.EqualValues(t, 1, load.InFlight())
-			cancel()
+			if closeConn {
+				require.NoError(t, c.Close(ctx))
+				require.NoError(t, ctx.Err())
+			} else {
+				cancel()
+			}
 			require.ErrorIs(t, <-result, context.Canceled)
 			require.Zero(t, load.InFlight())
+			require.Nil(t, c.grpcConn)
 		})
 	}
 }
@@ -621,7 +678,6 @@ func TestConnCloseCancelsStreamInterceptor(t *testing.T) {
 		},
 	})
 	t.Cleanup(func() { require.NoError(t, c.Close(context.Background())) })
-	require.NoError(t, c.initErr)
 
 	result := make(chan error, 1)
 	go func() {
@@ -721,20 +777,43 @@ func TestConnStreamRemainsInflightUntilRPCFinishes(t *testing.T) {
 
 func TestConnInitializationFailureReleasesLoad(t *testing.T) {
 	c := newConn(endpoint.New("test"), &mockConfig{})
+	t.Cleanup(func() { require.NoError(t, c.Close(context.Background())) })
 	load := requireInFlightCounter(t, c)
-	require.Error(t, c.initErr)
 
 	err := c.Invoke(t.Context(), "/test", nil, nil)
-	require.ErrorIs(t, err, c.initErr)
 	require.True(t, xerrors.IsTransportError(err))
 	require.True(t, xerrors.IsRetryableError(err))
 	require.Zero(t, load.InFlight())
 
 	_, err = c.NewStream(t.Context(), &grpc.StreamDesc{}, "/test")
-	require.ErrorIs(t, err, c.initErr)
 	require.True(t, xerrors.IsTransportError(err))
 	require.True(t, xerrors.IsRetryableError(err))
 	require.Zero(t, load.InFlight())
+}
+
+func TestConnRetriesFailedResolverBuild(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	buildErr := errors.New("resolver build failed")
+	r := manual.NewBuilderWithScheme("test-resolver")
+	r.InitialState(resolver.State{Addresses: []resolver.Address{{Addr: "test"}}})
+	c := newConn(endpoint.New("test-resolver:123"), &mockConfig{
+		grpcDialOpts: append(healthDialOptions(t), grpc.WithResolvers(&failingOnceResolver{Builder: r, err: buildErr})),
+	})
+	t.Cleanup(func() { require.NoError(t, c.Close(context.Background())) })
+	client := healthpb.NewHealthClient(c)
+
+	require.Nil(t, c.grpcConn)
+	_, err := client.Check(ctx, &healthpb.HealthCheckRequest{})
+	require.ErrorIs(t, err, buildErr)
+	require.Nil(t, c.grpcConn)
+	response, err := client.Check(ctx, &healthpb.HealthCheckRequest{})
+	require.NoError(t, err)
+	require.Equal(t, healthpb.HealthCheckResponse_SERVING, response.GetStatus())
+	first := c.grpcConn
+	cc, err := c.realConn(ctx)
+	require.NoError(t, err)
+	require.Same(t, first, cc)
 }
 
 // cpu: Apple M3 Pro; go1.27.0 darwin/arm64; GOMAXPROCS=4.
@@ -783,6 +862,25 @@ func requireInFlightCounter(t testing.TB, c *conn) interface{ InFlight() int64 }
 	require.True(t, ok, "connection must expose unfinished logical RPC count")
 
 	return counter
+}
+
+type failingOnceResolver struct {
+	resolver.Builder
+
+	err error
+}
+
+func (r *failingOnceResolver) Build(
+	target resolver.Target, cc resolver.ClientConn, opts resolver.BuildOptions,
+) (resolver.Resolver, error) {
+	if r.err != nil {
+		err := r.err
+		r.err = nil
+
+		return nil, err
+	}
+
+	return r.Builder.Build(target, cc, opts)
 }
 
 type inFlightTransport struct {
