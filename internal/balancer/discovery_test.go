@@ -150,3 +150,12 @@ func TestAdaptiveDiscovery(t *testing.T) {
 	require.NoError(t, b.Close(ctx))
 	waitCanceled(pollD)
 }
+
+func TestDiscoveryWorkerForceCoalesces(t *testing.T) {
+	w := &discoveryWorker{force: make(chan struct{}, 1)}
+
+	w.Force()
+	w.Force()
+
+	require.Len(t, w.force, 1)
+}

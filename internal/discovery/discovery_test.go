@@ -14,6 +14,7 @@ import (
 	grpcCodes "google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/anypb"
+	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
@@ -146,6 +147,25 @@ func TestDiscover(t *testing.T) {
 		require.Error(t, err)
 		require.Equal(t, Snapshot{}, snapshot)
 		require.True(t, xerrors.IsOperationError(err, Ydb.StatusIds_UNAVAILABLE))
+	})
+	t.Run("InvalidResult", func(t *testing.T) {
+		ctx := xtest.Context(t)
+		ctrl := gomock.NewController(t)
+		client := NewMockDiscoveryServiceClient(ctrl)
+		client.EXPECT().ListEndpoints(gomock.Any(), &Ydb_Discovery.ListEndpointsRequest{
+			Database: "test",
+		}).Return(&Ydb_Discovery.ListEndpointsResponse{
+			Operation: &Ydb_Operations.Operation{
+				Ready:  true,
+				Status: Ydb.StatusIds_SUCCESS,
+				Result: xtest.Must(anypb.New(&emptypb.Empty{})),
+			},
+		}, nil)
+		snapshot, err := Discover(ctx, client, config.New(
+			config.WithDatabase("test"),
+		), nil)
+		require.Error(t, err)
+		require.Equal(t, Snapshot{}, snapshot)
 	})
 	t.Run("WithAddressMutator", func(t *testing.T) {
 		ctx := xtest.Context(t)

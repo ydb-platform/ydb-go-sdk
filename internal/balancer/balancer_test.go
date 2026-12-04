@@ -1714,6 +1714,25 @@ func TestClusterDiscoveryAttemptReturnsLocalDCDetectorError(t *testing.T) {
 	require.ErrorIs(t, err, expectedErr)
 }
 
+func TestClusterDiscoveryAttemptReturnsSnapshotHash(t *testing.T) {
+	ctx := t.Context()
+	cfg := config.New()
+	pool := conn.NewPool(ctx, cfg)
+	b := &Balancer{
+		driverConfig: cfg,
+		pool:         pool,
+		discover: func(context.Context, *grpc.ClientConn, []byte) (internalDiscovery.Snapshot, error) {
+			return internalDiscovery.Snapshot{Hash: []byte("snapshot hash")}, nil
+		},
+	}
+	t.Cleanup(func() { require.NoError(t, pool.RemoveRef(ctx)) })
+
+	hash, err := b.clusterDiscoveryAttempt(ctx, nil, nil)
+
+	require.NoError(t, err)
+	require.Equal(t, []byte("snapshot hash"), hash)
+}
+
 func TestPolicyUsesFreshDiscoveryEndpointBeforePoolGet(t *testing.T) {
 	ctx := context.Background()
 	cfg := config.New()
