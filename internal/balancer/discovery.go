@@ -72,16 +72,13 @@ func (a discoveryAttempt) traceError(ctx context.Context, err error) error {
 func (b *Balancer) waitForDiscovery(w *discoveryWorker, fullAt time.Time, hash []byte, failures int) {
 	ctx := w.wait
 	clock := b.discoveryConfig.Clock()
-	var delay time.Duration
+	now := clock.Now()
+	delay := fullAt.Sub(now)
 	if failures > 0 {
 		ctx = w.ctx
-		delay = min(b.discoveryConfig.Interval(), discoveryBackoff.Delay(failures))
-	} else {
-		next := fullAt
-		if len(hash) > 0 && b.pollAt.Before(next) {
-			next = b.pollAt
-		}
-		delay = next.Sub(clock.Now())
+		delay = min(delay, discoveryBackoff.Delay(failures))
+	} else if len(hash) > 0 {
+		delay = min(delay, b.pollAt.Sub(now))
 	}
 	if delay > 0 {
 		timer := clock.NewTimer(delay)
@@ -111,15 +108,16 @@ func (b *Balancer) runDiscovery(w *discoveryWorker, hash []byte) {
 		parent := w.ctx
 		timeout := pollTimeout
 		attempt := discoveryAttempt{event: discovery.EventTick}
-		scheduled := !now.Before(fullAt)
-		if !scheduled {
-			if failures > 0 || w.wait.Err() != nil {
-				attempt.event = discovery.EventForce
-			} else if len(hash) > 0 {
-				attempt.hash = hash
-				parent = w.wait
-				timeout = min(timeout, fullAt.Sub(now))
-			}
+		switch {
+		case !now.Before(fullAt):
+			// Skip missed ticks while keeping the original cadence.
+			fullAt = now.Add(interval - now.Sub(fullAt)%interval)
+		case failures > 0 || w.wait.Err() != nil:
+			attempt.event = discovery.EventForce
+		case len(hash) > 0:
+			attempt.hash = hash
+			parent = w.wait
+			timeout = min(timeout, fullAt.Sub(now))
 		}
 
 		nextHash, err := b.refreshDiscovery(parent, attempt, timeout)
@@ -140,10 +138,6 @@ func (b *Balancer) runDiscovery(w *discoveryWorker, hash []byte) {
 		}
 		failures = 0
 		hash = nextHash
-		if scheduled {
-			// Skip missed ticks while keeping the original cadence.
-			fullAt = now.Add(interval - now.Sub(fullAt)%interval)
-		}
 	}
 }
 

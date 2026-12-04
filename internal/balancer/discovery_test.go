@@ -44,6 +44,26 @@ func TestDiscoveryPeriodicSchedule(t *testing.T) {
 	d.next("")
 }
 
+func TestDiscoveryScheduledRefreshInterruptsBackoff(t *testing.T) {
+	const interval = 10 * time.Second
+	d := newDiscoveryTest(t, interval, "")
+	unavailable := status.Error(codes.Unavailable, "discovery unavailable")
+
+	d.advance(interval)
+	slow := d.next("")
+	d.clock.Advance(24 * time.Second)
+	slow.reply <- discoveryReply{err: unavailable}
+
+	next := d.next("")
+	d.clock.Advance(5 * time.Second)
+	next.reply <- discoveryReply{err: unavailable}
+	d.advance(time.Second)
+	d.next("").reply <- discoveryReply{err: unavailable}
+
+	d.advance(4 * time.Second)
+	d.next("")
+}
+
 func TestAdaptiveDiscovery(t *testing.T) {
 	const interval = 2 * time.Second
 	d := newDiscoveryTest(t, interval, "")

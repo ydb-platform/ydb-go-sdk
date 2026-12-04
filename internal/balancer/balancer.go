@@ -227,6 +227,10 @@ func (b *Balancer) clusterDiscoveryAttempt(
 		)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, xerrors.WithStackTrace(err)
+	}
+
 	hash := attempt.hash
 	if len(hash) > 0 {
 		b.pollAt = b.discoveryConfig.Clock().Now().Add(minPollInterval)

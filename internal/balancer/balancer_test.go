@@ -1667,6 +1667,27 @@ func TestDiscoveryCredentialsDeadline(t *testing.T) {
 	require.Empty(t, hash)
 }
 
+func TestDiscoveryCredentialsReturnTokenAfterDeadline(t *testing.T) {
+	canceled, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	ctx := discoveryDeadlineContext{Context: t.Context(), canceled: canceled}
+	b := &Balancer{
+		driverConfig:    config.New(config.WithCredentials(lateCredentials{expire: cancel})),
+		discoveryConfig: discoveryConfig.New(),
+		discover: func(ctx context.Context, _ *grpc.ClientConn, _ []byte) (internalDiscovery.Snapshot, error) {
+			t.Error("discovery RPC started after credential lookup expired")
+
+			return internalDiscovery.Snapshot{}, ctx.Err()
+		},
+	}
+
+	hash, err := b.clusterDiscoveryAttempt(ctx, nil, discoveryAttempt{hash: []byte("current")})
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Empty(t, hash)
+	require.True(t, b.pollAt.IsZero())
+}
+
 func TestClusterDiscoveryAttemptReturnsLocalDCDetectorError(t *testing.T) {
 	expectedErr := errors.New("local DC detection failed")
 	p := policy.PreferNearestDC(
@@ -1773,6 +1794,16 @@ type errorCredentials struct {
 
 func (c errorCredentials) Token(context.Context) (string, error) {
 	return "", c.err
+}
+
+type lateCredentials struct {
+	expire context.CancelCauseFunc
+}
+
+func (c lateCredentials) Token(context.Context) (string, error) {
+	c.expire(context.DeadlineExceeded)
+
+	return "cached-token", nil
 }
 
 func TestNextAvailableConnContinuesWithLatestSnapshot(t *testing.T) {
