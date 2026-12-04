@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"google.golang.org/grpc"
 	grpcCodes "google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	grpc_testing "google.golang.org/grpc/interop/grpc_testing"
 	"google.golang.org/grpc/resolver"
@@ -559,6 +561,74 @@ func TestConnBlockingDialTimeout(t *testing.T) {
 
 	require.ErrorIs(t, cc.Invoke(ctx, "/test", nil, nil), context.DeadlineExceeded)
 	require.NoError(t, ctx.Err())
+}
+
+func TestConnConcurrentFirstRPCsShareBlockingDial(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	listener := bufconn.Listen(1 << 20)
+	server := grpc.NewServer()
+	healthpb.RegisterHealthServer(server, health.NewServer())
+	t.Cleanup(server.Stop)
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() { _ = server.Serve(listener) }()
+
+	var dialCalls atomic.Int64
+	stateChanges := make(chan [2]string, 8)
+	c := newConn(endpoint.New("passthrough:///test"), &mockConfig{
+		grpcDialOpts: []grpc.DialOption{
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithBlock(), //nolint:staticcheck,nolintlint
+			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+				dialCalls.Add(1)
+
+				return listener.DialContext(ctx)
+			}),
+		},
+		driverTrace: &trace.Driver{
+			OnConnStateChange: func(start trace.DriverConnStateChangeStartInfo) func(trace.DriverConnStateChangeDoneInfo) {
+				return func(done trace.DriverConnStateChangeDoneInfo) {
+					stateChanges <- [2]string{start.State.String(), done.State.String()}
+				}
+			},
+		},
+	})
+	t.Cleanup(func() { require.NoError(t, c.Close(context.Background())) })
+
+	const rpcCount = 8
+	type result struct {
+		response *healthpb.HealthCheckResponse
+		err      error
+	}
+	start := make(chan struct{})
+	results := make(chan result, rpcCount)
+	client := healthpb.NewHealthClient(c)
+	for range rpcCount {
+		go func() {
+			<-start
+			response, err := client.Check(ctx, &healthpb.HealthCheckRequest{})
+			results <- result{response: response, err: err}
+		}()
+	}
+	close(start)
+	for range rpcCount {
+		select {
+		case result := <-results:
+			require.NoError(t, result.err)
+			require.Equal(t, healthpb.HealthCheckResponse_SERVING, result.response.GetStatus())
+		case <-ctx.Done():
+			t.Fatal("concurrent RPCs did not complete")
+		}
+	}
+
+	select {
+	case change := <-stateChanges:
+		require.Equal(t, [2]string{"created", "online"}, change)
+	case <-ctx.Done():
+		t.Fatal("transport state callback did not run")
+	}
+	require.Empty(t, stateChanges)
+	require.EqualValues(t, 1, dialCalls.Load())
 }
 
 func TestConnCountsRPCWhileLazyDialIsWaiting(t *testing.T) {
