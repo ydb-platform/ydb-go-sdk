@@ -1,3 +1,4 @@
+## v3.158.11
 * Fixed scanning of a `NULL` optional value into a non-pointer destination: the destination kept its previous value instead of being reset to the zero value
 
 ## v3.158.10
