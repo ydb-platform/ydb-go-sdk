@@ -17,7 +17,7 @@ import (
 var benchmarkRowChecksum uint64
 
 func BenchmarkQueryRows(b *testing.B) {
-	for _, count := range []int{1, 100, 1000} {
+	for _, count := range []int{1, 100, 1000, 10000} {
 		frame := benchmarkRowsFrame(b, count)
 		for _, mode := range []string{"decode", "scan", "named", "struct", "values"} {
 			for _, decoder := range []string{"protobuf", "wire"} {
@@ -173,7 +173,7 @@ func benchmarkDecodeRows(b *testing.B, frame []byte, decoder, mode string) []que
 	return rows
 }
 
-func benchmarkRowsFrame(b *testing.B, count int) []byte {
+func benchmarkRowsFrame(b testing.TB, count int) []byte {
 	b.Helper()
 	part := &Ydb_Query.ExecuteQueryResponsePart{ResultSet: &Ydb.ResultSet{
 		Columns: []*Ydb.Column{

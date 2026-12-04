@@ -1,6 +1,7 @@
 package discovery
 
 import (
+	"context"
 	"testing"
 
 	"github.com/jonboulle/clockwork"
@@ -15,11 +16,14 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/anypb"
 
+	"github.com/ydb-platform/ydb-go-sdk/v3/discovery"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/meta"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	xtest "github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 	"github.com/ydb-platform/ydb-go-sdk/v3/retry"
+	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
 func TestDiscover(t *testing.T) {
@@ -222,4 +226,41 @@ func TestClientCloseSkipsConnWithoutIOCloser(t *testing.T) {
 	}
 
 	require.NoError(t, client.Close(t.Context()))
+}
+
+func TestWhoAmI(t *testing.T) {
+	ctx := xtest.Context(t)
+	ctrl := gomock.NewController(t)
+	client := NewMockDiscoveryServiceClient(ctrl)
+	client.EXPECT().WhoAmI(gomock.Any(), gomock.Any()).DoAndReturn(func(
+		_ context.Context, request *Ydb_Discovery.WhoAmIRequest, _ ...grpc.CallOption,
+	) (*Ydb_Discovery.WhoAmIResponse, error) {
+		// the server returns groups only if the request asks for them
+		result := &Ydb_Discovery.WhoAmIResult{User: "user"}
+		if request.GetIncludeGroups() {
+			result.Groups = []string{"group1", "group2"}
+		}
+		anyResult, err := anypb.New(result)
+		require.NoError(t, err)
+
+		return &Ydb_Discovery.WhoAmIResponse{
+			Operation: &Ydb_Operations.Operation{
+				Ready:  true,
+				Status: Ydb.StatusIds_SUCCESS,
+				Result: anyResult,
+			},
+		}, nil
+	})
+
+	c := &Client{
+		config: config.New(config.WithMeta(meta.New("/local", nil, &trace.Driver{}))),
+		client: client,
+	}
+
+	whoAmI, err := c.WhoAmI(ctx)
+	require.NoError(t, err)
+	require.Equal(t, &discovery.WhoAmI{
+		User:   "user",
+		Groups: []string{"group1", "group2"},
+	}, whoAmI)
 }
