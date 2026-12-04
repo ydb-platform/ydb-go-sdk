@@ -211,6 +211,38 @@ func TestApplyDiscoveredEndpointsMaxConnections(t *testing.T) {
 	require.Equal(t, []uint32{2, 3}, activeNodeIDs(b), "a banned connection must free its active-set slot")
 }
 
+func TestMaxConnectionsRecoversFallbackAfterAllEndpointsBanned(t *testing.T) {
+	ctx := t.Context()
+	p := userBalancers.PreferLocationsWithFallback(userBalancers.RandomChoice(), "a")
+	p = userBalancers.PreferLocationsWithFallback(p, "a", "b")
+	p = userBalancers.WithMaxConnections(p, 1)
+	cfg := config.New(config.WithBalancer(p))
+	pool := conn.NewPool(ctx, cfg)
+	b := &Balancer{driverConfig: cfg, policy: p, pool: pool, random: noShuffleRand{}}
+	t.Cleanup(func() {
+		require.NoError(t, b.Close(ctx))
+		require.NoError(t, pool.RemoveRef(ctx))
+	})
+
+	endpoints := []endpoint.Endpoint{
+		endpoint.New("node-c", endpoint.WithID(3), endpoint.WithLocation("c")),
+		endpoint.New("node-b", endpoint.WithID(2), endpoint.WithLocation("b")),
+		endpoint.New("node-a", endpoint.WithID(1), endpoint.WithLocation("a")),
+	}
+	b.applyDiscoveredEndpoints(ctx, endpoints, "", discoveryAttempt{})
+
+	for _, nodeID := range []uint32{1, 2, 3, 1} {
+		require.Equal(t, []uint32{nodeID}, activeNodeIDs(b))
+		connByNodeID(b, nodeID).Ban(ctx)
+		b.applyDiscoveredEndpoints(ctx, endpoints, "", discoveryAttempt{event: internalDiscovery.EventForce})
+	}
+
+	selected, err := b.nextConn(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, selected.Endpoint().NodeID())
+	require.Same(t, connInQuarantine(b, 2), selected)
+}
+
 func TestMaxConnectionsWithNodeIDSoftLimit(t *testing.T) {
 	ctx := t.Context()
 	balancerPolicy := userBalancers.WithMaxConnections(

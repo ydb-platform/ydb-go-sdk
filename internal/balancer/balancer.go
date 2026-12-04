@@ -87,6 +87,7 @@ type Balancer struct {
 	connectionsState atomic.Pointer[connectionsState]
 	random           xrand.Rand
 	lastDiscovered   []endpoint.Endpoint
+	previousActive   []conn.Conn // Older quarantined connections only keep streams alive.
 
 	closeMu sync.Mutex
 	closed  bool
@@ -341,7 +342,7 @@ func (b *Balancer) applyDiscoveredEndpoints(
 
 	priorities := b.policy.Prioritize(policy.Info{SelfLocation: selfLocation}, endpoints)
 	selectedEndpoints, selectedPriorities := selectActiveEndpoints(
-		active, quarantine, previousPriorities, endpoints, priorities, b.policy.MaxConnections(), b.random,
+		active, b.previousActive, previousPriorities, endpoints, priorities, b.policy.MaxConnections(), b.random,
 	)
 	if w := b.discoveryLoop; len(attempt.hash) == 0 && w != nil && w.wait.Err() != nil {
 		w.wait, w.interrupt = context.WithCancel(w.ctx)
@@ -349,6 +350,7 @@ func (b *Balancer) applyDiscoveredEndpoints(
 	quarantine, connections := nextState(ctx, b.pool, quarantine, active, previousByKey, selectedEndpoints)
 
 	if b.policy.MaxConnections() > 0 {
+		b.previousActive = active
 		b.lastDiscovered = append(b.lastDiscovered[:0], endpoints...)
 	}
 	b.connectionsState.Store(newConnectionsStateWithPriorities(
@@ -377,6 +379,7 @@ func (b *Balancer) Close(ctx context.Context) (err error) {
 
 	b.closed = true
 	b.lastDiscovered = nil
+	b.previousActive = nil
 
 	oldState := b.connectionsState.Swap(nil)
 

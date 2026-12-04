@@ -137,6 +137,7 @@ func TestDiscover(t *testing.T) {
 		client.EXPECT().ListEndpoints(gomock.Any(), gomock.Any()).Return(nil, context.Canceled)
 		snapshot, err := Discover(xtest.Context(t), client, config.New(), nil)
 		require.ErrorIs(t, err, context.Canceled)
+		require.False(t, xerrors.IsTransportError(err))
 		require.Equal(t, Snapshot{}, snapshot)
 	})
 	t.Run("OperationError", func(t *testing.T) {
