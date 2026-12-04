@@ -346,9 +346,41 @@ func TestStatsHandler(t *testing.T) {
 	})
 
 	t.Run("HandleConn", func(t *testing.T) {
-		handler := statsHandler{}
-		// Should not panic
-		handler.HandleConn(context.Background(), &stats.ConnBegin{})
+		ctx := t.Context()
+		var changes []string
+		driverTrace := &trace.Driver{
+			OnConnStateChange: func(start trace.DriverConnStateChangeStartInfo) func(trace.DriverConnStateChangeDoneInfo) {
+				return func(done trace.DriverConnStateChangeDoneInfo) {
+					changes = append(changes, start.State.String()+"->"+done.State.String())
+				}
+			},
+		}
+		c := &conn{
+			endpoint: endpoint.New("test"),
+			state:    state.Created,
+			config:   &mockConfig{driverTrace: driverTrace},
+		}
+		handler := statsHandler{conn: c}
+		handler.HandleConn(ctx, &stats.ConnBegin{})
+		handler.HandleConn(ctx, &stats.ConnBegin{})
+		handler.HandleConn(ctx, &stats.ConnEnd{})
+		c.Ban(ctx)
+		handler.HandleConn(ctx, &stats.ConnEnd{})
+		handler.HandleConn(ctx, &stats.ConnBegin{})
+		require.Equal(t, state.Banned, c.State())
+		c.Unban(ctx)
+		handler.HandleConn(ctx, &stats.ConnEnd{})
+		require.NoError(t, c.Close(ctx))
+		handler.HandleConn(ctx, &stats.ConnBegin{})
+		c.Unban(ctx)
+		require.Equal(t, state.Destroyed, c.State())
+		require.Equal(t, []string{
+			"created->online",
+			"online->banned",
+			"banned->online",
+			"online->offline",
+			"offline->destroyed",
+		}, changes)
 	})
 
 	t.Run("HandleRPC_Begin", func(t *testing.T) {
@@ -376,12 +408,6 @@ func TestStatsHandler(t *testing.T) {
 		handler.HandleRPC(ctx, &stats.InPayload{})
 		// Other stats should mark as dirty
 		require.False(t, mark.canRetry())
-	})
-}
-
-func TestIsAvailable(t *testing.T) {
-	t.Run("NilConnIsNotAvailable", func(t *testing.T) {
-		require.False(t, isAvailable(nil))
 	})
 }
 

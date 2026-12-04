@@ -61,7 +61,9 @@ type (
 		grpcConn                grpcClientConnInterface
 		initErr                 error
 		endpoint                endpoint.Endpoint // ro access
-		state                   atomic.Uint32
+		mu                      sync.Mutex
+		state                   state.State
+		transports              int
 		inFlight                atomic.Int64
 		lastClusterAnnouncement atomic.Int64
 	}
@@ -98,24 +100,32 @@ func SetState(ctx context.Context, c Conn, s state.State) state.State {
 }
 
 func (c *conn) setState(ctx context.Context, s state.State) bool {
-	for {
-		old := c.state.Load()
-		if state.State(old) == state.Destroyed || old == uint32(s) {
-			return false
-		}
+	return c.updateState(ctx, func() { c.state = s })
+}
 
-		if !c.state.CompareAndSwap(old, uint32(s)) {
-			continue
-		}
+func (c *conn) updateState(ctx context.Context, update func()) bool {
+	c.mu.Lock()
+	previous := c.stateLocked()
+	if previous == state.Destroyed {
+		c.mu.Unlock()
 
-		gtrace.DriverOnConnStateChange(
-			c.config.Trace(), &ctx,
-			stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*conn).setState"),
-			c.Endpoint(), state.State(old),
-		)(s)
-
-		return true
+		return false
 	}
+	update()
+	next := c.stateLocked()
+	c.mu.Unlock()
+
+	if previous == next {
+		return false
+	}
+
+	gtrace.DriverOnConnStateChange(
+		c.config.Trace(), &ctx,
+		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*conn).updateState"),
+		c.Endpoint(), previous,
+	)(next)
+
+	return true
 }
 
 func (c *conn) Unban(ctx context.Context) {
@@ -132,13 +142,19 @@ func (c *conn) Ban(ctx context.Context) {
 	c.setState(ctx, state.Banned)
 }
 
-func (c *conn) State() (s state.State) {
-	s = state.State(c.state.Load())
-	if (s == state.Offline || s == state.Created) && isAvailable(c.grpcConn) {
+func (c *conn) State() state.State {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.stateLocked()
+}
+
+func (c *conn) stateLocked() state.State {
+	if c.state == state.Offline && c.transports > 0 {
 		return state.Online
 	}
 
-	return s
+	return c.state
 }
 
 func (c *conn) InFlight() int64 {
@@ -153,7 +169,7 @@ func (c *conn) newClient() (grpcClientConnInterface, error) {
 
 	dialOpts := append([]grpc.DialOption{grpc.WithLocalDNSResolution()}, c.config.GrpcDialOptions()...)
 
-	dialOpts = append(dialOpts, grpc.WithStatsHandler(statsHandler{}))
+	dialOpts = append(dialOpts, grpc.WithStatsHandler(statsHandler{conn: c}))
 
 	if overrideHost := c.endpoint.OverrideHost(); overrideHost != "" {
 		dialOpts = append(dialOpts, grpc.WithAuthority(overrideHost))
@@ -175,12 +191,8 @@ func (c *conn) newClient() (grpcClientConnInterface, error) {
 	return cc, nil
 }
 
-func isAvailable(raw grpcClientConnInterface) bool {
-	return raw != nil && raw.GetState() == connectivity.Ready
-}
-
 func (c *conn) isClosed() bool {
-	return state.State(c.state.Load()) == state.Destroyed
+	return c.State() == state.Destroyed
 }
 
 func (c *conn) checkOpen() error {
@@ -455,9 +467,8 @@ func (c *conn) NewStream(
 }
 
 func newConn(e endpoint.Endpoint, config connConfig) *conn {
-	c := &conn{endpoint: e, config: config}
+	c := &conn{endpoint: e, config: config, state: state.Created}
 	c.grpcConn, c.initErr = c.newClient()
-	c.state.Store(uint32(state.Created))
 	c.lastClusterAnnouncement.Store(time.Now().Unix())
 
 	return c
@@ -465,7 +476,7 @@ func newConn(e endpoint.Endpoint, config connConfig) *conn {
 
 var _ stats.Handler = statsHandler{}
 
-type statsHandler struct{}
+type statsHandler struct{ conn *conn }
 
 func (statsHandler) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
 	return ctx
@@ -483,7 +494,20 @@ func (statsHandler) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.C
 	return ctx
 }
 
-func (statsHandler) HandleConn(context.Context, stats.ConnStats) {}
+func (h statsHandler) HandleConn(ctx context.Context, event stats.ConnStats) {
+	c := h.conn
+	c.updateState(ctx, func() {
+		switch event.(type) {
+		case *stats.ConnBegin:
+			c.transports++
+		case *stats.ConnEnd:
+			c.transports--
+		}
+		if c.state == state.Created {
+			c.state = state.Offline
+		}
+	})
+}
 
 type ctxHandleRPCKey struct{}
 
