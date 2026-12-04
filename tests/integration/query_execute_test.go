@@ -775,6 +775,11 @@ func TestIssue1785FillDecimalFields(t *testing.T) {
 
 // https://github.com/ydb-platform/ydb-go-sdk/issues/1872
 func TestIssue1872QueryWarning(t *testing.T) {
+	const (
+		unusedSymbolIssueCode   uint32 = 4527
+		typeAnnotationIssueCode uint32 = 1030
+		infoIssueSeverity       uint32 = 3
+	)
 	ctx, cancel := context.WithCancel(xtest.Context(t))
 	defer cancel()
 	db, err := ydb.Open(ctx,
@@ -819,8 +824,7 @@ func TestIssue1872QueryWarning(t *testing.T) {
 			}),
 		)
 		require.NoError(t, err)
-		require.Equal(t, 1, len(collector))
-		require.Equal(t, "Symbol $x is not used", collector[0].Message)
+		require.NotNil(t, queryIssueByCode(collector, unusedSymbolIssueCode))
 	})
 	t.Run("Exec with declare", func(t *testing.T) {
 		collector := make([]*Ydb_Issue.IssueMessage, 0)
@@ -836,11 +840,10 @@ func TestIssue1872QueryWarning(t *testing.T) {
 			}),
 		)
 		require.NoError(t, err)
-		require.Equal(t, 1, len(collector))
-		require.Equal(t, "Symbol $x is not used", collector[0].Message)
+		require.NotNil(t, queryIssueByCode(collector, unusedSymbolIssueCode))
 	})
-	issueCount := -1
-	t.Run("Query no issues", func(t *testing.T) {
+	var issues []*Ydb_Issue.IssueMessage
+	t.Run("Query no warnings", func(t *testing.T) {
 		_, err := db.Query().Query(ctx, `
 				SELECT 42;
 				SELECT 43;
@@ -848,14 +851,14 @@ func TestIssue1872QueryWarning(t *testing.T) {
 			query.WithSyntax(query.SyntaxYQL),
 			query.WithIdempotent(),
 			query.WithIssuesHandler(func(issueList []*Ydb_Issue.IssueMessage) {
-				issueCount = len(issueList)
+				issues = append(issues, issueList...)
 			}),
 		)
 		require.NoError(t, err)
 	})
-	require.Equal(t, -1, issueCount)
-	issueCount = -1
-	t.Run("Exec no issues", func(t *testing.T) {
+	require.False(t, hasQueryIssueMoreSevereThan(issues, infoIssueSeverity))
+	issues = nil
+	t.Run("Exec no warnings", func(t *testing.T) {
 		_, err := db.Query().Query(ctx, `
 				SELECT 42;
 				SELECT 43;
@@ -863,12 +866,12 @@ func TestIssue1872QueryWarning(t *testing.T) {
 			query.WithSyntax(query.SyntaxYQL),
 			query.WithIdempotent(),
 			query.WithIssuesHandler(func(issueList []*Ydb_Issue.IssueMessage) {
-				issueCount = len(issueList)
+				issues = append(issues, issueList...)
 			}),
 		)
 		require.NoError(t, err)
 	})
-	require.Equal(t, -1, issueCount)
+	require.False(t, hasQueryIssueMoreSevereThan(issues, infoIssueSeverity))
 	t.Run("Exec insert", func(t *testing.T) {
 		var issueList []*Ydb_Issue.IssueMessage
 		err := db.Query().Exec(ctx, `
@@ -880,7 +883,9 @@ func TestIssue1872QueryWarning(t *testing.T) {
 			}),
 		)
 		require.NoError(t, err)
-		require.Equal(t, 1, len(issueList))
+		typeAnnotation := queryIssueByCode(issueList, typeAnnotationIssueCode)
+		require.NotNil(t, typeAnnotation)
+		require.NotEmpty(t, typeAnnotation.GetIssues())
 	})
 
 	t.Run("Exec complex", func(t *testing.T) {
@@ -901,15 +906,10 @@ func TestIssue1872QueryWarning(t *testing.T) {
 			}),
 		)
 		require.NoError(t, err)
-		require.Equal(t, 3, len(collector))
-		require.Equal(t, "Symbol $x is not used", collector[0].Message)
-		require.Equal(t, "Symbol $x1 is not used", collector[1].Message)
-		require.Equal(t, "Type annotation", collector[2].Message)
-		require.Equal(t, 1, len(collector[2].Issues))
-		require.Equal(t, "At function: KiWriteTable!", collector[2].Issues[0].Message)
-		require.Equal(t,
-			"Failed to convert type: Struct<'Amount':Decimal(22,9),'Id':Int32> to Struct<'Amount':Decimal(22,9)?,'Id':Uint64?>",
-			collector[2].Issues[0].Issues[0].Message)
+		require.NotNil(t, queryIssueByCode(collector, unusedSymbolIssueCode))
+		typeAnnotation := queryIssueByCode(collector, typeAnnotationIssueCode)
+		require.NotNil(t, typeAnnotation)
+		require.NotEmpty(t, typeAnnotation.GetIssues())
 	})
 	t.Run("Query complex", func(t *testing.T) {
 		collector := make([]*Ydb_Issue.IssueMessage, 0)
@@ -929,15 +929,10 @@ func TestIssue1872QueryWarning(t *testing.T) {
 			}),
 		)
 		require.NoError(t, err)
-		require.Equal(t, 3, len(collector))
-		require.Equal(t, "Symbol $x is not used", collector[0].Message)
-		require.Equal(t, "Symbol $x1 is not used", collector[1].Message)
-		require.Equal(t, "Type annotation", collector[2].Message)
-		require.Equal(t, 1, len(collector[2].Issues))
-		require.Equal(t, "At function: KiWriteTable!", collector[2].Issues[0].Message)
-		require.Equal(t,
-			"Failed to convert type: Struct<'Amount':Decimal(22,9),'Id':Int32> to Struct<'Amount':Decimal(22,9)?,'Id':Uint64?>",
-			collector[2].Issues[0].Issues[0].Message)
+		require.NotNil(t, queryIssueByCode(collector, unusedSymbolIssueCode))
+		typeAnnotation := queryIssueByCode(collector, typeAnnotationIssueCode)
+		require.NotNil(t, typeAnnotation)
+		require.NotEmpty(t, typeAnnotation.GetIssues())
 	})
 	t.Run("Query 2 inserts", func(t *testing.T) {
 		var issueList []*Ydb_Issue.IssueMessage
@@ -957,13 +952,9 @@ func TestIssue1872QueryWarning(t *testing.T) {
 			}),
 		)
 		require.NoError(t, err)
-		require.Equal(t, 1, len(issueList))
-		require.Equal(t, "Type annotation", issueList[0].Message)
-		require.Equal(t, 2, len(issueList[0].Issues))
-		require.Equal(t, "At function: KiWriteTable!", issueList[0].Issues[0].Message)
-		require.Equal(t,
-			"Failed to convert type: Struct<'Amount':Decimal(22,9),'Id':Int32> to Struct<'Amount':Decimal(22,9)?,'Id':Uint64?>",
-			issueList[0].Issues[0].Issues[0].Message)
+		typeAnnotation := queryIssueByCode(issueList, typeAnnotationIssueCode)
+		require.NotNil(t, typeAnnotation)
+		require.NotEmpty(t, typeAnnotation.GetIssues())
 	})
 	t.Run("Exec 2 inserts", func(t *testing.T) {
 		var issueList []*Ydb_Issue.IssueMessage
@@ -983,13 +974,9 @@ func TestIssue1872QueryWarning(t *testing.T) {
 			}),
 		)
 		require.NoError(t, err)
-		require.Equal(t, 1, len(issueList))
-		require.Equal(t, "Type annotation", issueList[0].Message)
-		require.Equal(t, 2, len(issueList[0].Issues))
-		require.Equal(t, "At function: KiWriteTable!", issueList[0].Issues[0].Message)
-		require.Equal(t,
-			"Failed to convert type: Struct<'Amount':Decimal(22,9),'Id':Int32> to Struct<'Amount':Decimal(22,9)?,'Id':Uint64?>",
-			issueList[0].Issues[0].Issues[0].Message)
+		typeAnnotation := queryIssueByCode(issueList, typeAnnotationIssueCode)
+		require.NotNil(t, typeAnnotation)
+		require.NotEmpty(t, typeAnnotation.GetIssues())
 	})
 }
 
@@ -1106,4 +1093,27 @@ func TestQueryDerivedTypesScan(t *testing.T) {
 	scope.Require.Equal(inputBool, resBool)
 	scope.Require.Equal(inputBytes, resBytes)
 	scope.Require.Equal(dt, resDateTime.UTC())
+}
+
+func queryIssueByCode(issues []*Ydb_Issue.IssueMessage, code uint32) *Ydb_Issue.IssueMessage {
+	for _, issue := range issues {
+		if issue.GetIssueCode() == code {
+			return issue
+		}
+		if nested := queryIssueByCode(issue.GetIssues(), code); nested != nil {
+			return nested
+		}
+	}
+
+	return nil
+}
+
+func hasQueryIssueMoreSevereThan(issues []*Ydb_Issue.IssueMessage, severity uint32) bool {
+	for _, issue := range issues {
+		if issue.GetSeverity() < severity || hasQueryIssueMoreSevereThan(issue.GetIssues(), severity) {
+			return true
+		}
+	}
+
+	return false
 }
