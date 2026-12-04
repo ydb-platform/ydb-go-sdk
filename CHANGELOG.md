@@ -1,5 +1,8 @@
 * Fixed `database/sql` statements prepared in a transaction (`sql.Tx.PrepareContext`, `sql.Tx.StmtContext`) being executed outside of that transaction
 
+## v3.158.5
+* Fixed `db.Discovery().WhoAmI()`, which did not request user groups from the server, so `WhoAmI.Groups` was always empty
+
 ## v3.158.4
 * Fixed `decimal.Parse` returning shared infinity values on overflow, so modifying a result no longer changes subsequent decimal operations
 
