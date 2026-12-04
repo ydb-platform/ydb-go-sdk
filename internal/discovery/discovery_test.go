@@ -18,6 +18,7 @@ import (
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/meta"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	xtest "github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 	"github.com/ydb-platform/ydb-go-sdk/v3/retry"
@@ -215,6 +216,32 @@ func TestDiscover(t *testing.T) {
 			),
 		}, snapshot.Endpoints)
 	})
+}
+
+func TestClientDiscover(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	client := NewMockDiscoveryServiceClient(ctrl)
+	client.EXPECT().ListEndpoints(gomock.Any(), &Ydb_Discovery.ListEndpointsRequest{
+		Database: "test",
+	}).Return(&Ydb_Discovery.ListEndpointsResponse{
+		Operation: &Ydb_Operations.Operation{
+			Ready:  true,
+			Status: Ydb.StatusIds_SUCCESS,
+			Result: xtest.Must(anypb.New(&Ydb_Discovery.ListEndpointsResult{
+				SelfLocation: "AZ0",
+			})),
+		},
+	}, nil)
+	cfg := config.New(
+		config.WithDatabase("test"),
+		config.WithMeta(meta.New("test", nil, nil)),
+	)
+	discoveryClient := &Client{config: cfg, client: client}
+
+	endpoints, err := discoveryClient.Discover(t.Context())
+
+	require.NoError(t, err)
+	require.Empty(t, endpoints)
 }
 
 func TestBridgePileState(t *testing.T) {
