@@ -7,7 +7,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/repeater"
+	internalDiscovery "github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
@@ -33,31 +33,31 @@ func TestDriverInitializeSpan(t *testing.T) {
 
 	cases := []struct {
 		name      string
-		event     repeater.Event
+		event     string
 		callID    string
 		wantSpans int
 	}{
 		{
 			name:      "init outer: emits ydb.Driver.Initialize",
-			event:     repeater.EventInit,
+			event:     internalDiscovery.EventInit,
 			callID:    outerCallID,
 			wantSpans: 1,
 		},
 		{
 			name:      "init inner: skipped (only outer is named)",
-			event:     repeater.EventInit,
+			event:     internalDiscovery.EventInit,
 			callID:    innerCallID,
 			wantSpans: 0,
 		},
 		{
 			name:      "periodic tick: skipped (not initial)",
-			event:     repeater.EventTick,
+			event:     internalDiscovery.EventTick,
 			callID:    outerCallID,
 			wantSpans: 0,
 		},
 		{
 			name:      "force refresh: skipped (not initial)",
-			event:     repeater.EventForce,
+			event:     internalDiscovery.EventForce,
 			callID:    outerCallID,
 			wantSpans: 0,
 		},
@@ -68,7 +68,7 @@ func TestDriverInitializeSpan(t *testing.T) {
 			adapter := &recordingAdapter{}
 			d := driver(adapter)
 
-			ctx := repeater.WithEvent(context.Background(), tc.event)
+			ctx := internalDiscovery.WithEvent(context.Background(), tc.event)
 			done := d.OnBalancerClusterDiscoveryAttempt(
 				trace.DriverBalancerClusterDiscoveryAttemptStartInfo{
 					Context:  &ctx,

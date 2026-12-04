@@ -107,6 +107,10 @@ func detectFastestEndpoint(ctx context.Context, endpoints []endpoint.Endpoint) (
 
 	fastestAddress := checkFastestAddress(ctx, addressesToPing)
 	if fastestAddress == "" {
+		if err := ctx.Err(); err != nil {
+			return nil, xerrors.WithStackTrace(err)
+		}
+
 		return nil, xerrors.WithStackTrace(errors.New("failed to check fastest address"))
 	}
 

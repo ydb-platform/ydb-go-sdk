@@ -39,41 +39,52 @@ type Client struct {
 	client Ydb_Discovery_V1.DiscoveryServiceClient
 }
 
+type Snapshot struct {
+	Endpoints []endpoint.Endpoint
+	Location  string
+	Hash      []byte
+}
+
 func Discover(
 	ctx context.Context,
 	client Ydb_Discovery_V1.DiscoveryServiceClient,
 	config *config.Config,
-) (endpoints []endpoint.Endpoint, location string, err error) {
+	hash []byte,
+) (Snapshot, error) {
 	var (
 		request = Ydb_Discovery.ListEndpointsRequest{
-			Database: config.Database(),
+			Database:     config.Database(),
+			SnapshotHash: hash,
 		}
-		response *Ydb_Discovery.ListEndpointsResponse
-		result   Ydb_Discovery.ListEndpointsResult
+		result Ydb_Discovery.ListEndpointsResult
 	)
 
-	response, err = client.ListEndpoints(ctx, &request)
+	response, err := client.ListEndpoints(ctx, &request)
 	if err != nil {
-		return nil, location, xerrors.WithStackTrace(
-			xerrors.TransportError(err),
-		)
+		var sdkErr xerrors.Error
+		if !xerrors.As(err, &sdkErr) && xerrors.IsTransportError(err) {
+			err = xerrors.Transport(err)
+		}
+
+		return Snapshot{}, xerrors.WithStackTrace(err)
 	}
 
 	if response.GetOperation().GetStatus() != Ydb.StatusIds_SUCCESS {
-		return nil, location, xerrors.WithStackTrace(
+		return Snapshot{}, xerrors.WithStackTrace(
 			xerrors.Operation(xerrors.FromOperation(response.GetOperation())),
 		)
 	}
 
 	err = response.GetOperation().GetResult().UnmarshalTo(&result)
 	if err != nil {
-		return nil, location, xerrors.WithStackTrace(err)
+		return Snapshot{}, xerrors.WithStackTrace(err)
 	}
 
-	location = result.GetSelfLocation()
-	endpoints = endpointsFromDiscovery(&result, config)
-
-	return endpoints, location, nil
+	return Snapshot{
+		Endpoints: endpointsFromDiscovery(&result, config),
+		Location:  result.GetSelfLocation(),
+		Hash:      result.GetSnapshotHash(),
+	}, nil
 }
 
 func endpointsFromDiscovery(result *Ydb_Discovery.ListEndpointsResult, config *config.Config) []endpoint.Endpoint {
@@ -148,14 +159,14 @@ func (c *Client) Discover(ctx context.Context) (endpoints []endpoint.Endpoint, f
 			stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery.(*Client).Discover"),
 			c.config.Endpoint(), c.config.Database(),
 		)
-		location string
+		snapshot Snapshot
 	)
 	defer func() {
 		nodes := make([]trace.EndpointInfo, 0, len(endpoints))
 		for _, e := range endpoints {
 			nodes = append(nodes, e)
 		}
-		onDone(location, nodes, finalErr)
+		onDone(snapshot.Location, nodes, finalErr)
 	}()
 
 	ctx, err := c.config.Meta().DiscoveryContext(ctx)
@@ -163,12 +174,12 @@ func (c *Client) Discover(ctx context.Context) (endpoints []endpoint.Endpoint, f
 		return nil, xerrors.WithStackTrace(err)
 	}
 
-	endpoints, location, err = Discover(ctx, c.client, c.config)
+	snapshot, err = Discover(ctx, c.client, c.config, nil)
 	if err != nil {
 		return nil, xerrors.WithStackTrace(err)
 	}
 
-	return endpoints, nil
+	return snapshot.Endpoints, nil
 }
 
 func (c *Client) WhoAmI(ctx context.Context) (whoAmI *discovery.WhoAmI, err error) {
