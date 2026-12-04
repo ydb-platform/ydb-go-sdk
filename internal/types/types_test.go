@@ -1112,5 +1112,8 @@ func TestTypeFromYDB(t *testing.T) {
 		}
 		goType := TypeFromYDB(ydbType)
 		require.True(t, Equal(goType, PgType{OID: 123}))
+		require.True(t, Equal(PgType{OID: 123}, goType))
+		require.True(t, Equal(goType, TypeFromYDB(ydbType)))
+		require.False(t, Equal(goType, &PgType{OID: 124}))
 	})
 }

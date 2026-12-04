@@ -1,3 +1,5 @@
+* Fixed `types.Equal` returning `false` for equal PostgreSQL types when the right-hand type came from the server (a described column or a result set column)
+
 ## v3.158.4
 * Fixed `decimal.Parse` returning shared infinity values on overflow, so modifying a result no longer changes subsequent decimal operations
 

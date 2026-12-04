@@ -549,12 +549,15 @@ func (v PgType) ToYDB() *Ydb.Type {
 }
 
 func (v PgType) equalsTo(rhs Type) bool {
-	vv, ok := rhs.(PgType)
-	if !ok {
+	// TypeFromYDB returns *PgType, values hold PgType
+	switch vv := rhs.(type) {
+	case PgType:
+		return v.OID == vv.OID
+	case *PgType:
+		return v.OID == vv.OID
+	default:
 		return false
 	}
-
-	return v.OID == vv.OID
 }
 
 type Primitive uint
