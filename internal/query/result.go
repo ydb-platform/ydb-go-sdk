@@ -8,6 +8,7 @@ import (
 	"io"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ydb-platform/ydb-go-genproto/Ydb_Query_V1"
@@ -50,8 +51,8 @@ type (
 		lastPart                 *Ydb_Query.ExecuteQueryResponsePart
 		lastWirePart             *wirePart
 		databaseIdentity         *querytimestamp.Identity
-		pendingTimestamp         *Ydb.VirtualTimestamp
-		commitTimestamp          *query.VirtualTimestamp
+		pendingTimestamp         atomic.Pointer[Ydb.VirtualTimestamp]
+		commitTimestamp          atomic.Pointer[query.VirtualTimestamp]
 		commitTimestampCallbacks []func(*query.VirtualTimestamp)
 		resultSetIndex           int64
 		trace                    *trace.Query
@@ -73,7 +74,7 @@ type (
 )
 
 func (r *streamResult) CommitTimestamp() *query.VirtualTimestamp {
-	return r.commitTimestamp
+	return r.commitTimestamp.Load()
 }
 
 func (r *materializedResult) CommitTimestamp() *query.VirtualTimestamp {
@@ -356,20 +357,22 @@ func (r *streamResult) nextPart(ctx context.Context) (
 
 func (r *streamResult) captureCommitTimestamp(part *Ydb_Query.ExecuteQueryResponsePart, err error) {
 	if err != nil {
-		if xerrors.Is(err, io.EOF) && r.pendingTimestamp != nil {
-			r.commitTimestamp = querytimestamp.FromYDB(r.pendingTimestamp, r.databaseIdentity)
+		// Close and row iteration can both observe the end of the stream.
+		pending := r.pendingTimestamp.Swap(nil)
+		if xerrors.Is(err, io.EOF) && pending != nil {
+			timestamp := querytimestamp.FromYDB(pending, r.databaseIdentity)
+			r.commitTimestamp.Store(timestamp)
 			for _, callback := range r.commitTimestampCallbacks {
-				callback(r.commitTimestamp)
+				callback(timestamp)
 			}
 		}
-		r.pendingTimestamp = nil
 
 		return
 	}
 	if part.GetStatus() == Ydb.StatusIds_SUCCESS {
-		r.pendingTimestamp = part.GetCommitTimestamp()
+		r.pendingTimestamp.Store(part.GetCommitTimestamp())
 	} else {
-		r.pendingTimestamp = nil
+		r.pendingTimestamp.Store(nil)
 	}
 }
 

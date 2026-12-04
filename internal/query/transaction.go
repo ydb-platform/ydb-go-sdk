@@ -3,6 +3,7 @@ package query
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 
 	"github.com/ydb-platform/ydb-go-genproto/Ydb_Query_V1"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
@@ -30,7 +31,7 @@ type (
 
 		s               *Session
 		txSettings      query.TransactionSettings
-		commitTimestamp *query.VirtualTimestamp
+		commitTimestamp atomic.Pointer[query.VirtualTimestamp]
 
 		completed bool
 
@@ -40,11 +41,11 @@ type (
 )
 
 func (tx *Transaction) CommitTimestamp() *query.VirtualTimestamp {
-	return tx.commitTimestamp
+	return tx.commitTimestamp.Load()
 }
 
 func (tx *Transaction) onCommitTimestamp(timestamp *query.VirtualTimestamp) {
-	tx.commitTimestamp = timestamp
+	tx.commitTimestamp.Store(timestamp)
 }
 
 func begin(
@@ -408,7 +409,7 @@ func (tx *Transaction) CommitTx(ctx context.Context) (finalErr error) {
 		return xerrors.WithStackTrace(err)
 	}
 	if response.GetStatus() == Ydb.StatusIds_SUCCESS {
-		tx.commitTimestamp = querytimestamp.FromYDB(response.GetCommitTimestamp(), tx.s.databaseIdentity)
+		tx.onCommitTimestamp(querytimestamp.FromYDB(response.GetCommitTimestamp(), tx.s.databaseIdentity))
 	}
 
 	return nil
