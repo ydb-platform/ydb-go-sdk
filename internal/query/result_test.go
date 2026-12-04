@@ -22,6 +22,10 @@ import (
 )
 
 func TestProtobufResultSetAllocations(t *testing.T) {
+	if runAllocationTestInSubprocess(t) {
+		return
+	}
+
 	ctx := t.Context()
 	r := &streamResult{lastPart: &Ydb_Query.ExecuteQueryResponsePart{ResultSet: &Ydb.ResultSet{}}}
 	allocs := testing.AllocsPerRun(100, func() {

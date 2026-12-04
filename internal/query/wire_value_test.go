@@ -86,14 +86,7 @@ func TestDecodeWireValuePartScansBenchmarkRows(t *testing.T) {
 }
 
 func TestDecodeWirePartAllocationsDoNotGrowWithRowCount(t *testing.T) {
-	const subprocessEnv = "YDB_GO_SDK_TEST_WIRE_ROW_ALLOCATIONS"
-	if os.Getenv(subprocessEnv) == "" {
-		// Allocation counters include background work from other tests in this process.
-		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")
-		cmd.Env = append(os.Environ(), subprocessEnv+"=1")
-		output, err := cmd.CombinedOutput()
-		require.NoError(t, err, "%s", output)
-
+	if runAllocationTestInSubprocess(t) {
 		return
 	}
 
@@ -543,6 +536,23 @@ func TestScanWireOptionalDestinationPreservesValues(t *testing.T) {
 	t.Run("String", func(t *testing.T) {
 		testWireOptionalDestination[[]byte](t, value.BytesValue([]byte("first")), value.BytesValue([]byte("second")))
 	})
+}
+
+// AllocsPerRun counts allocations from every goroutine in the process.
+func runAllocationTestInSubprocess(t *testing.T) bool {
+	t.Helper()
+
+	const env = "YDB_GO_SDK_ALLOCATION_TEST"
+	if os.Getenv(env) == t.Name() {
+		return false
+	}
+
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), env+"="+t.Name())
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+
+	return true
 }
 
 func testWireOptionalDestination[T any](t *testing.T, first, second value.Value) {
