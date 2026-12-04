@@ -3,6 +3,7 @@ package xsql
 import (
 	"context"
 	"database/sql/driver"
+	"errors"
 	"testing"
 
 	"github.com/jonboulle/clockwork"
@@ -159,6 +160,30 @@ func TestConn_PrepareContext(t *testing.T) {
 		stmt, err := conn.PrepareContext(context.Background(), "SELECT 1")
 		require.Error(t, err)
 		require.Nil(t, stmt)
+	})
+
+	// database/sql calls driver.ConnPrepareContext for sql.Tx.PrepareContext and sql.Tx.StmtContext,
+	// so a statement prepared while a transaction is open must be executed in that transaction
+	t.Run("WithTx", func(t *testing.T) {
+		var (
+			errConn = errors.New("executed out of transaction")
+			errTx   = errors.New("executed in transaction")
+			conn    = newErrConn(errConn)
+		)
+		conn.currentTx = &Tx{
+			conn: conn,
+			ctx:  context.Background(),
+			tx:   &mockErrTx{err: errTx},
+		}
+
+		stmt, err := conn.PrepareContext(context.Background(), "SELECT 1")
+		require.NoError(t, err)
+
+		_, err = stmt.(driver.StmtExecContext).ExecContext(context.Background(), nil)
+		require.ErrorIs(t, err, errTx)
+
+		_, err = stmt.(driver.StmtQueryContext).QueryContext(context.Background(), nil)
+		require.ErrorIs(t, err, errTx)
 	})
 }
 
