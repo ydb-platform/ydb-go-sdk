@@ -1,5 +1,14 @@
 * Fixed `operation.Client.Get`, which returned an error for any operation whose metadata is not `Ydb.Query.ExecuteScriptMetadata` (for example a build index operation) and did not fill `ID` and `ConsumedUnits` of the result
 
+## v3.158.7
+* Fixed `ydb.WithDefaultQueryMode` connector option being ignored for `data`, `scan`, `scheme` and `scripting` modes: the option now selects the table service processor, as the `go_query_mode` DSN parameter does
+
+## v3.158.6
+* Fixed `options.WithAlterColumnFamilies` filling `add_column_families` instead of `alter_column_families` in the alter table request
+
+## v3.158.5
+* Fixed `db.Discovery().WhoAmI()`, which did not request user groups from the server, so `WhoAmI.Groups` was always empty
+
 ## v3.158.4
 * Fixed `decimal.Parse` returning shared infinity values on overflow, so modifying a result no longer changes subsequent decimal operations
 
