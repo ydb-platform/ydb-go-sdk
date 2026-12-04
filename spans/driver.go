@@ -10,8 +10,8 @@ import (
 	"strings"
 	"sync/atomic"
 
+	internalDiscovery "github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/kv"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/repeater"
 	"github.com/ydb-platform/ydb-go-sdk/v3/meta"
 	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xstring"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
@@ -297,10 +297,10 @@ func driver(adapter Adapter) trace.Driver { //nolint:gocyclo,funlen
 			//   - clusterDiscoveryAttempt (inner, called from the outer one)
 			// We only want a single ydb.Driver.Initialize span, and only on
 			// the very first init — periodic discovery refreshes triggered
-			// by the repeater come with EventTick / EventForce and must not
+			// by the discovery loop come with EventTick / EventForce and must not
 			// produce a span.
 			isOuter := strings.HasSuffix(safeCall(info.Call), "clusterDiscoveryAttemptWithDial")
-			isInit := repeater.EventType(safeContextPtr(info.Context)) == repeater.EventInit
+			isInit := internalDiscovery.EventType(safeContextPtr(info.Context)) == internalDiscovery.EventInit
 			if !isOuter || !isInit {
 				return nil
 			}

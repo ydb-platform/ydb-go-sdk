@@ -1,3 +1,5 @@
+* Added automatic long polling for endpoint discovery when supported by the server
+
 ## v3.158.5
 * Fixed `db.Discovery().WhoAmI()`, which did not request user groups from the server, so `WhoAmI.Groups` was always empty
 
