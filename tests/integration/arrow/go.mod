@@ -4,7 +4,7 @@ go 1.25.0
 
 require (
 	github.com/apache/arrow-go/v18 v18.8.0
-	github.com/ydb-platform/ydb-go-genproto v0.0.0-20260810123728-f0c151ab31b9
+	github.com/ydb-platform/ydb-go-genproto v0.0.0-20261203151458-31e18c080d07
 	github.com/ydb-platform/ydb-go-sdk/v3 v3.153.2
 	google.golang.org/protobuf v1.36.12
 )
