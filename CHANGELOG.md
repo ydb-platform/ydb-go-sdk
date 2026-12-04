@@ -1,5 +1,27 @@
 * Fixed scanning of a `NULL` optional value into a non-pointer destination: the destination kept its previous value instead of being reset to the zero value
 
+## v3.158.8
+* Fixed `operation.Client.Get`, which returned an error for any operation whose metadata is not `Ydb.Query.ExecuteScriptMetadata` (for example a build index operation) and did not fill `ID` and `ConsumedUnits` of the result
+
+## v3.158.7
+* Fixed `ydb.WithDefaultQueryMode` connector option being ignored for `data`, `scan`, `scheme` and `scripting` modes: the option now selects the table service processor, as the `go_query_mode` DSN parameter does
+
+## v3.158.6
+* Fixed `options.WithAlterColumnFamilies` filling `add_column_families` instead of `alter_column_families` in the alter table request
+
+## v3.158.5
+* Fixed `db.Discovery().WhoAmI()`, which did not request user groups from the server, so `WhoAmI.Groups` was always empty
+
+## v3.158.4
+* Fixed `decimal.Parse` returning shared infinity values on overflow, so modifying a result no longer changes subsequent decimal operations
+
+## v3.158.3
+* Fixed `decimal.Parse` for a string with leading zeros, which were counted as integral digits (for example `010` with precision 2 was parsed as `inf`)
+* Fixed `decimal.Format` and `decimal.Decimal.Format` with `trimTrailingZeros`, which removed trailing zeros of the integer part (for example `1` instead of `10`)
+* Fixed the type of `types.ZeroValue` for a `Dict` type: the value reported the dict value type (for example `Utf8`) instead of `Dict<Int32,Utf8>`
+* Fixed `topicoptions.AlterWithAutoPartitioningWriteSpeedStabilizationWindow`, `AlterWithAutoPartitioningWriteSpeedUpUtilizationPercent` and `AlterWithAutoPartitioningWriteSpeedDownUtilizationPercent` sending an unspecified `set_strategy` in the alter topic request, which replaced the auto partitioning strategy of the topic
+* Fixed direct Query Service protobuf wire decoding accepting malformed known message fields that are unused by the scanned column type
+
 ## v3.158.2
 * Reduced Query Service row-index allocations when `ydb.WithQueryProtoWireDecoding(true)` is enabled
 
