@@ -151,6 +151,21 @@ func TestDiscover(t *testing.T) {
 		require.Equal(t, Snapshot{}, snapshot)
 		require.True(t, xerrors.IsOperationError(err, Ydb.StatusIds_UNAVAILABLE))
 	})
+	t.Run("MalformedResult", func(t *testing.T) {
+		client := NewMockDiscoveryServiceClient(gomock.NewController(t))
+		result := xtest.Must(anypb.New(&Ydb_Discovery.ListEndpointsResult{}))
+		result.Value = []byte{0xff}
+		client.EXPECT().ListEndpoints(gomock.Any(), gomock.Any()).Return(&Ydb_Discovery.ListEndpointsResponse{
+			Operation: &Ydb_Operations.Operation{
+				Ready:  true,
+				Status: Ydb.StatusIds_SUCCESS,
+				Result: result,
+			},
+		}, nil)
+		snapshot, err := Discover(xtest.Context(t), client, config.New(), nil)
+		require.Error(t, err)
+		require.Equal(t, Snapshot{}, snapshot)
+	})
 	t.Run("WithAddressMutator", func(t *testing.T) {
 		ctx := xtest.Context(t)
 		ctrl := gomock.NewController(t)

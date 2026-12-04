@@ -384,13 +384,9 @@ func makeDiscoveryFunc(
 ) func(ctx context.Context, cc *grpc.ClientConn, hash []byte) (internalDiscovery.Snapshot, error) {
 	return func(ctx context.Context, cc *grpc.ClientConn, hash []byte) (internalDiscovery.Snapshot, error) {
 		ctx, traceID, err := meta.TraceID(ctx)
-		if err != nil {
-			return internalDiscovery.Snapshot{}, xerrors.WithStackTrace(
-				fmt.Errorf("failed to enrich context with meta, traceID %q: %w", traceID, err),
-			)
+		if err == nil {
+			ctx, err = driverConfig.Meta().DiscoveryContext(ctx)
 		}
-
-		ctx, err = driverConfig.Meta().DiscoveryContext(ctx)
 		if err != nil {
 			return internalDiscovery.Snapshot{}, xerrors.WithStackTrace(
 				fmt.Errorf("failed to enrich context with meta, traceID %q: %w", traceID, err),
