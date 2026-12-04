@@ -36,6 +36,10 @@ type (
 
 var ErrClosedPool = xerrors.Wrap(fmt.Errorf("pool closed early"))
 
+func (p *Pool) DialTimeout() time.Duration {
+	return p.config.DialTimeout()
+}
+
 func (p *Pool) Trace() *trace.Driver {
 	return p.config.Trace()
 }
@@ -45,8 +49,8 @@ func (p *Pool) GrpcDialOptions() []grpc.DialOption {
 }
 
 // Get returns a pooled connection wrapper for the endpoint and increments its use
-// count. The gRPC channel connects lazily on the first Invoke or NewStream.
-// Call [Pool.Put] when the endpoint is no longer needed.
+// count. The gRPC connection is established lazily on the first Invoke or
+// NewStream. Call [Pool.Put] when the endpoint is no longer needed.
 func (p *Pool) Get(e endpoint.Endpoint) Conn {
 	p.mu.Lock()
 	defer p.mu.Unlock()

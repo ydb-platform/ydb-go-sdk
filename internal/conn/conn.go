@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,7 +13,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/resolver"
 	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 
@@ -50,6 +47,7 @@ type Conn interface {
 type (
 	connConfig interface {
 		Trace() *trace.Driver
+		DialTimeout() time.Duration
 		GrpcDialOptions() []grpc.DialOption
 	}
 	grpcClientConnInterface interface {
@@ -61,7 +59,7 @@ type (
 	conn struct {
 		config                  connConfig // ro access
 		grpcConn                grpcClientConnInterface
-		initErr                 error
+		dialMu                  sync.Mutex
 		lifetime                context.Context //nolint:containedctx
 		cancel                  context.CancelFunc
 		endpoint                endpoint.Endpoint // ro access
@@ -165,16 +163,36 @@ func (c *conn) InFlight() int64 {
 	return c.inFlight.Load()
 }
 
-func (c *conn) newClient() (grpcClientConnInterface, error) {
-	address := c.endpoint.Address()
-	scheme, port, hasColon := strings.Cut(address, ":")
-	_, portErr := strconv.ParseUint(port, 10, 16)
-	if !hasColon || strings.HasPrefix(address, "[") || (portErr == nil && resolver.Get(strings.ToLower(scheme)) == nil) {
-		address = "passthrough:///" + address
+func (c *conn) withLifetime(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(c.lifetime, cancel)
+
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+func (c *conn) realConn(ctx context.Context) (grpcClientConnInterface, error) {
+	c.dialMu.Lock()
+	defer c.dialMu.Unlock()
+
+	if c.isClosed() {
+		return nil, errClosedConnection
+	}
+	if c.grpcConn != nil {
+		return c.grpcConn, nil
 	}
 
-	dialOpts := append([]grpc.DialOption{grpc.WithLocalDNSResolution()}, c.config.GrpcDialOptions()...)
+	ctx, cancel := c.withLifetime(ctx)
+	defer cancel()
+	if timeout := c.config.DialTimeout(); timeout > 0 {
+		var cancelTimeout context.CancelFunc
+		ctx, cancelTimeout = context.WithTimeout(ctx, timeout)
+		defer cancelTimeout()
+	}
 
+	dialOpts := append([]grpc.DialOption{}, c.config.GrpcDialOptions()...)
 	dialOpts = append(dialOpts, grpc.WithStatsHandler(statsHandler{conn: c}))
 
 	if overrideHost := c.endpoint.OverrideHost(); overrideHost != "" {
@@ -182,31 +200,30 @@ func (c *conn) newClient() (grpcClientConnInterface, error) {
 	}
 	dialOpts = append(dialOpts, grpc.WithChainStreamInterceptor(FallbackCodecStreamInterceptor))
 
-	cc, err := grpc.NewClient(address, dialOpts...)
+	//nolint:staticcheck,nolintlint
+	cc, err := grpc.DialContext(ctx, c.endpoint.Address(), dialOpts...)
 	if err != nil {
+		if xerrors.IsContextError(err) {
+			return nil, err
+		}
+
 		return nil, xerrors.WithStackTrace(
 			xerrors.Retryable(
 				xerrors.Transport(err),
 				xerrors.WithName(
-					stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*conn).newClient").String(),
+					stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*conn).realConn").String(),
 				),
 			),
 		)
 	}
+
+	c.grpcConn = cc
 
 	return cc, nil
 }
 
 func (c *conn) isClosed() bool {
 	return c.State() == state.Destroyed
-}
-
-func (c *conn) checkOpen() error {
-	if c.isClosed() {
-		return errClosedConnection
-	}
-
-	return c.initErr
 }
 
 func (c *conn) Close(ctx context.Context) (err error) {
@@ -225,10 +242,13 @@ func (c *conn) Close(ctx context.Context) (err error) {
 	)
 	defer func() { onDone(err) }()
 
-	if c.grpcConn == nil {
+	c.dialMu.Lock()
+	cc := c.grpcConn
+	c.dialMu.Unlock()
+	if cc == nil {
 		return nil
 	}
-	err = c.grpcConn.Close()
+	err = cc.Close()
 
 	if !UseWrapping(ctx) {
 		return err
@@ -380,7 +400,8 @@ func (c *conn) Invoke(
 		onDone(err, issues, opID, c.State(), md)
 	}()
 
-	if err := c.checkOpen(); err != nil {
+	cc, err := c.realConn(ctx)
+	if err != nil {
 		return xerrors.WithStackTrace(err)
 	}
 
@@ -389,7 +410,7 @@ func (c *conn) Invoke(
 		method,
 		req,
 		res,
-		c.grpcConn,
+		cc,
 		c.Address(),
 		c.NodeID(),
 		append(opts, grpc.Trailer(&md))...,
@@ -426,7 +447,8 @@ func (c *conn) NewStream(
 		onDone(finalErr, c.State())
 	}()
 
-	if err := c.checkOpen(); err != nil {
+	cc, err := c.realConn(ctx)
+	if err != nil {
 		return nil, xerrors.WithStackTrace(err)
 	}
 
@@ -445,11 +467,9 @@ func (c *conn) NewStream(
 		sentMark:   sentMark,
 	}
 
-	streamCtx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(c.lifetime, cancel)
-	defer stop()
+	streamCtx, cancel := c.withLifetime(ctx)
 
-	s.stream, err = c.grpcConn.NewStream(streamCtx, desc, method, append(opts, grpc.OnFinish(func(err error) {
+	s.stream, err = cc.NewStream(streamCtx, desc, method, append(opts, grpc.OnFinish(func(err error) {
 		cancel()
 		stopInFlight()
 		s.finish(err)
@@ -485,7 +505,6 @@ func (c *conn) NewStream(
 func newConn(e endpoint.Endpoint, config connConfig) *conn {
 	c := &conn{endpoint: e, config: config, state: state.Created}
 	c.lifetime, c.cancel = context.WithCancel(context.Background())
-	c.grpcConn, c.initErr = c.newClient()
 	c.lastClusterAnnouncement.Store(time.Now().Unix())
 
 	return c
