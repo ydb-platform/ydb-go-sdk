@@ -1,3 +1,5 @@
+* Added `ydb.WithOnTxBegin` to capture the native transaction identifier when `database/sql` starts a Query Service transaction
+
 ## v3.158.4
 * Fixed `decimal.Parse` returning shared infinity values on overflow, so modifying a result no longer changes subsequent decimal operations
 
