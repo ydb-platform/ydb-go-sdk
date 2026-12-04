@@ -321,10 +321,10 @@ func TestDatabaseSqlScanner(t *testing.T) {
 		},
 		{
 			name: "YSON_TextValue",
-			sql:  "SELECT CAST('<a=1>[3;%false]' AS Yson)",
+			sql:  `SELECT CAST('<"a"=1>[3;%false]' AS Yson)`,
 			scan: func(row *sql.Row) (_ error, act, exp any) {
 				var v []byte
-				return row.Scan(&v), v, []byte("<a=1>[3;%false]")
+				return row.Scan(&v), v, []byte(`<"a"=1>[3;%false]`)
 			},
 		},
 		{
