@@ -505,6 +505,10 @@ func TestOptionalScanDoesNotCopyPayloadForFallback(t *testing.T) {
 		{Ydb.Type_STRING, value.BytesValue([]byte(payload)), new([]byte)},
 	} {
 		t.Run(tt.primitive.String(), func(t *testing.T) {
+			if runAllocationTestInSubprocess(t) {
+				return
+			}
+
 			data, err := proto.Marshal(value.ToYDB(tt.source).GetValue())
 			require.NoError(t, err)
 			cell, err := wirevalue.Parse(data)
@@ -547,7 +551,8 @@ func runAllocationTestInSubprocess(t *testing.T) bool {
 		return false
 	}
 
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")
+	pattern := "^" + strings.ReplaceAll(t.Name(), "/", "$/^") + "$"
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run="+pattern)
 	cmd.Env = append(os.Environ(), env+"="+t.Name())
 	output, err := cmd.CombinedOutput()
 	require.NoError(t, err, "%s", output)

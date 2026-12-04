@@ -76,6 +76,10 @@ func TestRowNamedScanAllocations(t *testing.T) {
 		{name: "decoded", row: func() *Row { return newDecodedRow(columns, values) }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			if runAllocationTestInSubprocess(t) {
+				return
+			}
+
 			var got int32
 			destinations := []scanner.NamedDestination{scanner.NamedRef("id", &got)}
 			allocations := testing.AllocsPerRun(100, func() {
