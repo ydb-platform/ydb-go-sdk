@@ -1,4 +1,12 @@
 * Fixed `topic.Client.Create` not sending operation params (sync operation mode, `ydb.WithOperationTimeout` and `ydb.WithOperationCancelAfter` values) in the create topic request
+* Fixed `sugar.Result`, which dropped non-EOF errors of `NextResultSet` and `NextRow` and always returned `nil` from `Err()`, so a failed read looked like a normal end of rows
+
+## v3.158.12
+* Fixed corrupted non-ASCII characters in `sugar.KV.Keys` patterns that contain a character class (for example `ключ[12]`), so such patterns matched no keys
+* Fixed panic `reflect.Value.Bytes of unaddressable byte array` in `database/sql` query arguments of a byte array type (for example `[32]byte`), which are now bound as `String` like byte slices
+
+## v3.158.11
+* Fixed scanning of a `NULL` optional value into a non-pointer destination: the destination kept its previous value instead of being reset to the zero value
 
 ## v3.158.10
 * Fixed panic in `types.ZeroValue` for `Date32`, `Datetime64`, `Timestamp64`, `Interval64`, `Void`, `EmptyList` and `EmptyDict` types
