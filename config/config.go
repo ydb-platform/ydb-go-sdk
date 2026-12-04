@@ -321,7 +321,11 @@ func WithTLSSInsecureSkipVerify() Option {
 	}
 }
 
-// WithGrpcOptions appends custom grpc dial options to defaults
+// WithGrpcOptions appends custom grpc dial options to defaults.
+//
+// Custom resolvers should retry transient failures and report them through
+// resolver.ClientConn.ReportError. If Build returns an error, subsequent RPCs
+// can keep failing until the endpoint channel enters idle or is replaced.
 func WithGrpcOptions(option ...grpc.DialOption) Option {
 	return func(c *Config) {
 		c.grpcOptions = append(c.grpcOptions, option...)
