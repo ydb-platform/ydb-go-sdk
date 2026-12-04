@@ -1,3 +1,4 @@
+## v3.158.6
 * Fixed `options.WithAlterColumnFamilies` filling `add_column_families` instead of `alter_column_families` in the alter table request
 
 ## v3.158.5
