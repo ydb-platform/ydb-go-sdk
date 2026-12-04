@@ -6,7 +6,6 @@ import (
 	"github.com/ydb-platform/ydb-go-genproto/Ydb_Operation_V1"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Operations"
-	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Query"
 	"google.golang.org/grpc"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
@@ -73,15 +72,11 @@ func get(
 			return nil, xerrors.WithStackTrace(err)
 		}
 
-		var md Ydb_Query.ExecuteScriptMetadata
-		err = response.GetOperation().GetMetadata().UnmarshalTo(&md)
-		if err != nil {
-			return nil, xerrors.WithStackTrace(err)
-		}
-
 		return &operation{
-			Ready:  response.GetOperation().GetReady(),
-			Status: response.GetOperation().GetStatus().String(),
+			ID:            response.GetOperation().GetId(),
+			Ready:         response.GetOperation().GetReady(),
+			Status:        response.GetOperation().GetStatus().String(),
+			ConsumedUnits: response.GetOperation().GetCostInfo().GetConsumedUnits(),
 		}, nil
 	}, retry.WithIdempotent(true))
 	if err != nil {
