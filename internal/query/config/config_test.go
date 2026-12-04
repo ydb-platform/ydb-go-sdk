@@ -40,6 +40,14 @@ func TestNew(t *testing.T) {
 		require.Equal(t, "/local", cfg.PoolName())
 	})
 
+	t.Run("DatabaseIdentity", func(t *testing.T) {
+		option := WithDatabase("/local")
+		first := New(option)
+		second := New(option)
+		require.NotNil(t, first.DatabaseIdentity())
+		require.NotSame(t, first.DatabaseIdentity(), second.DatabaseIdentity())
+	})
+
 	t.Run("WithPoolLimitZero", func(t *testing.T) {
 		cfg := New(WithPoolLimit(0))
 		require.Equal(t, DefaultPoolMaxSize, cfg.PoolLimit())
