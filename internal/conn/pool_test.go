@@ -3,34 +3,31 @@ package conn
 import (
 	"context"
 	"errors"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/jonboulle/clockwork"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/test/bufconn"
 
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/state"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/mock"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/stack"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
 // mockConfig implements the Config interface for testing
 type mockConfig struct {
-	dialTimeout   time.Duration
 	connectionTTL time.Duration
 	driverTrace   *trace.Driver
 	grpcDialOpts  []grpc.DialOption
-}
-
-func (m *mockConfig) DialTimeout() time.Duration {
-	return m.dialTimeout
 }
 
 func (m *mockConfig) ConnectionTTL() time.Duration {
@@ -108,19 +105,10 @@ func testPoolConnUseCount(p *Pool, key endpoint.Key) (int64, bool) {
 	return value.useCount, true
 }
 
-func testConnGRPCConn(c *conn) grpcClientConnInterface {
-	c.mtx.RLock()
-	defer c.mtx.RUnlock()
-
-	return c.grpcConn
-}
-
 func TestPool_Get(t *testing.T) {
 	t.Run("GetSameConnectionTwice", func(t *testing.T) {
 		ctx := context.Background()
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
+		config := &mockConfig{}
 		pool := NewPool(ctx, config)
 		defer func() {
 			_ = pool.RemoveRef(ctx)
@@ -135,14 +123,12 @@ func TestPool_Get(t *testing.T) {
 		require.NotNil(t, conn2)
 
 		// Should return the same connection
-		require.Equal(t, conn1, conn2)
+		require.Same(t, conn1, conn2)
 	})
 
 	t.Run("GetDifferentEndpoints", func(t *testing.T) {
 		ctx := context.Background()
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
+		config := &mockConfig{}
 		pool := NewPool(ctx, config)
 		defer func() {
 			_ = pool.RemoveRef(ctx)
@@ -158,16 +144,14 @@ func TestPool_Get(t *testing.T) {
 		require.NotNil(t, conn2)
 
 		// Should return different connections
-		require.NotEqual(t, conn1, conn2)
+		require.NotSame(t, conn1, conn2)
 	})
 }
 
 func TestPool_TakeRelease(t *testing.T) {
 	t.Run("TakeIncreasesUsageCounter", func(t *testing.T) {
 		ctx := context.Background()
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
+		config := &mockConfig{}
 		pool := NewPool(ctx, config)
 
 		// Initial usage is 1
@@ -189,9 +173,7 @@ func TestPool_TakeRelease(t *testing.T) {
 
 	t.Run("ReleaseDecreasesUsageCounter", func(t *testing.T) {
 		ctx := context.Background()
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
+		config := &mockConfig{}
 		pool := NewPool(ctx, config)
 
 		err := pool.AddRef(ctx)
@@ -208,9 +190,7 @@ func TestPool_TakeRelease(t *testing.T) {
 
 	t.Run("FinalReleaseClosesPool", func(t *testing.T) {
 		ctx := context.Background()
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
+		config := &mockConfig{}
 		pool := NewPool(ctx, config)
 
 		// Get a connection to ensure the pool has something to close
@@ -230,9 +210,7 @@ func TestPool_TakeRelease(t *testing.T) {
 func TestPool_IsClosed(t *testing.T) {
 	t.Run("NewPoolIsNotClosed", func(t *testing.T) {
 		ctx := context.Background()
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
+		config := &mockConfig{}
 		pool := NewPool(ctx, config)
 		defer func() {
 			_ = pool.RemoveRef(ctx)
@@ -243,9 +221,7 @@ func TestPool_IsClosed(t *testing.T) {
 
 	t.Run("ReleasedPoolIsClosed", func(t *testing.T) {
 		ctx := context.Background()
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
+		config := &mockConfig{}
 		pool := NewPool(ctx, config)
 
 		err := pool.RemoveRef(ctx)
@@ -256,24 +232,10 @@ func TestPool_IsClosed(t *testing.T) {
 }
 
 func TestPool_ConfigMethods(t *testing.T) {
-	t.Run("DialTimeout", func(t *testing.T) {
-		ctx := context.Background()
-		config := &mockConfig{
-			dialTimeout: 10 * time.Second,
-		}
-		pool := NewPool(ctx, config)
-		defer func() {
-			_ = pool.RemoveRef(ctx)
-		}()
-
-		require.Equal(t, 10*time.Second, pool.DialTimeout())
-	})
-
 	t.Run("Trace", func(t *testing.T) {
 		ctx := context.Background()
 		driverTrace := &trace.Driver{}
 		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
 			driverTrace: driverTrace,
 		}
 		pool := NewPool(ctx, config)
@@ -288,7 +250,6 @@ func TestPool_ConfigMethods(t *testing.T) {
 		ctx := context.Background()
 		opts := []grpc.DialOption{grpc.WithBlock()} //nolint:staticcheck,nolintlint
 		config := &mockConfig{
-			dialTimeout:  5 * time.Second,
 			grpcDialOpts: opts,
 		}
 		pool := NewPool(ctx, config)
@@ -302,125 +263,90 @@ func TestPool_ConfigMethods(t *testing.T) {
 }
 
 func TestPool_ConnectionTTL(t *testing.T) {
-	t.Run("DoesNotTraceNoOpParking", func(t *testing.T) {
-		var parkEvents atomic.Int64
-		cfg := &mockConfig{
-			driverTrace: &trace.Driver{
-				OnConnPark: func(trace.DriverConnParkStartInfo) func(trace.DriverConnParkDoneInfo) {
-					parkEvents.Add(1)
+	const ttl = 50 * time.Millisecond
 
-					return func(trace.DriverConnParkDoneInfo) {}
-				},
-			},
-		}
-		cc := newConn(endpoint.New("not-dialed:2135"), cfg)
+	listener := bufconn.Listen(1 << 20)
+	server := grpc.NewServer()
+	healthpb.RegisterHealthServer(server, health.NewServer())
+	t.Cleanup(server.Stop)
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() { _ = server.Serve(listener) }()
 
-		require.NoError(t, cc.park(t.Context()))
-		require.Zero(t, parkEvents.Load())
-	})
-
-	t.Run("ParksIdleTransportWithoutRemovingWrapper", func(t *testing.T) {
-		const ttl = 10 * time.Second
-
-		ctx := t.Context()
-		clock := clockwork.NewFakeClockAt(time.Unix(1, 0))
-		pool := NewPool(ctx, &mockConfig{connectionTTL: ttl}, func(p *Pool) {
-			p.clock = clock
-		})
-		defer func() {
-			require.NoError(t, pool.RemoveRef(ctx))
-		}()
-
-		e := endpoint.New("idle:2135")
-		cc := pool.Get(e).(*conn)
-		cc.mtx.Lock()
-		cc.grpcConn = &mockGrpcConn{}
-		cc.mtx.Unlock()
-		cc.setState(ctx, state.Online)
-
-		waitCtx, cancel := context.WithTimeout(ctx, time.Second)
+	t.Run("IdlesAndReusesChannel", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
-		require.NoError(t, clock.BlockUntilContext(waitCtx, 1))
-		clock.Advance(ttl + time.Second)
+		pool := NewPool(ctx, &mockConfig{
+			connectionTTL: ttl,
+			grpcDialOpts: []grpc.DialOption{
+				grpc.WithTransportCredentials(insecure.NewCredentials()),
+				grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+					return listener.DialContext(ctx)
+				}),
+			},
+		})
+		defer func() { require.NoError(t, pool.RemoveRef(ctx)) }()
+
+		e := endpoint.New("passthrough:///idle")
+		cc := pool.Get(e).(*conn)
+		channel := cc.grpcConn
+		require.Equal(t, connectivity.Idle, channel.GetState())
+		client := healthpb.NewHealthClient(cc)
+
+		streamCtx, stopStream := context.WithCancel(ctx)
+		defer stopStream()
+		stream, err := client.Watch(streamCtx, &healthpb.HealthCheckRequest{})
+		require.NoError(t, err)
+		_, err = stream.Recv()
+		require.NoError(t, err)
+		require.Never(t, func() bool {
+			return channel.GetState() != connectivity.Ready
+		}, 3*ttl, time.Millisecond)
+
+		stopStream()
 		require.Eventually(t, func() bool {
-			return cc.State() == state.Offline
+			return channel.GetState() == connectivity.Idle
 		}, time.Second, time.Millisecond)
 
-		require.Equal(t, state.Offline, cc.State())
-		require.Nil(t, testConnGRPCConn(cc))
 		require.True(t, testPoolHasConn(pool, e.Key()))
 		useCount, ok := testPoolConnUseCount(pool, e.Key())
 		require.True(t, ok)
 		require.Equal(t, int64(1), useCount)
-	})
-
-	t.Run("DoesNotParkActiveTransport", func(t *testing.T) {
-		const ttl = 10 * time.Second
-
-		ctx := t.Context()
-		clock := clockwork.NewFakeClockAt(time.Unix(1, 0))
-		pool := NewPool(ctx, &mockConfig{connectionTTL: ttl}, func(p *Pool) {
-			p.clock = clock
-		})
-		defer func() {
-			require.NoError(t, pool.RemoveRef(ctx))
-		}()
-
-		cc := pool.Get(endpoint.New("active:2135")).(*conn)
-		transport := &mockGrpcConn{}
-		cc.mtx.Lock()
-		cc.grpcConn = transport
-		cc.mtx.Unlock()
-		cc.setState(ctx, state.Online)
-
-		stopUsage := cc.startUsage()
-		clock.Advance(ttl + time.Second)
-		pool.parkIdleConnections(ctx, ttl)
-		require.Same(t, transport, testConnGRPCConn(cc))
-
-		stopUsage()
-		clock.Advance(ttl + time.Second)
-		pool.parkIdleConnections(ctx, ttl)
-		require.Nil(t, testConnGRPCConn(cc))
-	})
-
-	t.Run("DiscoveryReleaseDestroysParkedWrapper", func(t *testing.T) {
-		const ttl = 10 * time.Second
-
-		ctx := t.Context()
-		clock := clockwork.NewFakeClockAt(time.Unix(1, 0))
-		pool := NewPool(ctx, &mockConfig{connectionTTL: ttl}, func(p *Pool) {
-			p.clock = clock
-		})
-		defer func() {
-			require.NoError(t, pool.RemoveRef(ctx))
-		}()
-
-		e := endpoint.New("removed-from-discovery:2135")
-		cc := pool.Get(e).(*conn)
-		cc.mtx.Lock()
-		cc.grpcConn = &mockGrpcConn{}
-		cc.mtx.Unlock()
-		cc.setState(ctx, state.Online)
-
-		clock.Advance(ttl + time.Second)
-		pool.parkIdleConnections(ctx, ttl)
-		require.Equal(t, state.Offline, cc.State())
-		require.True(t, testPoolHasConn(pool, e.Key()))
+		_, err = client.Check(ctx, &healthpb.HealthCheckRequest{})
+		require.NoError(t, err)
+		require.Same(t, channel, cc.grpcConn)
 
 		pool.Put(ctx, cc)
-
-		require.Equal(t, state.Destroyed, cc.State())
 		require.False(t, testPoolHasConn(pool, e.Key()))
+		require.Equal(t, connectivity.Shutdown, channel.GetState())
+	})
+
+	t.Run("ZeroPreservesConfiguredIdleTimeout", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		pool := NewPool(ctx, &mockConfig{
+			grpcDialOpts: []grpc.DialOption{
+				grpc.WithTransportCredentials(insecure.NewCredentials()),
+				grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+					return listener.DialContext(ctx)
+				}),
+				grpc.WithIdleTimeout(ttl),
+			},
+		})
+		defer func() { require.NoError(t, pool.RemoveRef(ctx)) }()
+
+		cc := pool.Get(endpoint.New("passthrough:///no-idle-timeout")).(*conn)
+		_, err := healthpb.NewHealthClient(cc).Check(ctx, &healthpb.HealthCheckRequest{})
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			return cc.grpcConn.GetState() == connectivity.Idle
+		}, time.Second, time.Millisecond)
 	})
 }
 
 func TestEndpointsToConnections(t *testing.T) {
 	t.Run("CreatesConnectionsForEndpoints", func(t *testing.T) {
 		ctx := context.Background()
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
+		config := &mockConfig{}
 		pool := NewPool(ctx, config)
 		defer func() {
 			_ = pool.RemoveRef(ctx)
@@ -442,9 +368,7 @@ func TestEndpointsToConnections(t *testing.T) {
 
 	t.Run("ReusesExistingConnections", func(t *testing.T) {
 		ctx := context.Background()
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
+		config := &mockConfig{}
 		pool := NewPool(ctx, config)
 		defer func() {
 			_ = pool.RemoveRef(ctx)
@@ -467,9 +391,7 @@ func TestEndpointsToConnections(t *testing.T) {
 
 	t.Run("IPv6AndHostOverrideUniqueKeys", func(t *testing.T) {
 		ctx := context.Background()
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
+		config := &mockConfig{}
 		pool := NewPool(ctx, config)
 		defer func() {
 			_ = pool.RemoveRef(ctx)
@@ -514,9 +436,7 @@ func TestEndpointsToConnections(t *testing.T) {
 
 	t.Run("AddNewEndpointAndNodeIDVariation", func(t *testing.T) {
 		ctx := context.Background()
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
+		config := &mockConfig{}
 		pool := NewPool(ctx, config)
 		defer func() {
 			_ = pool.RemoveRef(ctx)
@@ -631,30 +551,26 @@ func TestPool_GetPut(t *testing.T) {
 		require.Equal(t, bootstrap, got.cc)
 	})
 
-	t.Run("PutDoesNotDeadlockWhenCloseCallsRemove", func(t *testing.T) {
+	t.Run("PutReleasesPoolMutexBeforeConnClose", func(t *testing.T) {
 		ctx := context.Background()
-		pool := NewPool(ctx, &mockConfig{})
+		var pool *Pool
+		var lockFreeDuringClose atomic.Bool
+		pool = NewPool(ctx, &mockConfig{driverTrace: &trace.Driver{
+			OnConnClose: func(trace.DriverConnCloseStartInfo) func(trace.DriverConnCloseDoneInfo) {
+				if pool.mu.TryLock() {
+					lockFreeDuringClose.Store(true)
+					pool.mu.Unlock()
+				}
+
+				return nil
+			},
+		}})
 		defer func() {
 			_ = pool.RemoveRef(ctx)
 		}()
 
 		e := endpoint.New("deadlock:2135")
-
-		var lockFreeDuringClose atomic.Bool
-		cc := newConn(e, pool,
-			withOnClose(func(c *conn) {
-				if pool.mu.TryLock() {
-					lockFreeDuringClose.Store(true)
-					pool.mu.Unlock()
-				}
-			}),
-		)
-
-		pool.mu.Lock()
-		value := &connValue{cc: cc}
-		value.useCount = 1
-		pool.conns[e.Key()] = value
-		pool.mu.Unlock()
+		cc := pool.Get(e)
 
 		done := make(chan struct{})
 		go func() {
@@ -669,7 +585,7 @@ func TestPool_GetPut(t *testing.T) {
 		}
 
 		require.True(t, lockFreeDuringClose.Load(),
-			"pool mutex must be released before conn.Close invokes remove",
+			"pool mutex must be released before conn.Close",
 		)
 		require.False(t, testPoolHasConn(pool, e.Key()))
 	})
@@ -838,27 +754,27 @@ func TestPool_GetPut(t *testing.T) {
 
 	t.Run("GetProceedsWhilePutClosesOutsidePoolMutex", func(t *testing.T) {
 		ctx := context.Background()
-		pool := NewPool(ctx, &mockConfig{})
+		closeStarted := make(chan struct{})
+		closeContinue := make(chan struct{})
+		blockClose := sync.OnceFunc(func() {
+			close(closeStarted)
+			<-closeContinue
+		})
+		pool := NewPool(ctx, &mockConfig{driverTrace: &trace.Driver{
+			OnConnClose: func(trace.DriverConnCloseStartInfo) func(trace.DriverConnCloseDoneInfo) {
+				blockClose()
+
+				return nil
+			},
+		}})
 		defer func() {
 			_ = pool.RemoveRef(ctx)
 		}()
+		unblockClose := sync.OnceFunc(func() { close(closeContinue) })
+		defer unblockClose()
 
 		e := endpoint.New("slow-close:2135")
-		closeStarted := make(chan struct{})
-		closeContinue := make(chan struct{})
-
-		cc := newConn(e, pool,
-			withOnClose(func(c *conn) {
-				close(closeStarted)
-				<-closeContinue
-			}),
-		)
-
-		pool.mu.Lock()
-		value := &connValue{cc: cc}
-		value.useCount = 1
-		pool.conns[e.Key()] = value
-		pool.mu.Unlock()
+		cc := pool.Get(e)
 
 		putDone := make(chan struct{})
 		go func() {
@@ -877,7 +793,7 @@ func TestPool_GetPut(t *testing.T) {
 		require.NotSame(t, cc, got)
 		require.False(t, got.(*conn).isClosed())
 
-		close(closeContinue)
+		unblockClose()
 
 		select {
 		case <-putDone:
@@ -981,52 +897,6 @@ func TestPool_GetPut(t *testing.T) {
 	})
 }
 
-func TestMatchesResolveTarget(t *testing.T) {
-	require.True(t, matchesResolveTarget("localhost:2135", "localhost:2135"))
-	require.True(t, matchesResolveTarget("localhost:2135", "localhost"))
-	require.False(t, matchesResolveTarget("localhost:2135", "other:2135"))
-}
-
-func TestPool_CloseConnsForFailedResolvePreservesPoolEntry(t *testing.T) {
-	ctx := context.Background()
-	pool := NewPool(ctx, &mockConfig{})
-	defer func() {
-		_ = pool.RemoveRef(ctx)
-	}()
-
-	target := "localhost:2135"
-	e := endpoint.New(target)
-	_ = pool.Get(e)
-
-	useCount, ok := testPoolConnUseCount(pool, e.Key())
-	require.True(t, ok)
-	require.Equal(t, int64(1), useCount)
-
-	pool.closeConnsForFailedResolve(ctx, target)
-
-	require.True(t, testPoolHasConn(pool, e.Key()))
-	useCount, ok = testPoolConnUseCount(pool, e.Key())
-	require.True(t, ok)
-	require.Equal(t, int64(1), useCount)
-}
-
-func TestPool_CloseConnsForFailedResolveReleasesPoolMutexAfterSnapshot(t *testing.T) {
-	ctx := context.Background()
-	pool := NewPool(ctx, &mockConfig{})
-	t.Cleanup(func() {
-		_ = pool.RemoveRef(ctx)
-	})
-
-	target := "localhost:2135"
-	e := endpoint.New(target)
-	_ = pool.Get(e)
-
-	pool.closeConnsForFailedResolve(ctx, target)
-
-	require.True(t, pool.mu.TryLock(), "pool mutex must be released after snapshot")
-	pool.mu.Unlock()
-}
-
 func TestPool_RemoveRefSetsClosedUnderMutex(t *testing.T) {
 	ctx := context.Background()
 	pool := NewPool(ctx, &mockConfig{})
@@ -1089,38 +959,6 @@ func TestPool_PutAfterRemoveRefClosesOutsideMap(t *testing.T) {
 	require.False(t, testPoolHasConn(pool, e.Key()))
 }
 
-func TestPool_OnResolveDone(t *testing.T) {
-	ctx := context.Background()
-	pool := NewPool(ctx, &mockConfig{})
-	defer func() {
-		_ = pool.RemoveRef(ctx)
-	}()
-
-	target := "localhost:2135"
-	e := endpoint.New(target)
-	_ = pool.Get(e)
-
-	pool.onResolveDone(ctx, target, []string{target}, trace.DriverResolveDoneInfo{
-		Error: errors.New("resolve failed"),
-	})
-	require.True(t, testPoolHasConn(pool, e.Key()))
-
-	useCount, ok := testPoolConnUseCount(pool, e.Key())
-	require.True(t, ok)
-	require.Equal(t, int64(1), useCount)
-
-	pool.onResolveDone(ctx, target, nil, trace.DriverResolveDoneInfo{})
-	require.True(t, testPoolHasConn(pool, e.Key()))
-}
-
-func TestPool_ConnsMatchingResolveTargetNilMap(t *testing.T) {
-	ctx := context.Background()
-	pool := NewPool(ctx, &mockConfig{})
-	require.NoError(t, pool.RemoveRef(ctx))
-
-	require.Nil(t, pool.connsMatchingResolveTarget("localhost:2135"))
-}
-
 func TestPool_EndpointsToConnectionsNilMap(t *testing.T) {
 	ctx := context.Background()
 	pool := NewPool(ctx, &mockConfig{})
@@ -1144,10 +982,11 @@ func TestPool_RemoveRefReturnsCloseErrors(t *testing.T) {
 	pool := NewPool(ctx, &mockConfig{})
 
 	e := endpoint.New("close-error:2135")
-	cc := newConn(e, pool)
-	cc.mtx.Lock()
-	cc.grpcConn = &mockGrpcConn{closeErr: errors.New("grpc close failed")}
-	cc.mtx.Unlock()
+	cc := &conn{
+		endpoint: e,
+		config:   pool,
+		grpcConn: &mockGrpcConn{closeErr: errors.New("grpc close failed")},
+	}
 
 	pool.mu.Lock()
 	pool.conns[e.Key()] = &connValue{cc: cc}
@@ -1156,71 +995,6 @@ func TestPool_RemoveRefReturnsCloseErrors(t *testing.T) {
 	err := pool.RemoveRef(ctx)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "connection pool close failed")
-}
-
-func TestPool_OnResolveCallback(t *testing.T) {
-	ctx := context.Background()
-	pool := NewPool(ctx, &mockConfig{})
-	defer func() {
-		_ = pool.RemoveRef(ctx)
-	}()
-
-	target := "localhost:2135"
-	e := endpoint.New(target)
-	_ = pool.Get(e)
-
-	done := pool.onResolveCallback(ctx, trace.DriverResolveStartInfo{
-		Target:   target,
-		Resolved: []string{target},
-	})
-	done(trace.DriverResolveDoneInfo{Error: errors.New("resolve failed")})
-
-	require.True(t, testPoolHasConn(pool, e.Key()))
-}
-
-func TestPool_CloseConnsForFailedResolveSkipsAlreadyClosed(t *testing.T) {
-	ctx := context.Background()
-	pool := NewPool(ctx, &mockConfig{})
-	defer func() {
-		_ = pool.RemoveRef(ctx)
-	}()
-
-	target := "localhost:2135"
-	e := endpoint.New(target)
-	cc := newConn(e, pool)
-	cc.mtx.Lock()
-	cc.closed = true
-	cc.mtx.Unlock()
-
-	pool.mu.Lock()
-	pool.conns[e.Key()] = &connValue{cc: cc}
-	pool.mu.Unlock()
-
-	require.NotPanics(t, func() {
-		pool.closeConnsForFailedResolve(ctx, target)
-	})
-}
-
-func TestPool_OnResolveDriverTrace(t *testing.T) {
-	ctx := context.Background()
-	pool := NewPool(ctx, &mockConfig{})
-	defer func() {
-		_ = pool.RemoveRef(ctx)
-	}()
-
-	target := "localhost:2135"
-	e := endpoint.New(target)
-	_ = pool.Get(e)
-
-	onDone := gtrace.DriverOnResolve(
-		pool.onResolveDriverTrace(ctx, (&mockConfig{}).Trace()),
-		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.TestPool_OnResolveDriverTrace"),
-		target,
-		nil,
-	)
-	onDone(errors.New("resolve failed"))
-
-	require.True(t, testPoolHasConn(pool, e.Key()))
 }
 
 type mockGrpcConn struct {

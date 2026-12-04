@@ -40,7 +40,6 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/mock"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
-	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
 var errNodeShutdownHint = errors.New("received node shutdown hint")
@@ -2632,84 +2631,29 @@ func discoveryOperationOK(message proto.Message) *Ydb_Operations.Operation {
 	}
 }
 
-type connLifeEvents struct {
-	mu     sync.Mutex
-	dialed map[uint32]int
-	parked map[uint32]int
-	closed map[uint32]int
-}
+type calledChannels map[uint32]*grpc.ClientConn
 
-func newConnLifeEvents() *connLifeEvents {
-	return &connLifeEvents{
-		dialed: make(map[uint32]int),
-		parked: make(map[uint32]int),
-		closed: make(map[uint32]int),
-	}
-}
+func (channels calledChannels) dialOption() grpc.DialOption {
+	return grpc.WithUnaryInterceptor(func(
+		ctx context.Context,
+		method string,
+		req, reply any,
+		cc *grpc.ClientConn,
+		invoker grpc.UnaryInvoker,
+		opts ...grpc.CallOption,
+	) error {
+		if nodeID, ok := endpoint.ContextNodeID(ctx); ok {
+			channels[nodeID] = cc
+		}
 
-func (e *connLifeEvents) driverTrace() *trace.Driver {
-	return &trace.Driver{
-		OnConnDial: func(info trace.DriverConnDialStartInfo) func(trace.DriverConnDialDoneInfo) {
-			nodeID := info.Endpoint.NodeID()
-
-			return func(done trace.DriverConnDialDoneInfo) {
-				if done.Error != nil {
-					return
-				}
-				e.mu.Lock()
-				e.dialed[nodeID]++
-				e.mu.Unlock()
-			}
-		},
-		OnConnClose: func(info trace.DriverConnCloseStartInfo) func(trace.DriverConnCloseDoneInfo) {
-			nodeID := info.Endpoint.NodeID()
-
-			return func(trace.DriverConnCloseDoneInfo) {
-				e.mu.Lock()
-				e.closed[nodeID]++
-				e.mu.Unlock()
-			}
-		},
-		OnConnPark: func(info trace.DriverConnParkStartInfo) func(trace.DriverConnParkDoneInfo) {
-			nodeID := info.Endpoint.NodeID()
-
-			return func(done trace.DriverConnParkDoneInfo) {
-				if done.Error != nil {
-					return
-				}
-				e.mu.Lock()
-				e.parked[nodeID]++
-				e.mu.Unlock()
-			}
-		},
-	}
-}
-
-func (e *connLifeEvents) dialedCount(nodeID uint32) int {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	return e.dialed[nodeID]
-}
-
-func (e *connLifeEvents) closedCount(nodeID uint32) int {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	return e.closed[nodeID]
-}
-
-func (e *connLifeEvents) parkedCount(nodeID uint32) int {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	return e.parked[nodeID]
+		return invoker(ctx, method, req, reply, cc, opts...)
+	})
 }
 
 func dialWhoAmI(tb testing.TB, balancer *Balancer, nodeID uint32) {
 	tb.Helper()
 
-	ctx := endpoint.WithNodeID(tb.Context(), nodeID)
+	ctx := endpoint.WithNodeID(tb.Context(), nodeID, endpoint.WithFallback(false))
 	reply := &Ydb_Discovery.WhoAmIResponse{}
 
 	err := balancer.Invoke(
@@ -2764,13 +2708,15 @@ func TestBalancerDiscoveryDropClosesGRPC(t *testing.T) {
 
 	ctx := t.Context()
 	server := startDynamicDiscoveryServer(t, []uint32{node1, node2})
-	events := newConnLifeEvents()
+	channels := make(calledChannels)
 
 	cfg := config.New(
 		config.WithEndpoint(server.endpoint()),
 		config.WithDatabase("/local"),
-		config.WithGrpcOptions(grpc.WithTransportCredentials(insecure.NewCredentials())),
-		config.WithTrace(*events.driverTrace()),
+		config.WithGrpcOptions(
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			channels.dialOption(),
+		),
 		config.WithBalancer(userBalancers.RandomChoice()),
 	)
 
@@ -2787,8 +2733,10 @@ func TestBalancerDiscoveryDropClosesGRPC(t *testing.T) {
 	dialWhoAmI(t, balancer, node1)
 	dialWhoAmI(t, balancer, node2)
 
-	require.Equal(t, 1, events.dialedCount(node1))
-	require.Equal(t, 1, events.dialedCount(node2))
+	node1Channel, node2Channel := channels[node1], channels[node2]
+	require.NotNil(t, node1Channel)
+	require.NotNil(t, node2Channel)
+	require.NotSame(t, node1Channel, node2Channel)
 	require.GreaterOrEqual(t, server.activeGRPCConns(), int64(2))
 
 	node2Conn := connByNodeID(balancer, node2)
@@ -2798,13 +2746,13 @@ func TestBalancerDiscoveryDropClosesGRPC(t *testing.T) {
 	// Discovery #2: same cluster — quarantine cycle, refs increment.
 	require.NoError(t, balancer.clusterDiscoveryAttemptWithDial(ctx))
 	require.ElementsMatch(t, []uint32{node1, node2}, activeNodeIDs(balancer))
-	require.Equal(t, 0, events.closedCount(node2))
+	require.Equal(t, connectivity.Ready, node2Channel.GetState())
 
 	// Discovery #3: node 2 disappears — moved to quarantine, gRPC still alive.
 	server.setNodeIDs([]uint32{node1})
 	require.NoError(t, balancer.clusterDiscoveryAttemptWithDial(ctx))
 	require.Equal(t, []uint32{node1}, activeNodeIDs(balancer))
-	require.Equal(t, 0, events.closedCount(node2), "gRPC must not close on first discovery after drop")
+	require.Equal(t, connectivity.Ready, node2Channel.GetState(), "gRPC must stay ready on first discovery after drop")
 
 	quarantined := connInQuarantine(balancer, node2)
 	require.NotNil(t, quarantined, "dropped node must remain in quarantine")
@@ -2815,23 +2763,19 @@ func TestBalancerDiscoveryDropClosesGRPC(t *testing.T) {
 	require.Equal(t, []uint32{node1}, activeNodeIDs(balancer))
 
 	require.Eventually(t, func() bool {
-		return events.closedCount(node2) == 1 && node2Conn.State() == state.Destroyed
+		return node2Channel.GetState() == connectivity.Shutdown && node2Conn.State() == state.Destroyed
 	}, time.Second, 10*time.Millisecond, "node removed from discovery must close gRPC connection")
-
-	require.Equal(t, 0, events.closedCount(node1))
 
 	// Balancer.Close: release active + quarantine, remaining pooled conns must close.
 	node1Conn := connByNodeID(balancer, node1)
 	require.NotNil(t, node1Conn)
-	require.Equal(t, 0, events.closedCount(node1))
+	require.Equal(t, connectivity.Ready, node1Channel.GetState())
 
 	require.NoError(t, balancer.Close(ctx))
 
 	require.Eventually(t, func() bool {
-		return events.closedCount(node1) == 1 && node1Conn.State() == state.Destroyed
+		return node1Channel.GetState() == connectivity.Shutdown && node1Conn.State() == state.Destroyed
 	}, time.Second, 10*time.Millisecond, "balancer close must close remaining active connections")
-
-	require.Equal(t, 1, events.closedCount(node2))
 }
 
 func TestBalancerDiscoveryDropDestroysParkedConnection(t *testing.T) {
@@ -2843,14 +2787,16 @@ func TestBalancerDiscoveryDropDestroysParkedConnection(t *testing.T) {
 
 	ctx := t.Context()
 	server := startDynamicDiscoveryServer(t, []uint32{node1, node2})
-	events := newConnLifeEvents()
+	channels := make(calledChannels)
 
 	cfg := config.New(
 		config.WithEndpoint(server.endpoint()),
 		config.WithDatabase("/local"),
 		config.WithConnectionTTL(ttl),
-		config.WithGrpcOptions(grpc.WithTransportCredentials(insecure.NewCredentials())),
-		config.WithTrace(*events.driverTrace()),
+		config.WithGrpcOptions(
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			channels.dialOption(),
+		),
 		config.WithBalancer(userBalancers.RandomChoice()),
 	)
 
@@ -2863,13 +2809,20 @@ func TestBalancerDiscoveryDropDestroysParkedConnection(t *testing.T) {
 	require.NoError(t, err)
 
 	dialWhoAmI(t, balancer, node2)
+	node2Channel := channels[node2]
+	require.NotNil(t, node2Channel)
 	node2Conn := connByNodeID(balancer, node2)
 	require.NotNil(t, node2Conn)
 
 	require.Eventually(t, func() bool {
-		return node2Conn.State() == state.Offline && events.parkedCount(node2) == 1
+		return node2Conn.State() == state.Offline &&
+			node2Channel.GetState() == connectivity.Idle && server.activeGRPCConns() == 1
 	}, time.Second, 10*time.Millisecond, "connection TTL must park the node transport")
-	require.Equal(t, 0, events.closedCount(node2), "parking must preserve the pooled wrapper")
+	dialWhoAmI(t, balancer, node2)
+	require.Same(t, node2Channel, channels[node2], "the RPC must reuse the idle channel")
+	require.Eventually(t, func() bool {
+		return node2Channel.GetState() == connectivity.Idle
+	}, time.Second, 10*time.Millisecond)
 
 	// Discovery #2: keep both nodes and establish the quarantine generation.
 	require.NoError(t, balancer.clusterDiscoveryAttemptWithDial(ctx))
@@ -2881,15 +2834,13 @@ func TestBalancerDiscoveryDropDestroysParkedConnection(t *testing.T) {
 	require.NoError(t, balancer.clusterDiscoveryAttemptWithDial(ctx))
 	require.Same(t, node2Conn, connInQuarantine(balancer, node2))
 	require.Equal(t, state.Offline, node2Conn.State())
-	require.Equal(t, 0, events.closedCount(node2))
+	require.Equal(t, connectivity.Idle, node2Channel.GetState())
 
 	// Discovery #4: release quarantine and destroy the already parked wrapper.
 	require.NoError(t, balancer.clusterDiscoveryAttemptWithDial(ctx))
 	require.Eventually(t, func() bool {
-		return node2Conn.State() == state.Destroyed && events.closedCount(node2) == 1
+		return node2Conn.State() == state.Destroyed && node2Channel.GetState() == connectivity.Shutdown
 	}, time.Second, 10*time.Millisecond, "Discovery removal must destroy a parked connection")
-	require.Equal(t, 1, events.parkedCount(node2))
-	require.Equal(t, 1, events.dialedCount(node2))
 
 	require.NoError(t, balancer.Close(ctx))
 }
@@ -2907,15 +2858,17 @@ func TestBalancerConnectionTTLParksTransportsAfterNetworkLoss(t *testing.T) {
 
 	ctx := t.Context()
 	server := startDynamicDiscoveryServer(t, nodeIDs)
-	events := newConnLifeEvents()
+	channels := make(calledChannels)
 
 	cfg := config.New(
 		config.WithEndpoint(server.endpoint()),
 		config.WithDatabase("/local"),
 		config.WithConnectionTTL(ttl),
 		config.WithDialTimeout(ttl),
-		config.WithGrpcOptions(grpc.WithTransportCredentials(insecure.NewCredentials())),
-		config.WithTrace(*events.driverTrace()),
+		config.WithGrpcOptions(
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			channels.dialOption(),
+		),
 		config.WithBalancer(userBalancers.RandomChoice()),
 	)
 
@@ -2931,7 +2884,7 @@ func TestBalancerConnectionTTLParksTransportsAfterNetworkLoss(t *testing.T) {
 	server.Close()
 
 	for _, nodeID := range nodeIDs[1:] {
-		callCtx, cancel := context.WithTimeout(endpoint.WithNodeID(ctx, nodeID), ttl)
+		callCtx, cancel := context.WithTimeout(endpoint.WithNodeID(ctx, nodeID, endpoint.WithFallback(false)), ttl)
 		reply := &Ydb_Discovery.WhoAmIResponse{}
 		err = balancer.Invoke(
 			callCtx,
@@ -2944,13 +2897,12 @@ func TestBalancerConnectionTTLParksTransportsAfterNetworkLoss(t *testing.T) {
 	}
 
 	for _, nodeID := range nodeIDs {
-		require.Equal(t, 1, events.dialedCount(nodeID))
+		require.NotNil(t, channels[nodeID])
 	}
 
 	require.Eventually(t, func() bool {
 		for _, nodeID := range nodeIDs {
-			connection := connByNodeID(balancer, nodeID)
-			if connection == nil || connection.State() != state.Offline || events.parkedCount(nodeID) != 1 {
+			if channels[nodeID].GetState() != connectivity.Idle {
 				return false
 			}
 		}
@@ -2964,7 +2916,7 @@ func TestBalancerConnectionTTLParksTransportsAfterNetworkLoss(t *testing.T) {
 	require.NoError(t, balancer.Close(ctx))
 
 	for _, nodeID := range nodeIDs {
-		require.Equal(t, 1, events.closedCount(nodeID))
+		require.Equal(t, connectivity.Shutdown, channels[nodeID].GetState())
 	}
 }
 
