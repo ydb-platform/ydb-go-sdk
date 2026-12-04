@@ -49,22 +49,6 @@ func driver(adapter Adapter) trace.Driver { //nolint:gocyclo,funlen
 				)
 			}
 		},
-		OnConnDial: func(info trace.DriverConnDialStartInfo) func(trace.DriverConnDialDoneInfo) {
-			// We don't create a child span for the gRPC dial — it would
-			// pollute the user-facing span tree. We only inject the W3C
-			// `traceparent` header so server-side YDB spans link to the
-			// caller's trace.
-			if adapter.Details()&trace.DriverConnEvents == 0 {
-				return nil
-			}
-			if traceID, valid := adapter.SpanFromContext(safeContextPtr(info.Context)).TraceID(); valid {
-				withContextPtr(info.Context, func(c context.Context) context.Context {
-					return meta.WithTraceParent(c, traceID)
-				})
-			}
-
-			return nil
-		},
 		OnConnInvoke: func(info trace.DriverConnInvokeStartInfo) func(trace.DriverConnInvokeDoneInfo) {
 			// The QueryService unary RPC. Instead of a child span, attach
 			// network.peer.address / network.peer.port to the surrounding
@@ -206,24 +190,6 @@ func driver(adapter Adapter) trace.Driver { //nolint:gocyclo,funlen
 			}
 
 			start.Log(safeCall(call), attributes...)
-		},
-		OnConnPark: func(info trace.DriverConnParkStartInfo) func(trace.DriverConnParkDoneInfo) {
-			if adapter.Details()&trace.DriverConnEvents == 0 {
-				return nil
-			}
-
-			var (
-				call  = info.Call
-				start = adapter.SpanFromContext(safeContextPtr(info.Context))
-			)
-
-			return func(info trace.DriverConnParkDoneInfo) {
-				if info.Error != nil {
-					start.Log(safeCall(call), kv.Error(info.Error))
-				} else {
-					start.Log(safeCall(call))
-				}
-			}
 		},
 		OnConnClose: func(info trace.DriverConnCloseStartInfo) func(trace.DriverConnCloseDoneInfo) {
 			if adapter.Details()&trace.DriverConnEvents == 0 {

@@ -1,3 +1,4 @@
+* Deprecated `trace.Driver.OnConnDial` and `trace.Driver.OnConnPark`. The driver no longer emits these events
 * Changed `WithConnectionTTL` to use gRPC idle mode so active streams keep their transport open even between messages
 
 ## v3.158.14
