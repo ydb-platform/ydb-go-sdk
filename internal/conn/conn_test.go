@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jonboulle/clockwork"
 	"github.com/stretchr/testify/require"
 	"github.com/ydb-platform/ydb-go-genproto/Ydb_Discovery_V1"
 	"github.com/ydb-platform/ydb-go-genproto/Ydb_Query_V1"
@@ -20,6 +19,7 @@ import (
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
 	grpcCodes "google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 	grpc_testing "google.golang.org/grpc/interop/grpc_testing"
 	"google.golang.org/grpc/stats"
@@ -274,19 +274,23 @@ func TestReplyWrapper(t *testing.T) {
 func TestConn_StateManagement(t *testing.T) {
 	t.Run("NewConnHasCreatedState", func(t *testing.T) {
 		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
+			grpcDialOpts: []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())},
 		}
 		e := endpoint.New("test-endpoint:2135")
 		c := newConn(e, config)
+		t.Cleanup(func() { require.NoError(t, c.Close(context.Background())) })
+		require.NoError(t, c.initErr)
 		require.Equal(t, state.Created, c.State())
 	})
 
 	t.Run("EndpointMethodsWork", func(t *testing.T) {
 		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
+			grpcDialOpts: []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())},
 		}
 		e := endpoint.New("test-endpoint:2135", endpoint.WithID(123))
 		c := newConn(e, config)
+		t.Cleanup(func() { require.NoError(t, c.Close(context.Background())) })
+		require.NoError(t, c.initErr)
 		require.Equal(t, "test-endpoint:2135", c.Address())
 		require.Equal(t, uint32(123), c.NodeID())
 		require.NotNil(t, c.Endpoint())
@@ -299,32 +303,31 @@ func TestConn_StateManagement(t *testing.T) {
 	})
 }
 
-func TestConn_StaleClosedCheckMustNotRedial(t *testing.T) {
+func TestConn_CloseBeforeFirstRPC(t *testing.T) {
 	ctx := t.Context()
-	c := newConn(
-		endpoint.New("passthrough:///127.0.0.1:1"),
-		&mockConfig{
-			grpcDialOpts: []grpc.DialOption{
-				grpc.WithTransportCredentials(insecure.NewCredentials()),
-			},
+	dialed := make(chan struct{}, 1)
+	c := newConn(endpoint.New("passthrough:///test"), &mockConfig{
+		grpcDialOpts: []grpc.DialOption{
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
+				select {
+				case dialed <- struct{}{}:
+				default:
+				}
+
+				return nil, errors.New("unexpected dial")
+			}),
 		},
-	)
-
-	// Reproduce the two phases of realConn around c.mtx.Lock: its first
-	// closed check succeeds, then Close wins the race before dialing starts.
-	require.False(t, c.isClosed())
+	})
+	require.NoError(t, c.initErr)
+	require.Equal(t, connectivity.Idle, c.grpcConn.GetState())
 	require.NoError(t, c.Close(ctx))
+	require.Equal(t, connectivity.Shutdown, c.grpcConn.GetState())
 
-	c.mtx.Lock()
-	cc, err := c.dial(ctx)
-	c.mtx.Unlock()
-	if cc != nil {
-		t.Cleanup(func() { _ = cc.Close() })
-	}
-
+	require.ErrorIs(t, c.Invoke(ctx, "/test", nil, nil), errClosedConnection)
+	_, err := c.NewStream(ctx, &grpc.StreamDesc{}, "/test")
 	require.ErrorIs(t, err, errClosedConnection)
-	require.Nil(t, cc)
-	require.Nil(t, c.grpcConn)
+	require.Empty(t, dialed)
 }
 
 func TestStatsHandler(t *testing.T) {
@@ -376,55 +379,6 @@ func TestStatsHandler(t *testing.T) {
 	})
 }
 
-func TestConn_OnClose(t *testing.T) {
-	t.Run("OnCloseCalledOnClose", func(t *testing.T) {
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
-		e := endpoint.New("test-endpoint:2135")
-		called := false
-		onClose := func(c *conn) {
-			called = true
-		}
-		c := newConn(e, config, withOnClose(onClose))
-		err := c.Close(context.Background())
-		require.NoError(t, err)
-		require.True(t, called)
-	})
-
-	t.Run("MultipleOnCloseCalled", func(t *testing.T) {
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
-		e := endpoint.New("test-endpoint:2135")
-
-		called1 := false
-		called2 := false
-
-		c := newConn(e, config,
-			withOnClose(func(c *conn) { called1 = true }),
-			withOnClose(func(c *conn) { called2 = true }),
-		)
-
-		err := c.Close(context.Background())
-		require.NoError(t, err)
-		require.True(t, called1)
-		require.True(t, called2)
-	})
-
-	t.Run("OnCloseWithNilCallback", func(t *testing.T) {
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
-		e := endpoint.New("test-endpoint:2135")
-
-		c := newConn(e, config, withOnClose(nil))
-
-		err := c.Close(context.Background())
-		require.NoError(t, err)
-	})
-}
-
 func TestIsAvailable(t *testing.T) {
 	t.Run("NilConnIsNotAvailable", func(t *testing.T) {
 		require.False(t, isAvailable(nil))
@@ -432,59 +386,64 @@ func TestIsAvailable(t *testing.T) {
 }
 
 func TestConnInvokeCountsUnfinishedRPCs(t *testing.T) {
-	for _, parking := range []bool{false, true} {
-		t.Run(fmt.Sprint(parking), func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			c := newConn(endpoint.New("test"), &mockConfig{},
-				withUsageTracker(clockwork.NewFakeClock(), parking))
-			load := requireInFlightCounter(t, c)
-			entered := make(chan struct{}, 3)
-			release := make(chan struct{})
-			c.grpcConn = &inFlightTransport{invoke: func(ctx context.Context) error {
-				entered <- struct{}{}
-				select {
-				case <-release:
-					return nil
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			}}
-			results := make(chan error, 3)
-			for range 3 {
-				go func() { results <- c.Invoke(WithoutWrapping(ctx), "/test", nil, nil) }()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	entered := make(chan struct{}, 3)
+	release := make(chan struct{})
+	c := &conn{
+		endpoint: endpoint.New("test"),
+		config:   &mockConfig{},
+		grpcConn: &inFlightTransport{invoke: func(ctx context.Context) error {
+			entered <- struct{}{}
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
 			}
-			for range 3 {
-				select {
-				case <-entered:
-				case <-ctx.Done():
-					t.Fatal("RPC did not enter transport")
-				}
-			}
-			require.EqualValues(t, 3, load.InFlight())
-			close(release)
-			for range 3 {
-				require.NoError(t, <-results)
-			}
-			require.Zero(t, load.InFlight())
-		})
+		}},
 	}
+	load := requireInFlightCounter(t, c)
+	results := make(chan error, 3)
+	for range 3 {
+		go func() { results <- c.Invoke(WithoutWrapping(ctx), "/test", nil, nil) }()
+	}
+	for range 3 {
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatal("RPC did not enter transport")
+		}
+	}
+	require.EqualValues(t, 3, load.InFlight())
+	close(release)
+	for range 3 {
+		require.NoError(t, <-results)
+	}
+	require.Zero(t, load.InFlight())
 }
 
 func TestConnInFlightIsSharedByPoolUsers(t *testing.T) {
 	ctx := WithoutWrapping(t.Context())
-	pool := NewPool(ctx, &mockConfig{})
+	var load interface{ InFlight() int64 }
+	pool := NewPool(ctx, &mockConfig{
+		grpcDialOpts: []grpc.DialOption{
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithUnaryInterceptor(func(
+				context.Context, string, any, any, *grpc.ClientConn, grpc.UnaryInvoker, ...grpc.CallOption,
+			) error {
+				require.EqualValues(t, 1, load.InFlight())
+
+				return nil
+			}),
+		},
+	})
 	t.Cleanup(func() { require.NoError(t, pool.RemoveRef(context.Background())) })
 	e := endpoint.New("test")
 	first := pool.Get(e)
 	second := pool.Get(e)
 	require.Same(t, first, second)
-	load := requireInFlightCounter(t, first.(*conn))
-	first.(*conn).grpcConn = &inFlightTransport{invoke: func(context.Context) error {
-		require.EqualValues(t, 1, load.InFlight())
-
-		return nil
-	}}
+	load = requireInFlightCounter(t, first.(*conn))
 	require.NoError(t, second.Invoke(ctx, "/test", nil, nil))
 	require.Zero(t, load.InFlight())
 	pool.Put(ctx, first)
@@ -494,7 +453,7 @@ func TestConnInFlightIsSharedByPoolUsers(t *testing.T) {
 func TestConnInvokeReleasesLoadOnErrors(t *testing.T) {
 	for _, testErr := range []error{errors.New("transport failed"), context.Canceled} {
 		t.Run(testErr.Error(), func(t *testing.T) {
-			c := newConn(endpoint.New("test"), &mockConfig{})
+			c := &conn{endpoint: endpoint.New("test"), config: &mockConfig{}}
 			load := requireInFlightCounter(t, c)
 			c.grpcConn = &inFlightTransport{invoke: func(context.Context) error {
 				require.EqualValues(t, 1, load.InFlight())
@@ -512,14 +471,14 @@ func TestConnCountsRPCWhileLazyDialIsWaiting(t *testing.T) {
 		t.Run(fmt.Sprint(stream), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			entered := make(chan struct{}, 1)
-			c := newConn(endpoint.New("passthrough:///test"), &mockConfig{
+			const address = "node.invalid:2135"
+			entered := make(chan string, 1)
+			c := newConn(endpoint.New(address), &mockConfig{
 				grpcDialOpts: []grpc.DialOption{
 					grpc.WithTransportCredentials(insecure.NewCredentials()),
-					grpc.WithBlock(), //nolint:staticcheck
-					grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+					grpc.WithContextDialer(func(ctx context.Context, target string) (net.Conn, error) {
 						select {
-						case entered <- struct{}{}:
+						case entered <- target:
 						default:
 						}
 						<-ctx.Done()
@@ -528,6 +487,7 @@ func TestConnCountsRPCWhileLazyDialIsWaiting(t *testing.T) {
 					}),
 				},
 			})
+			t.Cleanup(func() { require.NoError(t, c.Close(context.Background())) })
 			load := requireInFlightCounter(t, c)
 			result := make(chan error, 1)
 			go func() {
@@ -539,7 +499,8 @@ func TestConnCountsRPCWhileLazyDialIsWaiting(t *testing.T) {
 				}
 			}()
 			select {
-			case <-entered:
+			case target := <-entered:
+				require.Equal(t, address, target)
 			case <-ctx.Done():
 				t.Fatal("dial did not start")
 			}
@@ -554,7 +515,7 @@ func TestConnCountsRPCWhileLazyDialIsWaiting(t *testing.T) {
 func TestConnStreamCreationErrorReleasesLoadOnce(t *testing.T) {
 	for _, callback := range []bool{false, true} {
 		t.Run(fmt.Sprint(callback), func(t *testing.T) {
-			c := newConn(endpoint.New("test"), &mockConfig{})
+			c := &conn{endpoint: endpoint.New("test"), config: &mockConfig{}}
 			load := requireInFlightCounter(t, c)
 			c.grpcConn = &inFlightTransport{newStream: func(opts []grpc.CallOption) (grpc.ClientStream, error) {
 				require.EqualValues(t, 1, load.InFlight())
@@ -577,8 +538,8 @@ func TestConnStreamCreationErrorReleasesLoadOnce(t *testing.T) {
 }
 
 func TestConnStreamRemainsInflightUntilRPCFinishes(t *testing.T) {
-	for _, canceled := range []bool{false, true} {
-		t.Run(fmt.Sprint(canceled), func(t *testing.T) {
+	for _, finish := range []string{"Server", "CancelContext", "CloseConnection"} {
+		t.Run(finish, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			service := &inFlightTestService{halfClosed: make(chan struct{}), release: make(chan struct{})}
@@ -588,18 +549,19 @@ func TestConnStreamRemainsInflightUntilRPCFinishes(t *testing.T) {
 			t.Cleanup(server.Stop)
 			t.Cleanup(func() { _ = listener.Close() })
 			go func() { _ = server.Serve(listener) }()
-			raw, err := grpc.NewClient("passthrough:///test",
-				grpc.WithTransportCredentials(insecure.NewCredentials()),
-				grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
-					return listener.DialContext(ctx)
-				}))
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = raw.Close() })
 			finished := make(chan struct{})
-			c := newConn(endpoint.New("test"), &mockConfig{driverTrace: &trace.Driver{
-				OnConnStreamFinish: func(trace.DriverConnStreamFinishInfo) { close(finished) },
-			}})
-			c.grpcConn = raw
+			c := newConn(endpoint.New("passthrough:///test"), &mockConfig{
+				grpcDialOpts: []grpc.DialOption{
+					grpc.WithTransportCredentials(insecure.NewCredentials()),
+					grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+						return listener.DialContext(ctx)
+					}),
+				},
+				driverTrace: &trace.Driver{
+					OnConnStreamFinish: func(trace.DriverConnStreamFinishInfo) { close(finished) },
+				},
+			})
+			t.Cleanup(func() { require.NoError(t, c.Close(context.Background())) })
 			load := requireInFlightCounter(t, c)
 			streamCtx, stopStream := context.WithCancel(ctx)
 			defer stopStream()
@@ -617,16 +579,28 @@ func TestConnStreamRemainsInflightUntilRPCFinishes(t *testing.T) {
 				t.Fatal("server did not observe half-close")
 			}
 			require.EqualValues(t, 1, load.InFlight())
-			if canceled {
-				stopStream()
-			} else {
+			switch finish {
+			case "Server":
 				close(service.release)
+			case "CancelContext":
+				stopStream()
+			case "CloseConnection":
+				require.NoError(t, c.Close(ctx))
+				select {
+				case <-finished:
+				case <-ctx.Done():
+					t.Fatal("closing the connection did not finish the stream")
+				}
+				require.NoError(t, streamCtx.Err())
 			}
 			_, err = stream.Recv()
-			if canceled {
-				require.True(t, xerrors.IsTransportError(err, grpcCodes.Canceled))
-			} else {
+			switch finish {
+			case "Server":
 				require.ErrorIs(t, err, io.EOF)
+			case "CancelContext":
+				require.True(t, xerrors.IsTransportError(err, grpcCodes.Canceled))
+			case "CloseConnection":
+				require.True(t, xerrors.IsTransportError(err), "received %v", err)
 			}
 			select {
 			case <-finished:
@@ -638,13 +612,21 @@ func TestConnStreamRemainsInflightUntilRPCFinishes(t *testing.T) {
 	}
 }
 
-func TestConnDialFailureReleasesLoad(t *testing.T) {
+func TestConnInitializationFailureReleasesLoad(t *testing.T) {
 	c := newConn(endpoint.New("test"), &mockConfig{})
 	load := requireInFlightCounter(t, c)
-	require.Error(t, c.Invoke(t.Context(), "/test", nil, nil))
+	require.Error(t, c.initErr)
+
+	err := c.Invoke(t.Context(), "/test", nil, nil)
+	require.ErrorIs(t, err, c.initErr)
+	require.True(t, xerrors.IsTransportError(err))
+	require.True(t, xerrors.IsRetryableError(err))
 	require.Zero(t, load.InFlight())
-	_, err := c.NewStream(t.Context(), &grpc.StreamDesc{}, "/test")
-	require.Error(t, err)
+
+	_, err = c.NewStream(t.Context(), &grpc.StreamDesc{}, "/test")
+	require.ErrorIs(t, err, c.initErr)
+	require.True(t, xerrors.IsTransportError(err))
+	require.True(t, xerrors.IsRetryableError(err))
 	require.Zero(t, load.InFlight())
 }
 
@@ -666,8 +648,7 @@ func BenchmarkConnInvoke(b *testing.B) {
 		}
 		b.Run(name, func(b *testing.B) {
 			ctx := WithoutWrapping(b.Context())
-			c := newConn(endpoint.New("test"), &mockConfig{})
-			c.grpcConn = &mockGrpcConn{}
+			c := &conn{endpoint: endpoint.New("test"), config: &mockConfig{}, grpcConn: &mockGrpcConn{}}
 			b.ReportAllocs()
 			b.ResetTimer()
 			if parallel {

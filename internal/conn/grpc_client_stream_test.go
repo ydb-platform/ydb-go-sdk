@@ -41,11 +41,8 @@ func TestGrpcClientStream_Header(t *testing.T) {
 		expectedMD := metadata.MD{"key": []string{"value"}}
 		mockStream.EXPECT().Header().Return(expectedMD, nil)
 
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
 		e := endpoint.New("test-endpoint:2135")
-		parentConn := newConn(e, config)
+		parentConn := &conn{endpoint: e, config: &mockConfig{}}
 
 		s := &grpcClientStream{
 			parentConn: parentConn,
@@ -64,11 +61,8 @@ func TestGrpcClientStream_Header(t *testing.T) {
 		expectedErr := fmt.Errorf("header error")
 		mockStream.EXPECT().Header().Return(metadata.MD{}, expectedErr)
 
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
 		e := endpoint.New("test-endpoint:2135")
-		parentConn := newConn(e, config)
+		parentConn := &conn{endpoint: e, config: &mockConfig{}}
 
 		s := &grpcClientStream{
 			parentConn: parentConn,
@@ -89,11 +83,8 @@ func TestGrpcClientStream_Trailer(t *testing.T) {
 		expectedMD := metadata.MD{"trailer-key": []string{"trailer-value"}}
 		mockStream.EXPECT().Trailer().Return(expectedMD)
 
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
 		e := endpoint.New("test-endpoint:2135")
-		parentConn := newConn(e, config)
+		parentConn := &conn{endpoint: e, config: &mockConfig{}}
 
 		s := &grpcClientStream{
 			parentConn: parentConn,
@@ -113,11 +104,8 @@ func TestGrpcClientStream_Context(t *testing.T) {
 		expectedCtx := context.WithValue(t.Context(), "key", "value") //nolint:revive,staticcheck
 		mockStream.EXPECT().Context().Return(expectedCtx)
 
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
 		e := endpoint.New("test-endpoint:2135")
-		parentConn := newConn(e, config)
+		parentConn := &conn{endpoint: e, config: &mockConfig{}}
 
 		s := &grpcClientStream{
 			parentConn: parentConn,
@@ -136,11 +124,8 @@ func TestGrpcClientStream_CloseSend(t *testing.T) {
 
 		mockStream.EXPECT().CloseSend().Return(nil)
 
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
 		e := endpoint.New("test-endpoint:2135")
-		parentConn := newConn(e, config)
+		parentConn := &conn{endpoint: e, config: &mockConfig{}}
 
 		s := &grpcClientStream{
 			parentConn: parentConn,
@@ -160,11 +145,8 @@ func TestGrpcClientStream_CloseSend(t *testing.T) {
 
 		mockStream.EXPECT().CloseSend().Return(context.Canceled)
 
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
 		e := endpoint.New("test-endpoint:2135")
-		parentConn := newConn(e, config)
+		parentConn := &conn{endpoint: e, config: &mockConfig{}}
 
 		s := &grpcClientStream{
 			parentConn: parentConn,
@@ -189,11 +171,8 @@ func TestGrpcClientStream_CloseSend(t *testing.T) {
 		streamErr := errors.New("stream transport: connection closed")
 		mockStream.EXPECT().CloseSend().Return(streamErr)
 
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
 		e := endpoint.New("test-endpoint:2135")
-		parentConn := newConn(e, config)
+		parentConn := &conn{endpoint: e, config: &mockConfig{}}
 
 		cancelledCtx, cancel := context.WithCancel(t.Context())
 		cancel() // cancel the stream context before calling CloseSend
@@ -220,11 +199,8 @@ func TestGrpcClientStream_CloseSend(t *testing.T) {
 
 		mockStream.EXPECT().CloseSend().Return(fmt.Errorf("transport error"))
 
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
 		e := endpoint.New("test-endpoint:2135", endpoint.WithID(123))
-		parentConn := newConn(e, config)
+		parentConn := &conn{endpoint: e, config: &mockConfig{}}
 
 		s := &grpcClientStream{
 			parentConn: parentConn,
@@ -246,11 +222,8 @@ func TestGrpcClientStream_CloseSend(t *testing.T) {
 		expectedErr := fmt.Errorf("raw error")
 		mockStream.EXPECT().CloseSend().Return(expectedErr)
 
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
 		e := endpoint.New("test-endpoint:2135")
-		parentConn := newConn(e, config)
+		parentConn := &conn{endpoint: e, config: &mockConfig{}}
 
 		s := &grpcClientStream{
 			parentConn: parentConn,
@@ -273,11 +246,8 @@ func TestGrpcClientStream_SendMsg(t *testing.T) {
 		msg := &Ydb_Query.ExecuteQueryRequest{}
 		mockStream.EXPECT().SendMsg(msg).Return(nil)
 
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
 		e := endpoint.New("test-endpoint:2135")
-		parentConn := newConn(e, config)
+		parentConn := &conn{endpoint: e, config: &mockConfig{}}
 
 		s := &grpcClientStream{
 			parentConn: parentConn,
@@ -298,11 +268,8 @@ func TestGrpcClientStream_SendMsg(t *testing.T) {
 		msg := &Ydb_Query.ExecuteQueryRequest{}
 		mockStream.EXPECT().SendMsg(msg).Return(context.DeadlineExceeded)
 
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
 		e := endpoint.New("test-endpoint:2135")
-		parentConn := newConn(e, config)
+		parentConn := &conn{endpoint: e, config: &mockConfig{}}
 
 		s := &grpcClientStream{
 			parentConn: parentConn,
@@ -328,11 +295,8 @@ func TestGrpcClientStream_SendMsg(t *testing.T) {
 		streamErr := errors.New("stream transport: connection closed")
 		mockStream.EXPECT().SendMsg(msg).Return(streamErr)
 
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
 		e := endpoint.New("test-endpoint:2135")
-		parentConn := newConn(e, config)
+		parentConn := &conn{endpoint: e, config: &mockConfig{}}
 
 		cancelledCtx, cancel := context.WithCancel(t.Context())
 		cancel() // cancel the stream context before calling SendMsg
@@ -361,11 +325,8 @@ func TestGrpcClientStream_SendMsg(t *testing.T) {
 		msg := &Ydb_Query.ExecuteQueryRequest{}
 		mockStream.EXPECT().SendMsg(msg).Return(grpcStatus.Error(grpcCodes.Unavailable, "unavailable"))
 
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
 		e := endpoint.New("test-endpoint:2135")
-		parentConn := newConn(e, config)
+		parentConn := &conn{endpoint: e, config: &mockConfig{}}
 
 		s := &grpcClientStream{
 			parentConn: parentConn,
@@ -389,11 +350,8 @@ func TestGrpcClientStream_SendMsg(t *testing.T) {
 		msg := &Ydb_Query.ExecuteQueryRequest{}
 		mockStream.EXPECT().SendMsg(msg).Return(grpcStatus.Error(grpcCodes.Unavailable, "unavailable"))
 
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
 		e := endpoint.New("test-endpoint:2135", endpoint.WithID(123))
-		parentConn := newConn(e, config)
+		parentConn := &conn{endpoint: e, config: &mockConfig{}}
 
 		mark := &modificationMark{}
 		mark.markDirty()
@@ -421,11 +379,8 @@ func TestGrpcClientStream_SendMsg(t *testing.T) {
 		expectedErr := fmt.Errorf("raw error")
 		mockStream.EXPECT().SendMsg(msg).Return(expectedErr)
 
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
 		e := endpoint.New("test-endpoint:2135")
-		parentConn := newConn(e, config)
+		parentConn := &conn{endpoint: e, config: &mockConfig{}}
 
 		s := &grpcClientStream{
 			parentConn: parentConn,
@@ -454,11 +409,8 @@ func TestGrpcClientStream_RecvMsg(t *testing.T) {
 			return nil
 		})
 
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
 		e := endpoint.New("test-endpoint:2135")
-		parentConn := newConn(e, config)
+		parentConn := &conn{endpoint: e, config: &mockConfig{}}
 
 		s := &grpcClientStream{
 			parentConn: parentConn,
@@ -480,11 +432,8 @@ func TestGrpcClientStream_RecvMsg(t *testing.T) {
 		mockStream.EXPECT().RecvMsg(msg).Return(io.EOF)
 		mockStream.EXPECT().Trailer().Return(metadata.MD{})
 
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
 		e := endpoint.New("test-endpoint:2135")
-		parentConn := newConn(e, config)
+		parentConn := &conn{endpoint: e, config: &mockConfig{}}
 
 		s := &grpcClientStream{
 			parentConn: parentConn,
@@ -507,11 +456,8 @@ func TestGrpcClientStream_RecvMsg(t *testing.T) {
 			mockStream.EXPECT().RecvMsg(msg).Return(context.Canceled)
 			mockStream.EXPECT().Trailer().Return(metadata.MD{})
 
-			config := &mockConfig{
-				dialTimeout: 5 * time.Second,
-			}
 			e := endpoint.New("test-endpoint:2135")
-			parentConn := newConn(e, config)
+			parentConn := &conn{endpoint: e, config: &mockConfig{}}
 
 			s := &grpcClientStream{
 				parentConn: parentConn,
@@ -533,11 +479,8 @@ func TestGrpcClientStream_RecvMsg(t *testing.T) {
 			mockStream.EXPECT().RecvMsg(msg).Return(grpcStatus.Error(grpcCodes.Canceled, ""))
 			mockStream.EXPECT().Trailer().Return(metadata.MD{})
 
-			config := &mockConfig{
-				dialTimeout: 5 * time.Second,
-			}
 			e := endpoint.New("test-endpoint:2135")
-			parentConn := newConn(e, config)
+			parentConn := &conn{endpoint: e, config: &mockConfig{}}
 
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
@@ -569,11 +512,8 @@ func TestGrpcClientStream_RecvMsg(t *testing.T) {
 		mockStream.EXPECT().RecvMsg(msg).Return(streamErr)
 		mockStream.EXPECT().Trailer().Return(metadata.MD{})
 
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
 		e := endpoint.New("test-endpoint:2135")
-		parentConn := newConn(e, config)
+		parentConn := &conn{endpoint: e, config: &mockConfig{}}
 
 		cancelledCtx, cancel := context.WithCancel(t.Context())
 		cancel() // cancel the stream context before calling RecvMsg
@@ -605,11 +545,8 @@ func TestGrpcClientStream_RecvMsg(t *testing.T) {
 			mockStream.EXPECT().RecvMsg(msg).Return(grpcStatus.Error(grpcCodes.Unavailable, "unavailable"))
 			mockStream.EXPECT().Trailer().Return(metadata.MD{})
 
-			config := &mockConfig{
-				dialTimeout: 5 * time.Second,
-			}
 			e := endpoint.New("test-endpoint:2135")
-			parentConn := newConn(e, config)
+			parentConn := &conn{endpoint: e, config: &mockConfig{}}
 
 			s := &grpcClientStream{
 				parentConn: parentConn,
@@ -703,11 +640,8 @@ func TestGrpcClientStream_RecvMsg(t *testing.T) {
 		mockStream.EXPECT().RecvMsg(msg).Return(grpcStatus.Error(grpcCodes.Unavailable, "unavailable"))
 		mockStream.EXPECT().Trailer().Return(metadata.MD{})
 
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
 		e := endpoint.New("test-endpoint:2135", endpoint.WithID(123))
-		parentConn := newConn(e, config)
+		parentConn := &conn{endpoint: e, config: &mockConfig{}}
 
 		mark := &modificationMark{}
 		mark.markDirty()
@@ -736,11 +670,8 @@ func TestGrpcClientStream_RecvMsg(t *testing.T) {
 		mockStream.EXPECT().RecvMsg(msg).Return(expectedErr)
 		mockStream.EXPECT().Trailer().Return(metadata.MD{})
 
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
 		e := endpoint.New("test-endpoint:2135")
-		parentConn := newConn(e, config)
+		parentConn := &conn{endpoint: e, config: &mockConfig{}}
 
 		s := &grpcClientStream{
 			parentConn: parentConn,
@@ -766,28 +697,23 @@ func TestGrpcClientStream_RecvMsg(t *testing.T) {
 
 			return nil
 		})
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
 		e := endpoint.New("test-endpoint:2135", endpoint.WithID(123))
-		parentConn := newConn(e, config)
-		canceled := false
-
+		finished := false
+		parentConn := &conn{endpoint: e, config: &mockConfig{driverTrace: &trace.Driver{
+			OnConnStreamFinish: func(trace.DriverConnStreamFinishInfo) { finished = true },
+		}}}
 		s := &grpcClientStream{
 			parentConn: parentConn,
 			stream:     mockStream,
 			requestCtx: t.Context(),
-			grpcCancel: func() {
-				canceled = true
-			},
-			wrapping: true,
-			sentMark: &modificationMark{},
+			wrapping:   true,
+			sentMark:   &modificationMark{},
 		}
 
 		err := s.RecvMsg(msg)
 		require.Error(t, err)
 		require.True(t, xerrors.IsOperationError(err, Ydb.StatusIds_UNAVAILABLE))
-		require.False(t, canceled, "operation errors must not change the stream lifecycle")
+		require.False(t, finished, "operation errors must not finish the stream")
 	})
 
 	t.Run("OperationErrorWithoutWrapping", func(t *testing.T) {
@@ -802,11 +728,8 @@ func TestGrpcClientStream_RecvMsg(t *testing.T) {
 			return nil
 		})
 
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
 		e := endpoint.New("test-endpoint:2135")
-		parentConn := newConn(e, config)
+		parentConn := &conn{endpoint: e, config: &mockConfig{}}
 
 		s := &grpcClientStream{
 			parentConn: parentConn,
@@ -837,17 +760,13 @@ func TestGrpcClientStream_RecvMsg(t *testing.T) {
 			fake.startTransport()
 			defer fake.stopTransport()
 
-			config := &mockConfig{
-				dialTimeout: 5 * time.Second,
-			}
 			e := endpoint.New("test-endpoint:2135", endpoint.WithID(123))
-			parentConn := newConn(e, config)
+			parentConn := &conn{endpoint: e, config: &mockConfig{}}
 
 			s := &grpcClientStream{
 				parentConn: parentConn,
 				stream:     fake,
 				requestCtx: t.Context(),
-				grpcCancel: func() {},
 				wrapping:   true,
 				sentMark:   &modificationMark{},
 			}
@@ -860,62 +779,6 @@ func TestGrpcClientStream_RecvMsg(t *testing.T) {
 			require.Zero(t, fake.trailerCalls.Load(),
 				"Trailer() must not be read before the stream finishes")
 		})
-	})
-}
-
-func TestGrpcClientStream_Finish(t *testing.T) {
-	t.Run("CallsCancelOnFinish", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		mockStream := mock.NewMockClientStream(ctrl)
-
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-			driverTrace: &trace.Driver{},
-		}
-		e := endpoint.New("test-endpoint:2135")
-		parentConn := newConn(e, config)
-
-		ctx, cancel := context.WithCancel(t.Context())
-		called := false
-		wrappedCancel := func() {
-			called = true
-			cancel()
-		}
-
-		s := &grpcClientStream{
-			parentConn: parentConn,
-			stream:     mockStream,
-			requestCtx: ctx,
-			grpcCancel: wrappedCancel,
-		}
-
-		s.finish(nil)
-		require.True(t, called)
-	})
-
-	t.Run("FinishWithError", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		mockStream := mock.NewMockClientStream(ctrl)
-
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-			driverTrace: &trace.Driver{},
-		}
-		e := endpoint.New("test-endpoint:2135")
-		parentConn := newConn(e, config)
-
-		ctx, cancel := context.WithCancel(t.Context())
-
-		s := &grpcClientStream{
-			parentConn: parentConn,
-			stream:     mockStream,
-			requestCtx: ctx,
-			grpcCancel: cancel,
-		}
-
-		testErr := fmt.Errorf("test error")
-		s.finish(testErr)
-		// Should not panic
 	})
 }
 
@@ -934,24 +797,21 @@ func TestConn_NewStreamRealGRPCTrailers(t *testing.T) {
 			t.Cleanup(server.Stop)
 			go func() { _ = server.Serve(listener) }()
 
-			rawConn, err := grpc.NewClient("passthrough:///trailer-test",
-				grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
-					return listener.DialContext(ctx)
-				}),
-				grpc.WithTransportCredentials(insecure.NewCredentials()),
-			)
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = rawConn.Close() })
 			finished := make(chan struct{})
-			parentConn := newConn(endpoint.New("trailer-test"), &mockConfig{
-				dialTimeout: 5 * time.Second,
+			parentConn := newConn(endpoint.New("passthrough:///trailer-test"), &mockConfig{
+				grpcDialOpts: []grpc.DialOption{
+					grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+						return listener.DialContext(ctx)
+					}),
+					grpc.WithTransportCredentials(insecure.NewCredentials()),
+				},
 				driverTrace: &trace.Driver{
 					OnConnStreamFinish: func(trace.DriverConnStreamFinishInfo) {
 						close(finished)
 					},
 				},
 			})
-			parentConn.grpcConn = rawConn
+			t.Cleanup(func() { require.NoError(t, parentConn.Close(context.Background())) })
 
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
