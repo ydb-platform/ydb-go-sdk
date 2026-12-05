@@ -22,6 +22,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/resolver"
 	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
@@ -39,37 +41,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/mock"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
-	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 )
-
-var errNodeShutdownHint = errors.New("received node shutdown hint")
-
-// poolRegisteredConn routes gRPC to a mock and state to a pool-registered connection.
-type poolRegisteredConn struct {
-	grpc.ClientConnInterface
-
-	inner conn.Conn
-}
-
-func (c *poolRegisteredConn) Ban(ctx context.Context) {
-	c.inner.Ban(ctx)
-}
-
-func (c *poolRegisteredConn) Endpoint() endpoint.Endpoint {
-	return c.inner.Endpoint()
-}
-
-func (c *poolRegisteredConn) State() state.State {
-	return c.inner.State()
-}
-
-func (c *poolRegisteredConn) InFlight() int64 {
-	return c.inner.InFlight()
-}
-
-func (c *poolRegisteredConn) Unban(ctx context.Context) {
-	c.inner.Unban(ctx)
-}
 
 func TestBalancer_discoveryConn(t *testing.T) {
 	// testTimeout defines the test timeout and is an example of an actual user-defined timeout.
@@ -138,14 +110,14 @@ func TestApplyDiscoveredEndpoints(t *testing.T) {
 		pool:         pool,
 	}
 
-	initial := newConnectionsState(nil, nil, policy.Info{}, nil)
+	initial := newConnectionsState(nil, nil, policy.Info{})
 	b.connectionsState.Store(initial)
 
 	e1 := endpoint.New("e1.example:2135", endpoint.WithIPV6([]string{"2001:db8::1"}), endpoint.WithID(1))
 	e2 := endpoint.New("e2.example:2135", endpoint.WithIPV6([]string{"2001:db8::2"}), endpoint.WithID(2))
 
 	// call with two endpoints
-	b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e1, e2}, "")
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e1, e2}, ""))
 
 	// connectionsState should be updated and reflect the endpoints
 	after := b.connections()
@@ -159,7 +131,7 @@ func TestApplyDiscoveredEndpoints(t *testing.T) {
 
 	// partially replace endpoints
 	e3 := endpoint.New("e3.example:2135", endpoint.WithIPV6([]string{"2001:db8::3"}), endpoint.WithID(1))
-	b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e2, e3}, "")
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e2, e3}, ""))
 	// connectionsState should be updated and reflect the endpoints
 	after = b.connections()
 	require.NotNil(t, after)
@@ -192,10 +164,10 @@ func TestApplyDiscoveredEndpointsMaxConnections(t *testing.T) {
 		endpoint.New("node-2", endpoint.WithID(2)),
 		endpoint.New("node-3", endpoint.WithID(3)),
 	}
-	b.applyDiscoveredEndpoints(ctx, endpoints, "")
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
 	require.Equal(t, []uint32{1, 2}, activeNodeIDs(b))
 
-	b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{endpoints[2], endpoints[1], endpoints[0]}, "")
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{endpoints[2], endpoints[1], endpoints[0]}, ""))
 	require.ElementsMatch(t, []uint32{1, 2}, activeNodeIDs(b), "healthy active set must remain sticky")
 
 	forceCalls := 0
@@ -205,7 +177,7 @@ func TestApplyDiscoveredEndpointsMaxConnections(t *testing.T) {
 	b.ban(ctx, banned, errors.New("duplicate overloaded"))
 	require.Equal(t, 1, forceCalls, "only the first ban transition must force discovery")
 
-	b.applyDiscoveredEndpoints(ctx, endpoints, "")
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
 	require.Equal(t, []uint32{2, 3}, activeNodeIDs(b), "a banned connection must free its active-set slot")
 }
 
@@ -231,7 +203,7 @@ func TestMaxConnectionsWithNodeIDSoftLimit(t *testing.T) {
 		endpoint.New("preferred", endpoint.WithID(1), endpoint.WithLocation("preferred")),
 		endpoint.New("excluded", endpoint.WithID(2), endpoint.WithLocation("excluded")),
 	}
-	b.applyDiscoveredEndpoints(ctx, endpoints, "")
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
 	require.Equal(t, []uint32{1}, activeNodeIDs(b))
 
 	pinned, err := b.nextConn(userBalancers.WithNodeID(ctx, 2))
@@ -255,13 +227,13 @@ func TestMaxConnectionsWithNodeIDSoftLimit(t *testing.T) {
 	selected, err := b.nextConn(strictPin)
 	require.ErrorIs(t, err, ErrNoEndpoints)
 	require.Nil(t, selected)
-	require.Equal(t, state.Banned, pinned.State(), "a pinned request must not revive a banned connection")
+	require.True(t, pinned.banned.Load())
 
-	b.applyDiscoveredEndpoints(ctx, endpoints, "")
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
 	selected, err = b.nextConn(strictPin)
-	require.ErrorIs(t, err, ErrNoEndpoints)
-	require.Nil(t, selected)
-	require.Equal(t, state.Banned, pinned.State(), "a quarantined connection must not be revived either")
+	require.NoError(t, err)
+	require.Equal(t, uint32(2), selected.Endpoint().NodeID())
+	require.Equal(t, state.Destroyed, pinned.State())
 }
 
 func TestWithNodeIDCountsRPC(t *testing.T) {
@@ -292,11 +264,11 @@ func TestWithNodeIDCountsRPC(t *testing.T) {
 		require.NoError(t, b.Close(context.Background()))
 		require.NoError(t, pool.RemoveRef(context.Background()))
 	})
-	b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{
 		endpoint.New("127.0.0.1:1", endpoint.WithID(1), endpoint.WithLocation("local")),
 		endpoint.New("127.0.0.1:2", endpoint.WithID(2), endpoint.WithLocation("local")),
 		endpoint.New("127.0.0.1:3", endpoint.WithID(3), endpoint.WithLocation("remote")),
-	}, "")
+	}, ""))
 	b.connections().elector.rand = &electorDrawsRand{t: t}
 	pinnedCtx := userBalancers.WithNodeID(conn.WithoutWrapping(ctx), 3)
 	target, err := b.nextConn(pinnedCtx)
@@ -309,7 +281,7 @@ func TestWithNodeIDCountsRPC(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("pinned RPC did not enter transport")
 	}
-	require.EqualValues(t, 1, target.InFlight())
+	require.EqualValues(t, 1, target.inFlight.Load())
 	candidates := b.connections().elector.snapshot.Load().connections
 	require.Len(t, candidates, 2)
 	for _, candidate := range candidates {
@@ -318,43 +290,43 @@ func TestWithNodeIDCountsRPC(t *testing.T) {
 	require.Len(t, b.connections().All(), 3)
 	close(release)
 	require.NoError(t, <-result)
-	require.Zero(t, target.InFlight())
+	require.Zero(t, target.inFlight.Load())
 }
 
 func TestTryAddPinnedConnectionDefensivePaths(t *testing.T) {
 	t.Run("closed balancer", func(t *testing.T) {
-		connection, rejected := (&Balancer{closed: true}).tryAddPinnedConnection(1)
+		connection, err := (&Balancer{closed: true}).tryAddPinnedConnection(1)
 		require.Nil(t, connection)
-		require.Nil(t, rejected)
+		require.NoError(t, err)
 	})
 
 	t.Run("missing state", func(t *testing.T) {
-		connection, rejected := (&Balancer{}).tryAddPinnedConnection(1)
+		connection, err := (&Balancer{}).tryAddPinnedConnection(1)
 		require.Nil(t, connection)
-		require.Nil(t, rejected)
+		require.NoError(t, err)
 	})
 
 	t.Run("concurrent pin already added", func(t *testing.T) {
-		existing := userBalancerConn(1, "node", state.Online)
+		existing := userBalancerConn(t, 1, "node", false)
 		b := &Balancer{}
 		b.connectionsState.Store(newConnectionsStateWithPolicy(
-			[]conn.Conn{existing}, policy.Policy{}, policy.Info{}, nil,
+			[]*balancerConn{existing}, policy.Policy{}, policy.Info{},
 		))
 
-		connection, rejected := b.tryAddPinnedConnection(1)
+		connection, err := b.tryAddPinnedConnection(1)
 		require.Same(t, existing, connection)
-		require.Nil(t, rejected)
+		require.NoError(t, err)
 	})
 
 	t.Run("node absent from discovery", func(t *testing.T) {
 		b := &Balancer{}
 		b.connectionsState.Store(newConnectionsStateWithPolicy(
-			nil, policy.Policy{}, policy.Info{}, nil,
+			nil, policy.Policy{}, policy.Info{},
 		))
 
-		connection, rejected := b.tryAddPinnedConnection(1)
+		connection, err := b.tryAddPinnedConnection(1)
 		require.Nil(t, connection)
-		require.Nil(t, rejected)
+		require.NoError(t, err)
 	})
 
 	t.Run("closed pool", func(t *testing.T) {
@@ -366,12 +338,12 @@ func TestTryAddPinnedConnectionDefensivePaths(t *testing.T) {
 			lastDiscovered: []endpoint.Endpoint{endpoint.New("node", endpoint.WithID(1))},
 		}
 		b.connectionsState.Store(newConnectionsStateWithPolicy(
-			nil, policy.Policy{}, policy.Info{}, nil,
+			nil, policy.Policy{}, policy.Info{},
 		))
 
-		connection, rejected := b.tryAddPinnedConnection(1)
+		connection, err := b.tryAddPinnedConnection(1)
 		require.Nil(t, connection)
-		require.Nil(t, rejected)
+		require.ErrorIs(t, err, conn.ErrClosedPool)
 	})
 }
 
@@ -390,7 +362,7 @@ func TestApplyDiscoveredEndpointsKeepsFilteredConnectionsUntilDiscoveryDropsThem
 	e1 := endpoint.New("e1.example:2135", endpoint.WithID(1))
 	e2 := endpoint.New("e2.example:2135", endpoint.WithID(2))
 
-	b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e1, e2}, "")
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e1, e2}, ""))
 	require.Len(t, b.connections().All(), 2)
 	require.Equal(t, []policy.EndpointPriority{
 		{Key: e1.Key()},
@@ -403,7 +375,7 @@ func TestApplyDiscoveredEndpointsKeepsFilteredConnectionsUntilDiscoveryDropsThem
 			return candidate.NodeID() == 1
 		},
 	)
-	b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e1, e2}, "")
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e1, e2}, ""))
 	require.Len(t, b.connections().All(), 2, "selection policy must not change connection ownership")
 	require.Equal(t, []policy.EndpointPriority{
 		{Key: e1.Key()},
@@ -413,11 +385,26 @@ func TestApplyDiscoveredEndpointsKeepsFilteredConnectionsUntilDiscoveryDropsThem
 	require.NoError(t, err)
 	require.Equal(t, e2.Key(), selected.Endpoint().Key())
 
-	b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e1}, "")
-	require.NotNil(t, connInQuarantine(b, 2), "filtered-out conn must stay in quarantine until released")
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e1}, ""))
+	require.Equal(t, state.Destroyed, selected.State())
+}
 
-	b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e1}, "")
-	require.Nil(t, connInQuarantine(b, 2), "filtered-out conn must be released after quarantine cycle")
+func TestFailedDiscoveryUpdateKeepsPreviousChannels(t *testing.T) {
+	ctx := t.Context()
+	cfg := config.New()
+	pool := conn.NewPool(ctx, cfg)
+	defer func() { require.NoError(t, pool.RemoveRef(ctx)) }()
+	b := &Balancer{driverConfig: cfg, pool: pool}
+	e := endpoint.New("node:2135", endpoint.WithID(1))
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e}, ""))
+	previous := b.connections()
+	err := b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e, endpoint.New("invalid%target")}, "")
+	require.Error(t, err)
+	require.Same(t, previous, b.connections())
+	require.NotEqual(t, state.Destroyed, previous.all[0].State())
+
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, nil, ""))
+	require.Equal(t, state.Destroyed, previous.all[0].State())
 }
 
 func TestApplyDiscoveredEndpointsClosedPool(t *testing.T) {
@@ -430,11 +417,8 @@ func TestApplyDiscoveredEndpointsClosedPool(t *testing.T) {
 		pool:         pool,
 	}
 
-	require.NotPanics(t, func() {
-		b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{
-			endpoint.New("node:2135", endpoint.WithID(1)),
-		}, "")
-	})
+	err := b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{endpoint.New("node:2135")}, "")
+	require.ErrorIs(t, err, conn.ErrClosedPool)
 }
 
 func TestBalancer_Close(t *testing.T) {
@@ -444,25 +428,12 @@ func TestBalancer_Close(t *testing.T) {
 		pool := conn.NewPool(ctx, cfg)
 		defer func() { _ = pool.RemoveRef(ctx) }()
 
-		cc := &mock.Conn{
-			ClientConnInterface: &grpc.ClientConn{},
-			AddrField:           "node:2135",
-			NodeIDField:         1,
-		}
-
-		b := &Balancer{
-			driverConfig: cfg,
-			pool:         pool,
-		}
-		b.connectionsState.Store(newConnectionsState(
-			[]conn.Conn{cc},
-			nil,
-			policy.Info{},
-			nil,
-		))
-
+		b := &Balancer{driverConfig: cfg, pool: pool}
+		require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{endpoint.New("node:2135")}, ""))
+		cc := b.connections().all[0]
 		require.NoError(t, b.Close(ctx))
 
+		require.Equal(t, state.Destroyed, cc.State())
 		err := b.Invoke(ctx, "/test.Service/Method", nil, nil)
 		require.Error(t, err)
 		require.True(t, errors.Is(err, errBalancerClosed))
@@ -479,7 +450,7 @@ func TestBalancer_Close(t *testing.T) {
 			pool:         pool,
 		}
 		b.connectionsState.Store(newConnectionsState(nil,
-			nil, policy.Info{}, nil,
+			nil, policy.Info{},
 		))
 
 		var wg sync.WaitGroup
@@ -509,36 +480,6 @@ func TestBalancer_Close(t *testing.T) {
 		require.True(t, b.closed)
 	})
 
-	t.Run("ApplyDiscoveredEndpointsDuringCloseDoesNotPanic", func(t *testing.T) {
-		ctx := context.Background()
-		cfg := config.New()
-		pool := conn.NewPool(ctx, cfg)
-		defer func() { _ = pool.RemoveRef(ctx) }()
-
-		b := &Balancer{
-			driverConfig: cfg,
-			pool:         pool,
-		}
-		b.connectionsState.Store(newConnectionsState(nil,
-			nil, policy.Info{}, nil,
-		))
-
-		closeStarted := make(chan struct{})
-		go func() {
-			close(closeStarted)
-			_ = b.Close(ctx)
-		}()
-
-		<-closeStarted
-		time.Sleep(10 * time.Millisecond)
-
-		require.NotPanics(t, func() {
-			b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{
-				endpoint.New("late-discovery:2135", endpoint.WithID(1)),
-			}, "")
-		})
-	})
-
 	t.Run("CloseReleasesCloseMuBeforeStop", func(t *testing.T) {
 		ctx := context.Background()
 		cfg := config.New()
@@ -550,7 +491,7 @@ func TestBalancer_Close(t *testing.T) {
 			pool:         pool,
 		}
 		b.connectionsState.Store(newConnectionsState(nil,
-			nil, policy.Info{}, nil,
+			nil, policy.Info{},
 		))
 
 		stopCalled := make(chan struct{})
@@ -597,7 +538,7 @@ func TestBalancer_Close(t *testing.T) {
 			pool:         pool,
 		}
 		b.connectionsState.Store(newConnectionsState(nil,
-			nil, policy.Info{}, nil,
+			nil, policy.Info{},
 		))
 		b.cc.Store(cc)
 
@@ -619,7 +560,6 @@ func TestBalancer_Close(t *testing.T) {
 			nil,
 			nil,
 			policy.Info{},
-			nil,
 		))
 
 		_, err := b.nextConn(ctx)
@@ -633,82 +573,11 @@ func TestBalancer_Close(t *testing.T) {
 		defer func() { _ = pool.RemoveRef(ctx) }()
 
 		e := endpoint.New("closed-balancer:2135", endpoint.WithID(1))
-		c := pool.Get(e)
-
-		b := &Balancer{
-			driverConfig: cfg,
-			pool:         pool,
-			closed:       true,
-		}
-		b.connectionsState.Store(newConnectionsState(
-			[]conn.Conn{c},
-			nil,
-			policy.Info{},
-			nil,
-		))
-
-		b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e}, "")
-		require.Nil(t, b.connectionsState.Load())
-
-		c2 := pool.Get(e)
-		require.NotNil(t, c2)
-		require.NotSame(t, c, c2)
+		b := &Balancer{driverConfig: cfg, pool: pool}
+		require.NoError(t, b.Close(ctx))
+		require.ErrorIs(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e}, ""), errBalancerClosed)
+		require.Nil(t, b.connections())
 	})
-}
-
-func TestBalancer_CloseRacesWithNextConnRepeater(t *testing.T) {
-	ctx := t.Context()
-	cfg := config.New()
-	pool := conn.NewPool(ctx, cfg)
-	defer func() { _ = pool.RemoveRef(ctx) }()
-
-	stateEntered := make(chan struct{})
-	releaseState := make(chan struct{})
-	baseConn := &mock.Conn{
-		AddrField:   "blocked:2135",
-		NodeIDField: 1,
-		StateField:  state.Online,
-	}
-	blockingConn := &blockingStateConn{
-		Conn:         baseConn,
-		stateEntered: stateEntered,
-		releaseState: releaseState,
-	}
-
-	b := &Balancer{
-		driverConfig:      cfg,
-		pool:              pool,
-		discoveryRepeater: &stubRepeater{},
-	}
-	connections := newConnectionsState(
-		[]conn.Conn{baseConn},
-		nil,
-		policy.Info{},
-		nil,
-	)
-	connections.all[0] = blockingConn
-	connections.elector.connections[baseConn.Endpoint().Key()] = blockingConn
-	connections.elector.snapshot.Load().connections[0] = blockingConn
-	connections.connByNodeID[baseConn.Endpoint().NodeID()] = blockingConn
-	b.connectionsState.Store(connections)
-
-	nextConnDone := make(chan error, 1)
-	go func() {
-		_, err := b.nextConn(ctx)
-		nextConnDone <- err
-	}()
-
-	<-stateEntered
-
-	closeDone := make(chan error, 1)
-	go func() {
-		closeDone <- b.Close(ctx)
-	}()
-
-	close(releaseState)
-
-	require.ErrorIs(t, <-nextConnDone, ErrNoEndpoints)
-	require.NoError(t, <-closeDone)
 }
 
 func TestBalancer_CloseWhileDiscoveryDialInFlight(t *testing.T) {
@@ -751,7 +620,6 @@ func TestBalancer_CloseWhileDiscoveryDialInFlight(t *testing.T) {
 		nil,
 		nil,
 		policy.Info{},
-		nil,
 	))
 
 	type discoveryConnResult struct {
@@ -776,23 +644,6 @@ func TestBalancer_CloseWhileDiscoveryDialInFlight(t *testing.T) {
 	if leaked := b.cc.Load(); leaked != nil {
 		t.Fatalf("an in-flight discovery dial published a connection in state %s after Balancer.Close", leaked.GetState())
 	}
-}
-
-type blockingStateConn struct {
-	conn.Conn
-
-	once         sync.Once
-	stateEntered chan struct{}
-	releaseState <-chan struct{}
-}
-
-func (c *blockingStateConn) State() state.State {
-	c.once.Do(func() {
-		close(c.stateEntered)
-	})
-	<-c.releaseState
-
-	return state.Destroyed
 }
 
 type stubRepeater struct {
@@ -978,15 +829,9 @@ func TestBalancerForceDiscovery(t *testing.T) {
 
 func TestBalancerForcesDiscoveryWhenMostConnectionsAreBanned(t *testing.T) {
 	ctx := t.Context()
-	preferred := &mock.Conn{
-		AddrField: "preferred", NodeIDField: 1, LocationField: "preferred", StateField: state.Online,
-	}
-	firstFallback := &mock.Conn{
-		AddrField: "first-fallback", NodeIDField: 2, LocationField: "fallback", StateField: state.Online,
-	}
-	secondFallback := &mock.Conn{
-		AddrField: "second-fallback", NodeIDField: 3, LocationField: "fallback", StateField: state.Online,
-	}
+	preferred := userBalancerConn(t, 1, "preferred", false)
+	firstFallback := userBalancerConn(t, 2, "fallback", false)
+	secondFallback := userBalancerConn(t, 3, "fallback", false)
 	p := policy.PreferWithFallback(
 		policy.Policy{}, "preferred",
 		func(_ policy.Info, candidate endpoint.Info) bool {
@@ -1003,7 +848,7 @@ func TestBalancerForcesDiscoveryWhenMostConnectionsAreBanned(t *testing.T) {
 		}},
 	}
 	balancer.connectionsState.Store(newConnectionsStateWithPolicy(
-		[]conn.Conn{preferred, firstFallback, secondFallback}, p, policy.Info{}, nil,
+		[]*balancerConn{preferred, firstFallback, secondFallback}, p, policy.Info{},
 	))
 
 	balancer.ban(ctx, preferred, errors.New("preferred unavailable"))
@@ -1011,7 +856,7 @@ func TestBalancerForcesDiscoveryWhenMostConnectionsAreBanned(t *testing.T) {
 
 	selected, err := balancer.nextConn(ctx)
 	require.NoError(t, err)
-	require.Contains(t, []conn.Conn{firstFallback, secondFallback}, selected)
+	require.True(t, selected == firstFallback || selected == secondFallback)
 
 	balancer.ban(ctx, firstFallback, errors.New("first fallback unavailable"))
 	require.Equal(t, 1, forceCalls, "two of three banned connections must force discovery")
@@ -1024,13 +869,13 @@ func TestBalancerForcesDiscoveryWhenMostConnectionsAreBanned(t *testing.T) {
 }
 
 func TestSingleConnectionPolicyDoesNotBanItsOnlyConnection(t *testing.T) {
-	connection := &mock.Conn{AddrField: "entrypoint", StateField: state.Online}
+	connection := userBalancerConn(t, 1, "entrypoint", false)
 	balancer := &Balancer{
 		driverConfig: config.New(),
 		policy:       policy.SingleConn(),
 	}
 	balancer.connectionsState.Store(newConnectionsStateWithPolicy(
-		[]conn.Conn{connection}, balancer.policy, policy.Info{}, nil,
+		[]*balancerConn{connection}, balancer.policy, policy.Info{},
 	))
 
 	balancer.ban(t.Context(), connection, errors.New("temporary failure"))
@@ -1038,636 +883,144 @@ func TestSingleConnectionPolicyDoesNotBanItsOnlyConnection(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Same(t, connection, selected)
-	require.Equal(t, state.Online, connection.State())
+	require.False(t, connection.banned.Load())
 }
 
-// TestPessimizationOnOverloaded verifies that calling Invoke with a context tagged via
-// conn.BanOnOperationError causes the balancer to ban the connection that returns OVERLOADED,
-// and that when all connections are pessimized the balancer still returns a connection
-// (falling back to banned connections).
-func TestPessimizationOnOverloaded(t *testing.T) {
-	ctx := context.Background()
-
-	overloadedErr := xerrors.WithStackTrace(xerrors.Operation(
-		xerrors.WithStatusCode(Ydb.StatusIds_OVERLOADED),
-	))
-
-	t.Run("HintBanRemainsAfterSuccessfulRPCWhenConnInPool", func(t *testing.T) {
-		xtest.TestManyTimes(t, func(t testing.TB) {
-			ctrl := gomock.NewController(t)
-			grpcCC := mock.NewMockClientConnInterface(ctrl)
-			gomock.InOrder(
-				grpcCC.EXPECT().Invoke(
-					gomock.Any(),
-					gomock.Any(),
-					gomock.Any(),
-					gomock.Any(),
-				).DoAndReturn(func(ctx context.Context, _ string, _, _ any, _ ...grpc.CallOption) error {
-					conn.Ban(ctx, errNodeShutdownHint)
-
-					return nil
-				}),
-				grpcCC.EXPECT().Invoke(
-					gomock.Any(),
-					gomock.Any(),
-					gomock.Any(),
-					gomock.Any(),
-				).Return(nil),
-			)
-
-			cfg := config.New()
-			pool := conn.NewPool(ctx, cfg)
-			defer func() { _ = pool.RemoveRef(ctx) }()
-
-			e1 := endpoint.New("node1:2135", endpoint.WithID(1))
-			poolConn := pool.Get(e1)
-			conn.SetState(ctx, poolConn, state.Online)
-
-			cc1 := &poolRegisteredConn{
-				inner:               poolConn,
-				ClientConnInterface: grpcCC,
-			}
-
-			b := &Balancer{
-				driverConfig: cfg,
-				pool:         pool,
-			}
-			s := newConnectionsState([]conn.Conn{cc1}, nil, policy.Info{}, nil)
-			b.connectionsState.Store(s)
-
-			nodeCtx := endpoint.WithNodeID(ctx, e1.NodeID())
-
-			err := b.Invoke(nodeCtx, "/test.Service/Method", nil, nil)
-			require.NoError(t, err)
-			assert.Equal(t, state.Banned, cc1.State())
-
-			err = b.Invoke(nodeCtx, "/test.Service/Method", nil, nil)
-			require.NoError(t, err)
-			assert.Equal(t, state.Banned, cc1.State(),
-				"hint-based ban must remain after a successful RPC when the connection is in the pool",
-			)
-		})
-	})
-
-	t.Run("BanCallbackPessimizesConnection", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		cc := mock.NewMockClientConnInterface(ctrl)
-		cc.EXPECT().Invoke(
-			gomock.Any(),
-			gomock.Any(),
-			gomock.Any(),
-			gomock.Any(),
-		).DoAndReturn(func(ctx context.Context, _ string, _, _ any, _ ...grpc.CallOption) error {
-			conn.Ban(ctx, errors.New("node shutdown hint"))
-
-			return nil
-		})
-
-		cc1 := &mock.Conn{
-			ClientConnInterface: cc,
-			AddrField:           "node1:2135",
-			NodeIDField:         1,
-			StateField:          state.Online,
-		}
-		cc2 := &mock.Conn{
-			AddrField: "node2:2135", NodeIDField: 2, StateField: state.Online,
-		}
-
-		cfg := config.New()
-		pool := conn.NewPool(ctx, cfg)
-		defer func() { _ = pool.RemoveRef(ctx) }()
-
-		b := &Balancer{
-			driverConfig: cfg,
-			pool:         pool,
-		}
-		s := newConnectionsState([]conn.Conn{cc1, cc2}, nil, policy.Info{}, nil)
-		b.connectionsState.Store(s)
-
-		err := b.Invoke(endpoint.WithNodeID(ctx, cc1.NodeIDField), "/test.Service/Method", nil, nil)
-		require.NoError(t, err)
-		require.Equal(t, state.Banned, cc1.State())
-
-		for range 10 {
-			c, nextErr := b.nextConn(ctx)
-			require.NoError(t, nextErr)
-			require.Equal(t, cc2.AddrField, c.Endpoint().Address())
-		}
-	})
-
-	t.Run("HappyPath", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		cc := mock.NewMockClientConnInterface(ctrl)
-		cc.EXPECT().Invoke(
-			gomock.Any(),
-			gomock.Any(),
-			gomock.Any(),
-			gomock.Any(),
-		).DoAndReturn(func(context.Context, string, any, any, ...grpc.CallOption) error {
-			return nil
-		})
-
-		cc1 := &mock.Conn{
-			ClientConnInterface: cc,
-			AddrField:           "node1:2135", NodeIDField: 1, StateField: state.Online,
-		}
-
-		cfg := config.New()
-		pool := conn.NewPool(ctx, cfg)
-		defer func() { _ = pool.RemoveRef(ctx) }()
-
-		b := &Balancer{
-			driverConfig: cfg,
-			pool:         pool,
-		}
-		s := newConnectionsState([]conn.Conn{cc1}, nil, policy.Info{}, nil)
-		b.connectionsState.Store(s)
-
-		err := b.Invoke(ctx, "/test.Service/Method", nil, nil)
-		require.NoError(t, err)
-		require.NotEqual(t, state.Banned, cc1.State())
-	})
-
-	t.Run("PessimizedConnectionExcludedFromBalancing", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		cc := mock.NewMockClientConnInterface(ctrl)
-		cc.EXPECT().Invoke(
-			gomock.Any(),
-			gomock.Any(),
-			gomock.Any(),
-			gomock.Any(),
-		).DoAndReturn(func(context.Context, string, any, any, ...grpc.CallOption) error {
-			return overloadedErr
-		})
-
-		cc1 := &mock.Conn{
-			ClientConnInterface: cc,
-			AddrField:           "node1:2135",
-			NodeIDField:         1,
-			StateField:          state.Online,
-		}
-		cc2 := &mock.Conn{
-			ClientConnInterface: cc,
-			AddrField:           "node2:2135",
-			NodeIDField:         2,
-			StateField:          state.Online,
-		}
-
-		cfg := config.New()
-		pool := conn.NewPool(ctx, cfg)
-		defer func() { _ = pool.RemoveRef(ctx) }()
-
-		b := &Balancer{
-			driverConfig: cfg,
-			pool:         pool,
-		}
-		s := newConnectionsState([]conn.Conn{cc1, cc2}, nil, policy.Info{}, nil)
-		b.connectionsState.Store(s)
-
-		// Call Invoke targeting cc1 with OVERLOADED tagged in context — wrapCall must ban cc1.
-		invokeCtx := BanOnOperationError(
-			endpoint.WithNodeID(ctx, cc1.NodeIDField),
-			Ydb.StatusIds_OVERLOADED,
-		)
-		err := b.Invoke(invokeCtx, "/test.Service/Method", nil, nil)
-		require.Error(t, err)
-		require.True(t, xerrors.IsOperationError(err, Ydb.StatusIds_OVERLOADED))
-
-		// cc1 must be Banned now.
-		require.Equal(t, state.Banned, cc1.State())
-
-		// nextConn must only return cc2 now.
-		for range 100 {
-			c, nextErr := b.nextConn(ctx)
-			require.NoError(t, nextErr)
-			require.Equal(t, cc2.AddrField, c.Endpoint().Address())
-		}
-	})
-
-	t.Run("DoesNotBanConnectionOnOtherOperationErrors", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		cc := mock.NewMockClientConnInterface(ctrl)
-		cc.EXPECT().Invoke(
-			gomock.Any(),
-			gomock.Any(),
-			gomock.Any(),
-			gomock.Any(),
-		).DoAndReturn(func(context.Context, string, any, any, ...grpc.CallOption) error {
-			return xerrors.WithStackTrace(xerrors.Operation(
-				xerrors.WithStatusCode(Ydb.StatusIds_NOT_FOUND),
-			))
-		})
-
-		cc1 := &mock.Conn{
-			ClientConnInterface: cc,
-			AddrField:           "node1:2135", NodeIDField: 1, StateField: state.Online,
-		}
-
-		cfg := config.New()
-		pool := conn.NewPool(ctx, cfg)
-		defer func() { _ = pool.RemoveRef(ctx) }()
-
-		b := &Balancer{
-			driverConfig: cfg,
-			pool:         pool,
-		}
-		s := newConnectionsState([]conn.Conn{cc1}, nil, policy.Info{}, nil)
-		b.connectionsState.Store(s)
-
-		// Context only bans on OVERLOADED — a NOT_FOUND error must not ban.
-		invokeCtx := BanOnOperationError(ctx, Ydb.StatusIds_OVERLOADED)
-		err := b.Invoke(invokeCtx, "/test.Service/Method", nil, nil)
-		require.Error(t, err)
-		require.NotEqual(t, state.Banned, cc1.State())
-	})
-
-	t.Run("BansConnectionOnUnavailableForSessionCreate", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		cc := mock.NewMockClientConnInterface(ctrl)
-		unavailableErr := xerrors.WithStackTrace(xerrors.Operation(
-			xerrors.WithStatusCode(Ydb.StatusIds_UNAVAILABLE),
-		))
-		cc.EXPECT().Invoke(
-			gomock.Any(),
-			gomock.Any(),
-			gomock.Any(),
-			gomock.Any(),
-		).DoAndReturn(func(context.Context, string, any, any, ...grpc.CallOption) error {
-			return unavailableErr
-		})
-
-		cc1 := &mock.Conn{
-			ClientConnInterface: cc,
-			AddrField:           "node1:2135",
-			NodeIDField:         1,
-			StateField:          state.Online,
-		}
-		cc2 := &mock.Conn{
-			ClientConnInterface: cc,
-			AddrField:           "node2:2135",
-			NodeIDField:         2,
-			StateField:          state.Online,
-		}
-
-		cfg := config.New()
-		pool := conn.NewPool(ctx, cfg)
-		defer func() { _ = pool.RemoveRef(ctx) }()
-
-		b := &Balancer{
-			driverConfig: cfg,
-			pool:         pool,
-		}
-		s := newConnectionsState([]conn.Conn{cc1, cc2}, nil, policy.Info{}, nil)
-		b.connectionsState.Store(s)
-
-		invokeCtx := BanOnSessionCreate(endpoint.WithNodeID(ctx, cc1.NodeIDField))
-		err := b.Invoke(invokeCtx, "/Ydb.Query.V1.QueryService/CreateSession", nil, nil)
-		require.Error(t, err)
-		require.Equal(t, state.Banned, cc1.State())
-
-		for range 10 {
-			c, nextErr := b.nextConn(ctx)
-			require.NoError(t, nextErr)
-			require.Equal(t, cc2.AddrField, c.Endpoint().Address())
-		}
-	})
-
-	t.Run("BansConnectionOnContextDeadlineExceededForSessionCreate", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		cc := mock.NewMockClientConnInterface(ctrl)
-		cc.EXPECT().Invoke(
-			gomock.Any(),
-			gomock.Any(),
-			gomock.Any(),
-			gomock.Any(),
-		).DoAndReturn(func(context.Context, string, any, any, ...grpc.CallOption) error {
-			return context.DeadlineExceeded
-		})
-
-		cc1 := &mock.Conn{
-			ClientConnInterface: cc,
-			AddrField:           "node1:2135",
-			NodeIDField:         1,
-			StateField:          state.Online,
-		}
-		cc2 := &mock.Conn{
-			ClientConnInterface: cc,
-			AddrField:           "node2:2135",
-			NodeIDField:         2,
-			StateField:          state.Online,
-		}
-
-		cfg := config.New()
-		pool := conn.NewPool(ctx, cfg)
-		defer func() { _ = pool.RemoveRef(ctx) }()
-
-		b := &Balancer{
-			driverConfig: cfg,
-			pool:         pool,
-		}
-		s := newConnectionsState([]conn.Conn{cc1, cc2}, nil, policy.Info{}, nil)
-		b.connectionsState.Store(s)
-
-		invokeCtx := BanOnSessionCreate(endpoint.WithNodeID(ctx, cc1.NodeIDField))
-		err := b.Invoke(invokeCtx, "/Ydb.Query.V1.QueryService/CreateSession", nil, nil)
-		require.Error(t, err)
-		require.Equal(t, state.Banned, cc1.State())
-
-		for range 10 {
-			c, nextErr := b.nextConn(ctx)
-			require.NoError(t, nextErr)
-			require.Equal(t, cc2.AddrField, c.Endpoint().Address())
-		}
-	})
-
-	t.Run("AllConnectionsPessimizedFallback", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		cc := mock.NewMockClientConnInterface(ctrl)
-		cc.EXPECT().Invoke(
-			gomock.Any(),
-			gomock.Any(),
-			gomock.Any(),
-			gomock.Any(),
-		).DoAndReturn(func(context.Context, string, any, any, ...grpc.CallOption) error {
-			return overloadedErr
-		}).AnyTimes()
-
-		cc1 := &mock.Conn{
-			ClientConnInterface: cc,
-			AddrField:           "node1:2135", NodeIDField: 1, StateField: state.Online,
-		}
-		cc2 := &mock.Conn{
-			ClientConnInterface: cc,
-			AddrField:           "node2:2135", NodeIDField: 2, StateField: state.Online,
-		}
-
-		cfg := config.New()
-		pool := conn.NewPool(ctx, cfg)
-		defer func() { _ = pool.RemoveRef(ctx) }()
-
-		b := &Balancer{
-			driverConfig: cfg,
-			pool:         pool,
-		}
-		s := newConnectionsState([]conn.Conn{cc1, cc2}, nil, policy.Info{}, nil)
-		b.connectionsState.Store(s)
-
-		// Sequentially pessimize cc1 then cc2 via the normal Invoke+BanOnOperationError flow.
-		cc1Ctx := BanOnOperationError(endpoint.WithNodeID(ctx, cc1.NodeIDField), Ydb.StatusIds_OVERLOADED)
-		err := b.Invoke(cc1Ctx, "/test.Service/Method", nil, nil)
-		require.Error(t, err)
-		require.Equal(t, state.Banned, cc1.State())
-
-		cc2Ctx := BanOnOperationError(endpoint.WithNodeID(ctx, cc2.NodeIDField), Ydb.StatusIds_OVERLOADED)
-		err = b.Invoke(cc2Ctx, "/test.Service/Method", nil, nil)
-		require.Error(t, err)
-		require.Equal(t, state.Banned, cc2.State())
-
-		// When all connections are banned, the balancer must still return a connection
-		// (falling back to the banned connections pool so callers can retry).
-		c, err := b.nextConn(ctx)
-		require.NoError(t, err)
-		require.NotNil(t, c)
-		require.Equal(t, state.Banned, c.State())
-	})
-
-	t.Run("StreamSendMsgErrorBansConnection", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		cc := mock.NewMockClientConnInterface(ctrl)
-		mockStream := mock.NewMockClientStream(ctrl)
-		cc.EXPECT().NewStream(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-			DoAndReturn(func(context.Context, *grpc.StreamDesc, string, ...grpc.CallOption) (grpc.ClientStream, error) {
-				mockStream.EXPECT().Context().Return(ctx).AnyTimes()
-				mockStream.EXPECT().Header().Return(nil, nil).AnyTimes()
-				mockStream.EXPECT().Trailer().Return(nil).AnyTimes()
-				mockStream.EXPECT().CloseSend().Return(nil).AnyTimes()
-				mockStream.EXPECT().RecvMsg(gomock.Any()).Return(nil).AnyTimes()
-				mockStream.EXPECT().SendMsg(gomock.Any()).Return(overloadedErr)
-
-				return mockStream, nil
-			})
-
-		cc1 := &mock.Conn{
-			ClientConnInterface: cc,
-			AddrField:           "node1:2135", NodeIDField: 1, StateField: state.Online,
-		}
-		cc2 := &mock.Conn{AddrField: "node2:2135", NodeIDField: 2, StateField: state.Online}
-
-		cfg := config.New()
-		pool := conn.NewPool(ctx, cfg)
-		defer func() { _ = pool.RemoveRef(ctx) }()
-
-		b := &Balancer{
-			driverConfig: cfg,
-			pool:         pool,
-		}
-		s := newConnectionsState([]conn.Conn{cc1, cc2}, nil, policy.Info{}, nil)
-		b.connectionsState.Store(s)
-
-		streamCtx := BanOnOperationError(
-			endpoint.WithNodeID(ctx, cc1.NodeIDField),
-			Ydb.StatusIds_OVERLOADED,
-		)
-		stream, err := b.NewStream(streamCtx, &grpc.StreamDesc{}, "/test.Service/Stream")
-		require.NoError(t, err)
-		require.NotNil(t, stream)
-
-		err = stream.SendMsg(nil)
-		require.Error(t, err)
-		require.True(t, xerrors.IsOperationError(err, Ydb.StatusIds_OVERLOADED))
-		require.Equal(t, state.Banned, cc1.State())
-
-		for range 10 {
-			c, nextErr := b.nextConn(ctx)
-			require.NoError(t, nextErr)
-			require.Equal(t, cc2.AddrField, c.Endpoint().Address())
-		}
-	})
-
-	t.Run("StreamRecvMsgErrorBansConnection", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		cc := mock.NewMockClientConnInterface(ctrl)
-		mockStream := mock.NewMockClientStream(ctrl)
-		cc.EXPECT().NewStream(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-			DoAndReturn(func(context.Context, *grpc.StreamDesc, string, ...grpc.CallOption) (grpc.ClientStream, error) {
-				mockStream.EXPECT().Context().Return(ctx).AnyTimes()
-				mockStream.EXPECT().Header().Return(nil, nil).AnyTimes()
-				mockStream.EXPECT().Trailer().Return(nil).AnyTimes()
-				mockStream.EXPECT().CloseSend().Return(nil).AnyTimes()
-				mockStream.EXPECT().SendMsg(gomock.Any()).Return(nil).AnyTimes()
-				mockStream.EXPECT().RecvMsg(gomock.Any()).Return(overloadedErr)
-
-				return mockStream, nil
-			})
-
-		cc1 := &mock.Conn{
-			ClientConnInterface: cc,
-			AddrField:           "node1:2135", NodeIDField: 1, StateField: state.Online,
-		}
-		cc2 := &mock.Conn{AddrField: "node2:2135", NodeIDField: 2, StateField: state.Online}
-
-		cfg := config.New()
-		pool := conn.NewPool(ctx, cfg)
-		defer func() { _ = pool.RemoveRef(ctx) }()
-
-		b := &Balancer{
-			driverConfig: cfg,
-			pool:         pool,
-		}
-		s := newConnectionsState([]conn.Conn{cc1, cc2}, nil, policy.Info{}, nil)
-		b.connectionsState.Store(s)
-
-		streamCtx := BanOnOperationError(
-			endpoint.WithNodeID(ctx, cc1.NodeIDField),
-			Ydb.StatusIds_OVERLOADED,
-		)
-		stream, err := b.NewStream(streamCtx, &grpc.StreamDesc{}, "/test.Service/Stream")
-		require.NoError(t, err)
-		require.NotNil(t, stream)
-
-		err = stream.RecvMsg(nil)
-		require.Error(t, err)
-		require.True(t, xerrors.IsOperationError(err, Ydb.StatusIds_OVERLOADED))
-		require.Equal(t, state.Banned, cc1.State())
-
-		for range 10 {
-			c, nextErr := b.nextConn(ctx)
-			require.NoError(t, nextErr)
-			require.Equal(t, cc2.AddrField, c.Endpoint().Address())
-		}
-	})
-}
-
-type countingPool struct {
-	counts map[endpoint.Key]int
-	conns  map[endpoint.Key]conn.Conn
-}
-
-func newCountingPool() *countingPool {
-	return &countingPool{
-		counts: make(map[endpoint.Key]int),
-		conns:  make(map[endpoint.Key]conn.Conn),
-	}
-}
-
-func (p *countingPool) Get(e endpoint.Endpoint) conn.Conn {
-	key := e.Key()
-	c, ok := p.conns[key]
-	if !ok {
-		c = &mock.Conn{
-			AddrField:   e.Address(),
-			NodeIDField: e.NodeID(),
-		}
-		p.conns[key] = c
-	}
-	p.counts[key]++
-
-	return c
-}
-
-func (p *countingPool) Put(ctx context.Context, cc conn.Conn) {
-	p.counts[cc.Endpoint().Key()]--
-}
-
-func (p *countingPool) count(key endpoint.Key) int {
-	return p.counts[key]
-}
-
-func requireConnKeys(t *testing.T, expected []endpoint.Endpoint, actual []conn.Conn) {
+func newRPCBalancer(t *testing.T, opts ...grpc.DialOption) *Balancer {
 	t.Helper()
+	cfg := config.New(config.WithGrpcOptions(opts...))
+	b := &Balancer{driverConfig: cfg, pool: conn.NewPool(t.Context(), cfg)}
+	t.Cleanup(func() {
+		require.NoError(t, b.Close(context.Background()))
+		require.NoError(t, b.pool.RemoveRef(context.Background()))
+	})
+	require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), []endpoint.Endpoint{
+		endpoint.New("node1:2135", endpoint.WithID(1)), endpoint.New("node2:2135", endpoint.WithID(2)),
+	}, ""))
 
-	require.Len(t, actual, len(expected))
-	for i, e := range expected {
-		require.Equal(t, e.Key(), actual[i].Endpoint().Key())
+	return b
+}
+
+func TestPessimizationOnOverloaded(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		status   Ydb.StatusIds_StatusCode
+		deadline bool
+		banned   bool
+	}{
+		{"success", Ydb.StatusIds_SUCCESS, false, false},
+		{"overloaded", Ydb.StatusIds_OVERLOADED, false, true},
+		{"not found", Ydb.StatusIds_NOT_FOUND, false, false},
+		{"unavailable", Ydb.StatusIds_UNAVAILABLE, false, true},
+		{"deadline", 0, true, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newRPCBalancer(t, grpc.WithUnaryInterceptor(func(
+				_ context.Context, _ string, _, reply any, _ *grpc.ClientConn,
+				_ grpc.UnaryInvoker, _ ...grpc.CallOption,
+			) error {
+				if tt.deadline {
+					return context.DeadlineExceeded
+				}
+				reply.(*Ydb_Discovery.WhoAmIResponse).Operation = &Ydb_Operations.Operation{Ready: true, Status: tt.status}
+
+				return nil
+			}))
+			for _, id := range []uint32{1, 2} {
+				ctx := BanOnSessionCreate(endpoint.WithNodeID(t.Context(), id))
+				err := b.Invoke(ctx, "/test.Service/Method", nil, &Ydb_Discovery.WhoAmIResponse{})
+				switch {
+				case tt.deadline:
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+				case tt.status == Ydb.StatusIds_SUCCESS:
+					require.NoError(t, err)
+				default:
+					require.True(t, xerrors.IsOperationError(err, tt.status))
+				}
+				cc := connByNodeID(b, id)
+				require.Equal(t, tt.banned, cc.banned.Load())
+				require.Zero(t, cc.inFlight.Load())
+				selected, err := b.nextConn(t.Context())
+				require.NoError(t, err)
+				if tt.banned && id == 1 {
+					require.EqualValues(t, 2, selected.NodeID())
+				}
+				if tt.banned && id == 2 {
+					require.True(t, selected.banned.Load())
+				}
+			}
+		})
 	}
 }
 
-func TestNextState(t *testing.T) {
-	var (
-		ctx        = t.Context()
-		pool       = newCountingPool()
-		quarantine []conn.Conn
-		active     []conn.Conn
+func TestBanCallbackSurvivesSuccessfulRPC(t *testing.T) {
+	b := newRPCBalancer(t, grpc.WithUnaryInterceptor(func(
+		ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn,
+		_ grpc.UnaryInvoker, _ ...grpc.CallOption,
+	) error {
+		conn.Ban(ctx, errors.New("node shutdown hint"))
 
-		a = endpoint.New("node-a:2135", endpoint.WithID(1))
-		b = endpoint.New("node-b:2135", endpoint.WithID(2))
-		c = endpoint.New("node-c:2135", endpoint.WithID(3))
-	)
-
-	// Discovery #1: [a, b, c] — first acquire, nothing to release from quarantine.
-	quarantine, active = nextState(ctx, pool, quarantine, active, []endpoint.Endpoint{a, b, c})
-	require.Empty(t, quarantine)
-	requireConnKeys(t, []endpoint.Endpoint{a, b, c}, active)
-	require.Equal(t, 1, pool.count(a.Key()))
-	require.Equal(t, 1, pool.count(b.Key()))
-	require.Equal(t, 1, pool.count(c.Key()))
-
-	connA, connB, connC := active[0], active[1], active[2]
-
-	// Discovery #2: same set — previous active moves to quarantine, Get bumps refs again.
-	quarantine, active = nextState(ctx, pool, quarantine, active, []endpoint.Endpoint{a, b, c})
-	requireConnKeys(t, []endpoint.Endpoint{a, b, c}, quarantine)
-	requireConnKeys(t, []endpoint.Endpoint{a, b, c}, active)
-	require.Same(t, connA, quarantine[0])
-	require.Same(t, connB, quarantine[1])
-	require.Same(t, connC, quarantine[2])
-	require.Equal(t, 2, pool.count(a.Key()))
-	require.Equal(t, 2, pool.count(b.Key()))
-	require.Equal(t, 2, pool.count(c.Key()))
-
-	// Discovery #3: drop c — release quarantine, c stays referenced only from new quarantine.
-	quarantine, active = nextState(ctx, pool, quarantine, active, []endpoint.Endpoint{a, b})
-	requireConnKeys(t, []endpoint.Endpoint{a, b, c}, quarantine)
-	requireConnKeys(t, []endpoint.Endpoint{a, b}, active)
-	require.Equal(t, 2, pool.count(a.Key()))
-	require.Equal(t, 2, pool.count(b.Key()))
-	require.Equal(t, 1, pool.count(c.Key()))
-
-	// Discovery #4: same [a, b] — release full quarantine; c ref drops to zero.
-	quarantine, active = nextState(ctx, pool, quarantine, active, []endpoint.Endpoint{a, b})
-	requireConnKeys(t, []endpoint.Endpoint{a, b}, quarantine)
-	requireConnKeys(t, []endpoint.Endpoint{a, b}, active)
-	require.Equal(t, 2, pool.count(a.Key()))
-	require.Equal(t, 2, pool.count(b.Key()))
-	require.Equal(t, 0, pool.count(c.Key()))
-
-	// Discovery #5: c returns — new Get for c, a/b keep elevated refs.
-	quarantine, active = nextState(ctx, pool, quarantine, active, []endpoint.Endpoint{a, b, c})
-	requireConnKeys(t, []endpoint.Endpoint{a, b}, quarantine)
-	requireConnKeys(t, []endpoint.Endpoint{a, b, c}, active)
-	require.Equal(t, 2, pool.count(a.Key()))
-	require.Equal(t, 2, pool.count(b.Key()))
-	require.Equal(t, 1, pool.count(c.Key()))
-	require.Same(t, connC, active[2])
-
-	// Discovery #6: cluster empty — active set moves to quarantine, one ref each.
-	quarantine, active = nextState(ctx, pool, quarantine, active, nil)
-	requireConnKeys(t, []endpoint.Endpoint{a, b, c}, quarantine)
-	require.Empty(t, active)
-	require.Equal(t, 1, pool.count(a.Key()))
-	require.Equal(t, 1, pool.count(b.Key()))
-	require.Equal(t, 1, pool.count(c.Key()))
-
-	// Discovery #7: still empty — release quarantine, all refs reach zero.
-	quarantine, active = nextState(ctx, pool, quarantine, active, nil)
-	require.Empty(t, quarantine)
-	require.Empty(t, active)
-	require.Equal(t, 0, pool.count(a.Key()))
-	require.Equal(t, 0, pool.count(b.Key()))
-	require.Equal(t, 0, pool.count(c.Key()))
+		return nil
+	}))
+	require.NoError(t, b.Invoke(endpoint.WithNodeID(t.Context(), 1), "/test", nil, nil))
+	require.True(t, connByNodeID(b, 1).banned.Load())
+	selected, err := b.nextConn(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 2, selected.NodeID())
 }
 
-func TestNextStateClosedPool(t *testing.T) {
-	ctx := context.Background()
-	pool := conn.NewPool(ctx, config.New())
-	require.NoError(t, pool.RemoveRef(ctx))
+func TestStreamErrorsBanConnection(t *testing.T) {
+	for _, method := range []string{"SendMsg", "RecvMsg"} {
+		t.Run(method, func(t *testing.T) {
+			overloaded := xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_OVERLOADED))
+			inner := mock.NewMockClientStream(gomock.NewController(t))
+			b := newRPCBalancer(t, grpc.WithStreamInterceptor(func(
+				context.Context, *grpc.StreamDesc, *grpc.ClientConn, string, grpc.Streamer, ...grpc.CallOption,
+			) (grpc.ClientStream, error) {
+				return inner, nil
+			}))
+			ctx := BanOnOperationError(endpoint.WithNodeID(conn.WithoutWrapping(t.Context()), 1), Ydb.StatusIds_OVERLOADED)
+			stream, err := b.NewStream(ctx, &grpc.StreamDesc{}, "/test")
+			require.NoError(t, err)
+			if method == "SendMsg" {
+				inner.EXPECT().SendMsg(nil).Return(overloaded)
+				err = stream.SendMsg(nil)
+			} else {
+				inner.EXPECT().RecvMsg(nil).Return(overloaded)
+				inner.EXPECT().Trailer().Return(nil)
+				err = stream.RecvMsg(nil)
+			}
+			require.ErrorIs(t, err, overloaded)
+			require.True(t, connByNodeID(b, 1).banned.Load())
+			selected, err := b.nextConn(t.Context())
+			require.NoError(t, err)
+			require.EqualValues(t, 2, selected.NodeID())
+		})
+	}
+}
 
-	newQuarantine, newActive := nextState(ctx, pool, nil, nil, []endpoint.Endpoint{
-		endpoint.New("node:2135", endpoint.WithID(1)),
-	})
+func TestStreamCreationErrorReleasesLoadOnce(t *testing.T) {
+	for _, callback := range []bool{false, true} {
+		t.Run(fmt.Sprint(callback), func(t *testing.T) {
+			b := newRPCBalancer(t, grpc.WithStreamInterceptor(func(
+				_ context.Context, _ *grpc.StreamDesc, _ *grpc.ClientConn, _ string,
+				_ grpc.Streamer, opts ...grpc.CallOption,
+			) (grpc.ClientStream, error) {
+				if callback {
+					for _, opt := range opts {
+						if finish, ok := opt.(grpc.OnFinishCallOption); ok {
+							finish.OnFinish(context.Canceled)
+						}
+					}
+				}
 
-	require.Empty(t, newQuarantine)
-	require.Empty(t, newActive)
+				return nil, context.Canceled
+			}))
+			_, err := b.NewStream(endpoint.WithNodeID(t.Context(), 1), &grpc.StreamDesc{}, "/test")
+			require.ErrorIs(t, err, context.Canceled)
+			require.Zero(t, connByNodeID(b, 1).inFlight.Load())
+		})
+	}
 }
 
 func TestNewReturnsDiscoveryStartError(t *testing.T) {
@@ -1733,20 +1086,19 @@ func TestPolicyUsesFreshDiscoveryEndpointBeforePoolGet(t *testing.T) {
 	})
 
 	first := locationEndpoints("preferred", "fallback")
-	balancer.applyDiscoveredEndpoints(ctx, first, "")
+	require.NoError(t, balancer.applyDiscoveredEndpoints(ctx, first, ""))
 	reused := balancer.connections().elector.connections[first[1].Key()]
 	require.NotNil(t, reused)
 
 	second := locationEndpoints("fallback", "preferred")
-	balancer.applyDiscoveredEndpoints(ctx, second, "")
+	require.NoError(t, balancer.applyDiscoveredEndpoints(ctx, second, ""))
 
 	selected, err := balancer.nextConn(ctx)
 	require.NoError(t, err)
 	require.Equal(t, uint32(2), selected.Endpoint().NodeID())
-	require.Same(t, reused, selected, "the pool must reuse the existing connection wrapper")
-	require.Equal(t, "fallback", selected.Endpoint().Location(),
-		"selection must use the fresh discovery endpoint rather than attributes retained by the pooled connection",
-	)
+	require.Same(t, reused.inFlight, selected.inFlight)
+	require.Equal(t, "preferred", selected.Endpoint().Location())
+	require.Equal(t, "fallback", reused.Endpoint().Location())
 }
 
 func TestDiscoveryReuseIPAndHostName(t *testing.T) {
@@ -1798,141 +1150,8 @@ func (c errorCredentials) Token(context.Context) (string, error) {
 	return "", c.err
 }
 
-func TestNextAvailableConnContinuesWithLatestSnapshot(t *testing.T) {
-	replacement := &mock.Conn{
-		AddrField:   "replacement:2135",
-		NodeIDField: 2,
-		StateField:  state.Online,
-	}
-	next := newConnectionsStateWithPolicy(
-		[]conn.Conn{replacement}, policy.Policy{}, policy.Info{}, nil,
-	)
-	balancer := &Balancer{}
-	staleBase := &mock.Conn{
-		AddrField:   "stale:2135",
-		NodeIDField: 1,
-		StateField:  state.Online,
-	}
-	stale := &snapshotSwappingConn{
-		Conn:      staleBase,
-		balancer:  balancer,
-		nextState: next,
-	}
-	previous := newConnectionsStateWithPolicy(
-		[]conn.Conn{stale}, policy.Policy{}, policy.Info{}, nil,
-	)
-	balancer.connectionsState.Store(previous)
-	stale.armed = true
-
-	selected, failedCount := balancer.nextAvailableConn(t.Context(), previous)
-
-	require.Same(t, replacement, selected)
-	require.Equal(t, 1, failedCount)
-	require.Same(t, next, balancer.connections())
-}
-
-func TestNextAvailableConnExtendsAttemptsForLargerSnapshot(t *testing.T) {
-	firstUnavailable := &stateSequenceConn{
-		Conn: &mock.Conn{AddrField: "first-unavailable:2135", NodeIDField: 2, StateField: state.Destroyed},
-		states: []state.State{
-			state.Online,
-			state.Destroyed,
-		},
-	}
-	secondUnavailable := &stateSequenceConn{
-		Conn: &mock.Conn{AddrField: "second-unavailable:2135", NodeIDField: 3, StateField: state.Destroyed},
-		states: []state.State{
-			state.Online,
-			state.Online,
-			state.Destroyed,
-		},
-	}
-	available := &mock.Conn{
-		AddrField:   "available:2135",
-		NodeIDField: 4,
-		StateField:  state.Online,
-	}
-	next := newConnectionsStateWithPolicyAndRand(
-		[]conn.Conn{firstUnavailable, secondUnavailable, available},
-		policy.Policy{}, policy.Info{}, nil, userAPITestRand{},
-	)
-	balancer := &Balancer{}
-	stale := &snapshotSwappingConn{
-		Conn:      &mock.Conn{AddrField: "stale:2135", NodeIDField: 1, StateField: state.Online},
-		balancer:  balancer,
-		nextState: next,
-	}
-	previous := newConnectionsStateWithPolicy(
-		[]conn.Conn{stale}, policy.Policy{}, policy.Info{}, nil,
-	)
-	balancer.connectionsState.Store(previous)
-	stale.armed = true
-
-	selected, failedCount := balancer.nextAvailableConn(t.Context(), previous)
-
-	require.Same(t, available, selected)
-	require.Equal(t, 2, failedCount)
-	require.Same(t, next, balancer.connections())
-}
-
-func TestNextAvailableConnStopsWhenBalancerClosesDuringSelection(t *testing.T) {
-	balancer := &Balancer{}
-	staleBase := &mock.Conn{
-		AddrField:   "stale:2135",
-		NodeIDField: 1,
-		StateField:  state.Online,
-	}
-	stale := &snapshotSwappingConn{
-		Conn:     staleBase,
-		balancer: balancer,
-	}
-	previous := newConnectionsStateWithPolicy(
-		[]conn.Conn{stale}, policy.Policy{}, policy.Info{}, nil,
-	)
-	balancer.connectionsState.Store(previous)
-	stale.armed = true
-
-	selected, failedCount := balancer.nextAvailableConn(t.Context(), previous)
-
-	require.Nil(t, selected)
-	require.Equal(t, 1, failedCount)
-	require.Nil(t, balancer.connections())
-}
-
-func TestNextAvailableConnStopsWhenElectionSnapshotIsEmpty(t *testing.T) {
-	connections := newConnectionsStateWithPriorities(nil, nil, nil, nil)
-	balancer := &Balancer{}
-	balancer.connectionsState.Store(connections)
-
-	selected, failedCount := balancer.nextAvailableConn(t.Context(), connections)
-
-	require.Nil(t, selected)
-	require.Zero(t, failedCount)
-}
-
-func TestNextAvailableConnStopsWhenElectionSnapshotBecomesEmpty(t *testing.T) {
-	connection := &mock.Conn{AddrField: "available:2135", StateField: state.Online}
-	connections := newConnectionsStateWithPolicy(
-		[]conn.Conn{connection}, policy.Policy{}, policy.Info{}, nil,
-	)
-	balancer := &Balancer{}
-	balancer.connectionsState.Store(connections)
-	ctx := &clearElectionContext{elector: connections.elector}
-
-	selected, failedCount := balancer.nextAvailableConn(ctx, connections)
-
-	require.Nil(t, selected)
-	require.Zero(t, failedCount)
-}
-
 func TestNextConnReturnsNoEndpointsWhenElectionSnapshotIsEmpty(t *testing.T) {
-	connection := &mock.Conn{AddrField: "destroyed:2135", StateField: state.Destroyed}
-	connections := newConnectionsStateWithPriorities(
-		[]conn.Conn{connection},
-		[]policy.EndpointPriority{{Key: connection.Endpoint().Key()}},
-		nil,
-		nil,
-	)
+	connections := newConnectionsStateWithPriorities(nil, nil, nil)
 	balancer := &Balancer{driverConfig: config.New()}
 	balancer.connectionsState.Store(connections)
 
@@ -1940,30 +1159,13 @@ func TestNextConnReturnsNoEndpointsWhenElectionSnapshotIsEmpty(t *testing.T) {
 
 	require.Nil(t, selected)
 	require.ErrorIs(t, err, ErrNoEndpoints)
-	require.NotContains(t, err.Error(), "after 0 attempts")
-}
-
-func TestNextAvailableConnStopsWhenContextIsCanceled(t *testing.T) {
-	connection := &mock.Conn{AddrField: "available:2135", StateField: state.Online}
-	connections := newConnectionsStateWithPolicy(
-		[]conn.Conn{connection}, policy.Policy{}, policy.Info{}, nil,
-	)
-	balancer := &Balancer{}
-	balancer.connectionsState.Store(connections)
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-
-	selected, failedCount := balancer.nextAvailableConn(ctx, connections)
-
-	require.Nil(t, selected)
-	require.Zero(t, failedCount)
 }
 
 func TestNextConnReturnsCanceledContext(t *testing.T) {
-	connection := &mock.Conn{AddrField: "available:2135", StateField: state.Online}
+	connection := userBalancerConn(t, 1, "available", false)
 	balancer := &Balancer{driverConfig: config.New()}
 	balancer.connectionsState.Store(newConnectionsStateWithPolicy(
-		[]conn.Conn{connection}, policy.Policy{}, policy.Info{}, nil,
+		[]*balancerConn{connection}, policy.Policy{}, policy.Info{},
 	))
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -1974,87 +1176,10 @@ func TestNextConnReturnsCanceledContext(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 }
 
-func TestNextConnReturnsContextCanceledDuringSelection(t *testing.T) {
-	connection := &mock.Conn{AddrField: "available:2135", StateField: state.Online}
-	balancer := &Balancer{driverConfig: config.New()}
-	balancer.connectionsState.Store(newConnectionsStateWithPolicy(
-		[]conn.Conn{connection}, policy.Policy{}, policy.Info{}, nil,
-	))
-	ctx := &cancelAfterFirstCheckContext{}
-
-	selected, err := balancer.nextConn(ctx)
-
-	require.Nil(t, selected)
-	require.ErrorIs(t, err, context.Canceled)
-}
-
-type cancelAfterFirstCheckContext struct {
-	checks int
-}
-
-func (*cancelAfterFirstCheckContext) Deadline() (time.Time, bool) {
-	return time.Time{}, false
-}
-
-func (*cancelAfterFirstCheckContext) Done() <-chan struct{} {
-	return nil
-}
-
-func (c *cancelAfterFirstCheckContext) Err() error {
-	c.checks++
-	if c.checks > 1 {
-		return context.Canceled
-	}
-
-	return nil
-}
-
-func (*cancelAfterFirstCheckContext) Value(any) any {
-	return nil
-}
-
-type snapshotSwappingConn struct {
-	conn.Conn
-
-	balancer  *Balancer
-	nextState *connectionsState
-	armed     bool
-	swapped   bool
-}
-
-func (c *snapshotSwappingConn) State() state.State {
-	if c.armed && !c.swapped {
-		c.swapped = true
-		c.balancer.connectionsState.Store(c.nextState)
-
-		return state.Destroyed
-	}
-
-	return c.Conn.State()
-}
-
-type stateSequenceConn struct {
-	conn.Conn
-
-	states []state.State
-	index  int
-}
-
-func (c *stateSequenceConn) State() state.State {
-	if c.index < len(c.states) {
-		connectionState := c.states[c.index]
-		c.index++
-
-		return connectionState
-	}
-
-	return c.Conn.State()
-}
-
 func TestWithNodeIDBypassesSelectionPolicies(t *testing.T) {
-	connections := []conn.Conn{
-		userBalancerConn(1, "preferred", state.Online),
-		userBalancerConn(2, "excluded", state.Online),
+	connections := []*balancerConn{
+		userBalancerConn(t, 1, "preferred", false),
+		userBalancerConn(t, 2, "excluded", false),
 	}
 	balancer := userConfiguredBalancer(
 		config.WithBalancer(userBalancers.PreferLocations(
@@ -2074,7 +1199,7 @@ func TestStrictPreferenceWithoutMatchesReturnsNoEndpoints(t *testing.T) {
 		config.WithBalancer(userBalancers.PreferLocations(
 			userBalancers.RandomChoice(), "missing",
 		)),
-		[]conn.Conn{userBalancerConn(1, "available", state.Online)},
+		[]*balancerConn{userBalancerConn(t, 1, "available", false)},
 		"",
 	)
 
@@ -2086,7 +1211,7 @@ func TestStrictPreferenceWithoutMatchesReturnsNoEndpoints(t *testing.T) {
 func TestPinnedNodeIDDoesNotFallbackToAnotherConnection(t *testing.T) {
 	balancer := userConfiguredBalancer(
 		config.WithBalancer(userBalancers.RandomChoice()),
-		[]conn.Conn{userBalancerConn(1, "available", state.Online)},
+		[]*balancerConn{userBalancerConn(t, 1, "available", false)},
 		"",
 	)
 
@@ -2097,28 +1222,24 @@ func TestPinnedNodeIDDoesNotFallbackToAnotherConnection(t *testing.T) {
 }
 
 func TestBalancerHandlesBanAndUnban(t *testing.T) {
-	preferred := userBalancerConn(1, "preferred", state.Online)
-	fallback := userBalancerConn(2, "fallback", state.Online)
-	option := config.WithBalancer(userBalancers.PreferLocationsWithFallback(
-		userBalancers.RandomChoice(), "preferred",
-	))
-	balancer := userConfiguredBalancer(option, []conn.Conn{preferred, fallback}, "")
-
-	selected, err := balancer.nextConn(t.Context())
+	ctx := t.Context()
+	p := userBalancers.PreferLocationsWithFallback(userBalancers.RandomChoice(), "preferred")
+	cfg := config.New(config.WithBalancer(p))
+	b := &Balancer{driverConfig: cfg, policy: p, pool: conn.NewPool(ctx, cfg)}
+	defer func() { require.NoError(t, b.pool.RemoveRef(ctx)) }()
+	endpoints := locationEndpoints("preferred", "fallback")
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
+	preferred, err := b.nextConn(ctx)
 	require.NoError(t, err)
-	require.Same(t, preferred, selected)
-
-	preferred.Ban(t.Context())
-	selected, err = balancer.nextConn(t.Context())
+	require.EqualValues(t, 1, preferred.NodeID())
+	b.ban(ctx, preferred, errors.New("overloaded"))
+	selected, err := b.nextConn(ctx)
 	require.NoError(t, err)
-	require.Same(t, fallback, selected)
-
-	preferred.Unban(t.Context())
-	// Discovery unbans pooled connections before it publishes a fresh election snapshot.
-	balancer.connections().elector.Refresh()
-	selected, err = balancer.nextConn(t.Context())
+	require.EqualValues(t, 2, selected.NodeID())
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
+	selected, err = b.nextConn(ctx)
 	require.NoError(t, err)
-	require.Same(t, preferred, selected)
+	require.EqualValues(t, 1, selected.NodeID())
 }
 
 func TestUserBalancerConfigurations(t *testing.T) {
@@ -2126,23 +1247,23 @@ func TestUserBalancerConfigurations(t *testing.T) {
 		name         string
 		option       config.Option
 		selfLocation string
-		connections  []conn.Conn
+		connections  []*balancerConn
 		allowed      map[uint32]struct{}
 	}{
 		{
 			name:   "random choice",
 			option: config.WithBalancer(userBalancers.RandomChoice()),
-			connections: []conn.Conn{
-				userBalancerConn(1, "a", state.Online),
-				userBalancerConn(2, "b", state.Online),
+			connections: []*balancerConn{
+				userBalancerConn(t, 1, "a", false),
+				userBalancerConn(t, 2, "b", false),
 			},
 			allowed: nodeIDSet(1, 2),
 		},
 		{
 			name:   "single connection",
 			option: config.WithBalancer(userBalancers.SingleConn()),
-			connections: []conn.Conn{
-				userBalancerConn(1, "configured", state.Online),
+			connections: []*balancerConn{
+				userBalancerConn(t, 1, "configured", false),
 			},
 			allowed: nodeIDSet(1),
 		},
@@ -2152,9 +1273,9 @@ func TestUserBalancerConfigurations(t *testing.T) {
 				userBalancers.RandomChoice(),
 			)),
 			selfLocation: "a",
-			connections: []conn.Conn{
-				userBalancerConn(1, "a", state.Online),
-				userBalancerConn(2, "b", state.Online),
+			connections: []*balancerConn{
+				userBalancerConn(t, 1, "a", false),
+				userBalancerConn(t, 2, "b", false),
 			},
 			allowed: nodeIDSet(1),
 		},
@@ -2164,9 +1285,9 @@ func TestUserBalancerConfigurations(t *testing.T) {
 				userBalancers.RandomChoice(),
 			)),
 			selfLocation: "a",
-			connections: []conn.Conn{
-				userBalancerConn(1, "a", state.Banned),
-				userBalancerConn(2, "b", state.Online),
+			connections: []*balancerConn{
+				userBalancerConn(t, 1, "a", true),
+				userBalancerConn(t, 2, "b", false),
 			},
 			allowed: nodeIDSet(1),
 		},
@@ -2176,9 +1297,9 @@ func TestUserBalancerConfigurations(t *testing.T) {
 				userBalancers.RandomChoice(),
 			)),
 			selfLocation: "a",
-			connections: []conn.Conn{
-				userBalancerConn(1, "a", state.Banned),
-				userBalancerConn(2, "b", state.Online),
+			connections: []*balancerConn{
+				userBalancerConn(t, 1, "a", true),
+				userBalancerConn(t, 2, "b", false),
 			},
 			allowed: nodeIDSet(2),
 		},
@@ -2187,10 +1308,10 @@ func TestUserBalancerConfigurations(t *testing.T) {
 			option: config.WithBalancer(userBalancers.PreferLocations(
 				userBalancers.RandomChoice(), "a", "c",
 			)),
-			connections: []conn.Conn{
-				userBalancerConn(1, "a", state.Online),
-				userBalancerConn(2, "b", state.Online),
-				userBalancerConn(3, "c", state.Online),
+			connections: []*balancerConn{
+				userBalancerConn(t, 1, "a", false),
+				userBalancerConn(t, 2, "b", false),
+				userBalancerConn(t, 3, "c", false),
 			},
 			allowed: nodeIDSet(1, 3),
 		},
@@ -2199,9 +1320,9 @@ func TestUserBalancerConfigurations(t *testing.T) {
 			option: config.WithBalancer(userBalancers.PreferLocations(
 				userBalancers.RandomChoice(), "a",
 			)),
-			connections: []conn.Conn{
-				userBalancerConn(1, "a", state.Banned),
-				userBalancerConn(2, "b", state.Online),
+			connections: []*balancerConn{
+				userBalancerConn(t, 1, "a", true),
+				userBalancerConn(t, 2, "b", false),
 			},
 			allowed: nodeIDSet(1),
 		},
@@ -2210,9 +1331,9 @@ func TestUserBalancerConfigurations(t *testing.T) {
 			option: config.WithBalancer(userBalancers.PreferLocationsWithFallback(
 				userBalancers.RandomChoice(), "a",
 			)),
-			connections: []conn.Conn{
-				userBalancerConn(1, "a", state.Banned),
-				userBalancerConn(2, "b", state.Online),
+			connections: []*balancerConn{
+				userBalancerConn(t, 1, "a", true),
+				userBalancerConn(t, 2, "b", false),
 			},
 			allowed: nodeIDSet(2),
 		},
@@ -2224,10 +1345,10 @@ func TestUserBalancerConfigurations(t *testing.T) {
 					return endpoint.NodeID()%2 == 0
 				},
 			)),
-			connections: []conn.Conn{
-				userBalancerConn(1, "a", state.Online),
-				userBalancerConn(2, "b", state.Online),
-				userBalancerConn(3, "c", state.Online),
+			connections: []*balancerConn{
+				userBalancerConn(t, 1, "a", false),
+				userBalancerConn(t, 2, "b", false),
+				userBalancerConn(t, 3, "c", false),
 			},
 			allowed: nodeIDSet(2),
 		},
@@ -2236,10 +1357,10 @@ func TestUserBalancerConfigurations(t *testing.T) {
 			option: config.WithBalancer(userBalancers.PreferPrimaryPile(
 				userBalancers.RandomChoice(),
 			)),
-			connections: []conn.Conn{
-				userBalancerConnWithPileState(1, endpoint.PileStatePrimary, state.Online),
-				userBalancerConnWithPileState(2, endpoint.PileStateSynchronized, state.Online),
-				userBalancerConnWithPileState(3, endpoint.PileStateUnknown, state.Online),
+			connections: []*balancerConn{
+				userBalancerConnWithPileState(t, 1, endpoint.PileStatePrimary, false),
+				userBalancerConnWithPileState(t, 2, endpoint.PileStateSynchronized, false),
+				userBalancerConnWithPileState(t, 3, endpoint.PileStateUnknown, false),
 			},
 			allowed: nodeIDSet(1),
 		},
@@ -2248,10 +1369,10 @@ func TestUserBalancerConfigurations(t *testing.T) {
 			option: config.WithBalancer(userBalancers.PreferPrimaryPileWithFallback(
 				userBalancers.RandomChoice(),
 			)),
-			connections: []conn.Conn{
-				userBalancerConnWithPileState(1, endpoint.PileStatePrimary, state.Banned),
-				userBalancerConnWithPileState(2, endpoint.PileStateSynchronized, state.Online),
-				userBalancerConnWithPileState(3, endpoint.PileStateUnknown, state.Online),
+			connections: []*balancerConn{
+				userBalancerConnWithPileState(t, 1, endpoint.PileStatePrimary, true),
+				userBalancerConnWithPileState(t, 2, endpoint.PileStateSynchronized, false),
+				userBalancerConnWithPileState(t, 3, endpoint.PileStateUnknown, false),
 			},
 			allowed: nodeIDSet(2, 3),
 		},
@@ -2275,7 +1396,7 @@ func TestUserBalancerConfigurations(t *testing.T) {
 	}
 }
 
-func userConfiguredBalancer(option config.Option, connections []conn.Conn, selfLocation string) *Balancer {
+func userConfiguredBalancer(option config.Option, connections []*balancerConn, selfLocation string) *Balancer {
 	cfg := config.New(option)
 	balancer := &Balancer{
 		driverConfig: cfg,
@@ -2285,34 +1406,23 @@ func userConfiguredBalancer(option config.Option, connections []conn.Conn, selfL
 		connections,
 		balancer.policy,
 		policy.Info{SelfLocation: selfLocation},
-		nil,
 	))
 
 	return balancer
 }
 
-func userBalancerConn(nodeID uint32, location string, connectionState state.State) conn.Conn {
-	return &mock.Conn{
-		AddrField:     location,
-		LocationField: location,
-		NodeIDField:   nodeID,
-		StateField:    connectionState,
-	}
+func userBalancerConn(t testing.TB, nodeID uint32, location string, banned bool) *balancerConn {
+	return testBalancerConn(t, endpoint.New(location, endpoint.WithLocation(location), endpoint.WithID(nodeID)), banned)
 }
 
 func userBalancerConnWithPileState(
-	nodeID uint32,
-	pileState endpoint.PileState,
-	connectionState state.State,
-) conn.Conn {
-	return &mock.Conn{
-		AddrField:   fmt.Sprintf("node-%d", nodeID),
-		NodeIDField: nodeID,
-		StateField:  connectionState,
-		MetadataField: endpoint.Metadata{
-			BridgePileState: pileState,
-		},
-	}
+	t testing.TB, nodeID uint32, pileState endpoint.PileState, banned bool,
+) *balancerConn {
+	e := endpoint.New(fmt.Sprintf("node-%d", nodeID), endpoint.WithID(nodeID),
+		endpoint.WithMetadata(endpoint.Metadata{BridgePileState: pileState}),
+	)
+
+	return testBalancerConn(t, e, banned)
 }
 
 func nodeIDSet(nodeIDs ...uint32) map[uint32]struct{} {
@@ -2432,8 +1542,9 @@ func benchmarkNextConn(b *testing.B, nodeCount, bannedCount int, balancerOption 
 	})
 	connections := balancer.connections().All()
 	for i := range min(bannedCount, len(connections)) {
-		connections[i].Ban(ctx)
+		connections[i].banned.Store(true)
 	}
+	balancer.connections().elector.Refresh()
 	for range nodeCount {
 		if _, err = balancer.nextConn(ctx); err != nil {
 			b.Fatal(err)
@@ -2450,7 +1561,7 @@ func benchmarkNextConn(b *testing.B, nodeCount, bannedCount int, balancerOption 
 	}
 }
 
-var nextConnBenchmarkSink conn.Conn
+var nextConnBenchmarkSink *balancerConn
 
 type dynamicDiscoveryServer struct {
 	listener   net.Listener
@@ -2566,6 +1677,7 @@ func startDynamicDiscoveryServer(tb testing.TB, nodeIDs []uint32) *dynamicDiscov
 	statsHandler := &serverConnStats{active: &server.activeConns}
 	server.grpcServer = grpc.NewServer(grpc.StatsHandler(statsHandler))
 
+	healthpb.RegisterHealthServer(server.grpcServer, health.NewServer())
 	Ydb_Discovery_V1.RegisterDiscoveryServiceServer(
 		server.grpcServer,
 		&dynamicDiscoveryService{srv: server},
@@ -2654,7 +1766,7 @@ func dialWhoAmI(tb testing.TB, balancer *Balancer, nodeID uint32) {
 	require.NoError(tb, err)
 }
 
-func connByNodeID(balancer *Balancer, nodeID uint32) conn.Conn {
+func connByNodeID(balancer *Balancer, nodeID uint32) *balancerConn {
 	for _, connection := range balancer.connections().All() {
 		if connection.Endpoint().NodeID() == nodeID {
 			return connection
@@ -2674,21 +1786,6 @@ func activeNodeIDs(balancer *Balancer) []uint32 {
 	return ids
 }
 
-func connInQuarantine(balancer *Balancer, nodeID uint32) conn.Conn {
-	if balancerState := balancer.connectionsState.Load(); balancerState != nil {
-		for _, connection := range balancerState.quarantine {
-			if connection.Endpoint().NodeID() == nodeID {
-				return connection
-			}
-		}
-	}
-
-	return nil
-}
-
-// TestBalancerDiscoveryDropClosesGRPC verifies end-to-end that a node removed from
-// ListEndpoints eventually closes its pooled gRPC connection after the quarantine
-// cycle (two discovery rounds after the drop), and Balancer.Close closes the rest.
 func TestBalancerDiscoveryDropClosesGRPC(t *testing.T) {
 	const (
 		node1 uint32 = 1
@@ -2732,39 +1829,26 @@ func TestBalancerDiscoveryDropClosesGRPC(t *testing.T) {
 	require.NotNil(t, node2Conn)
 	require.Equal(t, state.Online, node2Conn.State())
 
-	// Discovery #2: same cluster — quarantine cycle, refs increment.
+	streamCtx, cancel := context.WithTimeout(endpoint.WithNodeID(ctx, node2, endpoint.WithFallback(false)), 5*time.Second)
+	defer cancel()
+	stream, err := healthpb.NewHealthClient(balancer).Watch(streamCtx, &healthpb.HealthCheckRequest{})
+	require.NoError(t, err)
+	_, err = stream.Recv()
+	require.NoError(t, err)
 	require.NoError(t, balancer.clusterDiscoveryAttemptWithDial(ctx))
-	require.ElementsMatch(t, []uint32{node1, node2}, activeNodeIDs(balancer))
-	require.Equal(t, connectivity.Ready, node2Channel.GetState())
-
-	// Discovery #3: node 2 disappears — moved to quarantine, gRPC still alive.
+	require.EqualValues(t, 1, connByNodeID(balancer, node2).inFlight.Load())
 	server.setNodeIDs([]uint32{node1})
 	require.NoError(t, balancer.clusterDiscoveryAttemptWithDial(ctx))
 	require.Equal(t, []uint32{node1}, activeNodeIDs(balancer))
-	require.Equal(t, connectivity.Ready, node2Channel.GetState(), "gRPC must stay ready on first discovery after drop")
-
-	quarantined := connInQuarantine(balancer, node2)
-	require.NotNil(t, quarantined, "dropped node must remain in quarantine")
-	require.Same(t, node2Conn, quarantined)
-
-	// Discovery #4: same cluster — quarantine released, dropped node gRPC must close.
-	require.NoError(t, balancer.clusterDiscoveryAttemptWithDial(ctx))
-	require.Equal(t, []uint32{node1}, activeNodeIDs(balancer))
-
-	require.Eventually(t, func() bool {
-		return node2Channel.GetState() == connectivity.Shutdown && node2Conn.State() == state.Destroyed
-	}, time.Second, 10*time.Millisecond, "node removed from discovery must close gRPC connection")
-
-	// Balancer.Close: release active + quarantine, remaining pooled conns must close.
-	node1Conn := connByNodeID(balancer, node1)
-	require.NotNil(t, node1Conn)
+	require.Equal(t, connectivity.Shutdown, node2Channel.GetState())
+	_, err = stream.Recv()
+	require.Error(t, err)
+	require.NoError(t, streamCtx.Err())
+	_, err = balancer.nextConn(streamCtx)
+	require.ErrorIs(t, err, ErrNoEndpoints)
 	require.Equal(t, connectivity.Ready, node1Channel.GetState())
-
 	require.NoError(t, balancer.Close(ctx))
-
-	require.Eventually(t, func() bool {
-		return node1Channel.GetState() == connectivity.Shutdown && node1Conn.State() == state.Destroyed
-	}, time.Second, 10*time.Millisecond, "balancer close must close remaining active connections")
+	require.Equal(t, connectivity.Shutdown, node1Channel.GetState())
 }
 
 func TestBalancerDiscoveryDropDestroysParkedConnection(t *testing.T) {
@@ -2812,24 +1896,10 @@ func TestBalancerDiscoveryDropDestroysParkedConnection(t *testing.T) {
 	require.Same(t, node2Channel, channels[node2], "the RPC must reuse the idle channel")
 	require.Eventually(t, isParked, time.Second, 10*time.Millisecond)
 
-	// Discovery #2: keep both nodes and establish the quarantine generation.
-	require.NoError(t, balancer.clusterDiscoveryAttemptWithDial(ctx))
-	require.Same(t, node2Conn, connByNodeID(balancer, node2))
-	require.Equal(t, state.Offline, node2Conn.State())
-
-	// Discovery #3: node 2 disappears but remains referenced by quarantine.
 	server.setNodeIDs([]uint32{node1})
 	require.NoError(t, balancer.clusterDiscoveryAttemptWithDial(ctx))
-	require.Same(t, node2Conn, connInQuarantine(balancer, node2))
-	require.Equal(t, state.Offline, node2Conn.State())
-	require.Equal(t, connectivity.Idle, node2Channel.GetState())
-
-	// Discovery #4: release quarantine and destroy the already parked wrapper.
-	require.NoError(t, balancer.clusterDiscoveryAttemptWithDial(ctx))
-	require.Eventually(t, func() bool {
-		return node2Conn.State() == state.Destroyed && node2Channel.GetState() == connectivity.Shutdown
-	}, time.Second, 10*time.Millisecond, "Discovery removal must destroy a parked connection")
-
+	require.Equal(t, connectivity.Shutdown, node2Channel.GetState())
+	require.Equal(t, state.Destroyed, node2Conn.State())
 	require.NoError(t, balancer.Close(ctx))
 }
 
@@ -2906,26 +1976,4 @@ func TestBalancerConnectionTTLParksTransportsAfterNetworkLoss(t *testing.T) {
 	for _, nodeID := range nodeIDs {
 		require.Equal(t, connectivity.Shutdown, channels[nodeID].GetState())
 	}
-}
-
-type clearElectionContext struct {
-	elector *endpointElector
-}
-
-func (*clearElectionContext) Deadline() (time.Time, bool) {
-	return time.Time{}, false
-}
-
-func (*clearElectionContext) Done() <-chan struct{} {
-	return nil
-}
-
-func (c *clearElectionContext) Err() error {
-	c.elector.snapshot.Store(&electionSnapshot{})
-
-	return nil
-}
-
-func (*clearElectionContext) Value(any) any {
-	return nil
 }

@@ -9,6 +9,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/balancers"
 	"github.com/ydb-platform/ydb-go-sdk/v3/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/state"
 	internalDiscovery "github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery"
 	discoveryConfig "github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
@@ -22,8 +23,8 @@ func TestDriverDiscoveryClientCloseReleasesBootstrapRef(t *testing.T) {
 	}()
 
 	e := endpoint.New("bootstrap:2135")
-	bootstrap := pool.Get(e)
-	require.NotNil(t, bootstrap)
+	bootstrap, err := pool.Get(e)
+	require.NoError(t, err)
 
 	client := internalDiscovery.New(ctx, bootstrap, discoveryConfig.New())
 	wrapper := &driverDiscoveryClient{
@@ -33,10 +34,7 @@ func TestDriverDiscoveryClientCloseReleasesBootstrapRef(t *testing.T) {
 	}
 
 	require.NoError(t, wrapper.Close(ctx))
-
-	again := pool.Get(e)
-	require.NotNil(t, again)
-	require.NotSame(t, bootstrap, again)
+	require.Equal(t, state.Destroyed, bootstrap.State())
 }
 
 func TestDriverConnectInitializesDiscoveryClient(t *testing.T) {
