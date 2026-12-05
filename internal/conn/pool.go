@@ -39,6 +39,10 @@ var ErrClosedPool = xerrors.Wrap(fmt.Errorf("pool closed early"))
 // Get returns a wrapper for the endpoint snapshot and takes a reference to its
 // gRPC channel. The channel connects on the first Invoke or NewStream. Call
 // [Pool.Put] when the wrapper is no longer needed.
+//
+// Creating the channel here starts gRPC goroutines before the first RPC.
+// This lets discovery reject invalid configurations and avoids coordinating
+// first use with channel shutdown.
 func (p *Pool) Get(e endpoint.Endpoint) (*Conn, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

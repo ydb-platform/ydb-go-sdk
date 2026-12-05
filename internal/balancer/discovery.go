@@ -120,7 +120,7 @@ func (w *discoveryWorker) waitForDiscovery(fullAt time.Time, hash []byte, failur
 
 func (w *discoveryWorker) run(b *Balancer, interval time.Duration, hash []byte) {
 	failures := 0
-	pollFailed := false
+	var previousFailed, previousFast bool
 	fullAt := w.clock.Now().Add(interval)
 
 	for {
@@ -148,15 +148,18 @@ func (w *discoveryWorker) run(b *Balancer, interval time.Duration, hash []byte) 
 
 		ctx, cancel := context.WithTimeout(parent, timeout)
 		nextHash, err := b.refreshDiscovery(ctx, event, hash)
+		answered := ctx.Err() == nil && len(nextHash) > 0
 		cancel()
 		if len(hash) > 0 {
 			if discoveryCanceled(w.wait, err) {
 				continue
 			}
-			if err != nil && pollFailed {
+			// Replicas can alternate hashes even when the endpoint list is stable.
+			fast := answered && w.clock.Now().Before(w.pollAt)
+			if (err != nil && previousFailed) || (fast && previousFast) {
 				w.delayPoll(interval)
 			}
-			pollFailed = err != nil
+			previousFailed, previousFast = err != nil, fast
 		}
 		hash = nextHash
 		if err != nil {
