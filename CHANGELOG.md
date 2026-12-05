@@ -1,3 +1,7 @@
+* Removed the extra discovery cycle before closing unused endpoint channels. Removing the last reference now interrupts active RPCs immediately
+* Changed pooled channels to use `grpc.NewClient`. Blocking dial options such as `grpc.WithBlock` only apply to the separate discovery dial
+* Changed endpoint bans and load accounting to be local to each balancer. Drivers created with `Driver.With` still share gRPC channels
+* Changed `OnConnStateChange` and `driver.conns` to track open gRPC transports. Endpoint bans are reported separately through `OnConnBan` and `driver.conn.banned`
 * Deprecated `trace.Driver.OnConnDial` and `trace.Driver.OnConnPark`. The driver no longer emits these events
 * Changed `WithConnectionTTL` to use gRPC idle mode so active streams keep their transport open even between messages
 
