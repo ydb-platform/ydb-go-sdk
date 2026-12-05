@@ -26,6 +26,16 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
+func TestDiscoveryEventScope(t *testing.T) {
+	ctx := t.Context()
+	tick := WithEvent(ctx, EventTick)
+	forced := WithEvent(tick, EventForce)
+
+	require.Empty(t, EventType(ctx))
+	require.Equal(t, EventTick, EventType(tick))
+	require.Equal(t, EventForce, EventType(forced))
+}
+
 func TestDiscover(t *testing.T) {
 	t.Run("HappyWay", func(t *testing.T) {
 		ctx := xtest.Context(t)
