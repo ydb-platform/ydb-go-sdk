@@ -96,8 +96,9 @@ Query additionally has **implicit** session pool for server-side session managem
 
 The balancer uses a separate bootstrap channel for initial and periodic `ListEndpoints` calls.
 It applies the policy to fresh metadata, acquires pooled channels, publishes the new snapshot, then releases the previous references.
-A failed update preserves the previous snapshot. Removed nodes leave routing on the first successful update, without quarantine.
-An RPC that already selected a node can race with channel closure.
+If channel creation fails for one candidate, discovery tries the next. If all eligible candidates fail, the update returns an error and preserves the previous snapshot.
+Removed nodes leave routing on the first successful update, without quarantine.
+Removing a node can interrupt an RPC that already selected it.
 
 User-facing presets: `balancers/RandomChoice`, `SingleConn`, `PreferNearestDC`, `PreferNearestDCWithFallBack`.
 
@@ -123,12 +124,13 @@ composed pipeline wins immediately. `balancers.WithNodeID` still bypasses these 
 
 ### RPC selection, load and bans
 
-1. `balancers.WithNodeID` tries the requested unbanned node first, bypassing policy and P2C. If unavailable, it falls back to normal selection. Internal callers can request a strict pin with `endpoint.WithFallback(false)`, which returns `ErrNoEndpoints` when the node is unavailable.
+1. `balancers.WithNodeID` tries the requested unbanned node first, bypassing policy and P2C. If unavailable, it falls back to normal selection. Internal callers can request a strict pin with `endpoint.WithFallback(false)`, which propagates errors when acquiring an extra channel and returns `ErrNoEndpoints` when the node is missing or banned.
 2. `endpointElector` selects the best priority group with unbanned candidates. If all eligible nodes are banned, it uses all eligible banned nodes. An empty set returns `ErrNoEndpoints`.
 3. With multiple candidates, power of two choices (P2C) samples two distinct nodes at random and picks the one with fewer in-flight RPCs. A stream counts until it finishes.
 4. Each balancer tracks its own load and bans. A successful refresh clears bans and preserves load counters for retained endpoints. A ban triggers discovery when the banned share crosses above half of eligible nodes, or on every new ban with a connection limit. `SingleConn` skips bans and periodic discovery.
 
 `WithMaxConnections` limits normal selection. A pin can acquire an extra node from the latest discovery response.
+With the limit enabled, selection and the in-flight increment share the discovery update lock. The RPC runs outside the lock.
 On refresh, a still-advertised node with active RPCs can stay outside the normal selection set until a later refresh finds it idle.
 
 Compatibility tests must keep existing public constructor expressions source-usable and verify persisted

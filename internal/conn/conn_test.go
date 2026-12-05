@@ -512,6 +512,14 @@ func TestConnStreamFinish(t *testing.T) {
 			t.Cleanup(func() { _ = listener.Close() })
 			go func() { _ = server.Serve(listener) }()
 			finished := make(chan struct{})
+			requireActive := func() {
+				t.Helper()
+				select {
+				case <-finished:
+					t.Fatal("stream finished prematurely")
+				default:
+				}
+			}
 			c := newTestAdapter(t, endpoint.New("passthrough:///test"), &trace.Driver{
 				OnConnStreamFinish: func(trace.DriverConnStreamFinishInfo) { close(finished) },
 			}, grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
@@ -521,18 +529,18 @@ func TestConnStreamFinish(t *testing.T) {
 			defer stopStream()
 			stream, err := grpc_testing.NewTestServiceClient(c).FullDuplexCall(streamCtx)
 			require.NoError(t, err)
-			require.Empty(t, finished)
+			requireActive()
 			require.NoError(t, stream.Send(&grpc_testing.StreamingOutputCallRequest{}))
 			_, err = stream.Recv()
 			require.NoError(t, err)
-			require.Empty(t, finished)
+			requireActive()
 			require.NoError(t, stream.CloseSend())
 			select {
 			case <-service.halfClosed:
 			case <-ctx.Done():
 				t.Fatal("server did not observe half-close")
 			}
-			require.Empty(t, finished)
+			requireActive()
 			switch finish {
 			case "Server":
 				close(service.release)

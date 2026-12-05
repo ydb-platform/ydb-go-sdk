@@ -2,6 +2,7 @@ package balancer
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -21,6 +22,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
@@ -41,6 +43,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/mock"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
+	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
 func TestBalancer_discoveryConn(t *testing.T) {
@@ -181,6 +184,78 @@ func TestApplyDiscoveredEndpointsMaxConnections(t *testing.T) {
 	require.Equal(t, []uint32{2, 3}, activeNodeIDs(b), "a banned connection must free its active-set slot")
 }
 
+func TestMaxConnectionsKeepsConnectionSelectedForRPC(t *testing.T) {
+	server := startDynamicDiscoveryServer(t, []uint32{1, 2})
+	first := endpoint.New(server.endpoint(), endpoint.WithID(1), endpoint.WithLocation("local"))
+	second := endpoint.New(server.endpoint(), endpoint.WithID(2), endpoint.WithLocation("remote"))
+	p := userBalancers.WithMaxConnections(
+		userBalancers.PreferLocationsWithFallback(userBalancers.RandomChoice(), "local"), 1,
+	)
+	for _, tt := range []struct {
+		name        string
+		nodeID      uint32
+		afterChoose []endpoint.Endpoint
+	}{
+		{"unary", 1, []endpoint.Endpoint{
+			first.Copy(endpoint.WithLocation("remote")),
+			second.Copy(endpoint.WithLocation("local")),
+		}},
+		{"pinned stream", 2, []endpoint.Endpoint{first, second}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			b := &Balancer{policy: p, random: noShuffleRand{}}
+			var selected *balancerConn
+			cfg := config.New(
+				config.WithGrpcOptions(grpc.WithTransportCredentials(insecure.NewCredentials())),
+				config.WithTrace(trace.Driver{
+					OnBalancerChooseEndpoint: func(
+						trace.DriverBalancerChooseEndpointStartInfo,
+					) func(trace.DriverBalancerChooseEndpointDoneInfo) {
+						return func(info trace.DriverBalancerChooseEndpointDoneInfo) {
+							require.EqualValues(t, tt.nodeID, info.Endpoint.NodeID())
+							require.True(t, b.closeMu.TryLock())
+							b.closeMu.Unlock()
+							selected = connByNodeID(b, tt.nodeID)
+							require.NoError(t, b.applyDiscoveredEndpoints(ctx, tt.afterChoose, ""))
+						}
+					},
+				}),
+			)
+			b.driverConfig = cfg
+			b.pool = conn.NewPool(ctx, cfg)
+			t.Cleanup(func() {
+				require.NoError(t, b.Close(context.WithoutCancel(ctx)))
+				require.NoError(t, b.pool.RemoveRef(context.WithoutCancel(ctx)))
+			})
+			require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{first, second}, ""))
+			require.Equal(t, []uint32{1}, activeNodeIDs(b))
+
+			client := healthpb.NewHealthClient(b)
+			if tt.nodeID == 1 {
+				_, err := client.Check(ctx, &healthpb.HealthCheckRequest{})
+				require.NoError(t, err)
+				require.Zero(t, selected.inFlight.Load())
+			} else {
+				streamCtx, stopStream := context.WithCancel(userBalancers.WithNodeID(ctx, tt.nodeID))
+				defer stopStream()
+				stream, err := client.Watch(streamCtx, &healthpb.HealthCheckRequest{})
+				require.NoError(t, err)
+				_, err = stream.Recv()
+				require.NoError(t, err)
+				require.EqualValues(t, 1, selected.inFlight.Load())
+				stopStream()
+				require.Eventually(t, func() bool {
+					return selected.inFlight.Load() == 0
+				}, time.Second, time.Millisecond)
+			}
+			require.NoError(t, b.applyDiscoveredEndpoints(ctx, tt.afterChoose, ""))
+			require.Equal(t, state.Destroyed, selected.State())
+		})
+	}
+}
+
 func TestMaxConnectionsWithNodeIDSoftLimit(t *testing.T) {
 	ctx := t.Context()
 	balancerPolicy := userBalancers.WithMaxConnections(
@@ -234,6 +309,33 @@ func TestMaxConnectionsWithNodeIDSoftLimit(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint32(2), selected.Endpoint().NodeID())
 	require.Equal(t, state.Destroyed, pinned.State())
+}
+
+func TestWithNodeIDFallbackOnPinAcquisitionError(t *testing.T) {
+	ctx := t.Context()
+	p := userBalancers.WithMaxConnections(
+		userBalancers.PreferLocations(userBalancers.RandomChoice(), "local"), 1,
+	)
+	cfg := config.New(config.WithBalancer(p))
+	pool := conn.NewPool(ctx, cfg)
+	b := &Balancer{driverConfig: cfg, policy: p, pool: pool, random: noShuffleRand{}}
+	t.Cleanup(func() {
+		require.NoError(t, b.Close(ctx))
+		require.NoError(t, pool.RemoveRef(ctx))
+	})
+
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{
+		endpoint.New("127.0.0.1:1", endpoint.WithID(1), endpoint.WithLocation("local")),
+		endpoint.New("dns:///%", endpoint.WithID(2), endpoint.WithLocation("remote")),
+	}, ""))
+
+	selected, err := b.nextConn(endpoint.WithNodeID(ctx, 2, endpoint.WithFallback(false)))
+	require.ErrorContains(t, err, "could not create gRPC channel")
+	require.Nil(t, selected)
+
+	selected, err = b.nextConn(userBalancers.WithNodeID(ctx, 2))
+	require.NoError(t, err)
+	require.EqualValues(t, 1, selected.NodeID())
 }
 
 func TestWithNodeIDCountsRPC(t *testing.T) {
@@ -293,40 +395,19 @@ func TestWithNodeIDCountsRPC(t *testing.T) {
 	require.Zero(t, target.inFlight.Load())
 }
 
-func TestTryAddPinnedConnectionDefensivePaths(t *testing.T) {
-	t.Run("closed balancer", func(t *testing.T) {
-		connection, err := (&Balancer{closed: true}).tryAddPinnedConnection(1)
-		require.Nil(t, connection)
-		require.NoError(t, err)
-	})
-
-	t.Run("missing state", func(t *testing.T) {
-		connection, err := (&Balancer{}).tryAddPinnedConnection(1)
-		require.Nil(t, connection)
-		require.NoError(t, err)
-	})
-
-	t.Run("concurrent pin already added", func(t *testing.T) {
-		existing := userBalancerConn(t, 1, "node", false)
-		b := &Balancer{}
-		b.connectionsState.Store(newConnectionsStateWithPolicy(
-			[]*balancerConn{existing}, policy.Policy{}, policy.Info{},
-		))
-
-		connection, err := b.tryAddPinnedConnection(1)
-		require.Same(t, existing, connection)
-		require.NoError(t, err)
-	})
-
+func TestWithNodeIDUnavailable(t *testing.T) {
 	t.Run("node absent from discovery", func(t *testing.T) {
-		b := &Balancer{}
+		b := &Balancer{
+			driverConfig: config.New(),
+			policy:       policy.WithMaxConnections(policy.Policy{}, 1),
+		}
 		b.connectionsState.Store(newConnectionsStateWithPolicy(
-			nil, policy.Policy{}, policy.Info{},
+			nil, b.policy, policy.Info{},
 		))
 
-		connection, err := b.tryAddPinnedConnection(1)
+		connection, err := b.nextConn(endpoint.WithNodeID(t.Context(), 1, endpoint.WithFallback(false)))
 		require.Nil(t, connection)
-		require.NoError(t, err)
+		require.ErrorIs(t, err, ErrNoEndpoints)
 	})
 
 	t.Run("closed pool", func(t *testing.T) {
@@ -342,7 +423,7 @@ func TestTryAddPinnedConnectionDefensivePaths(t *testing.T) {
 		}
 		b.connectionsState.Store(newConnectionsStateWithPolicy(nil, b.policy, policy.Info{}))
 
-		connection, err := b.nextConn(endpoint.WithNodeID(ctx, 1))
+		connection, err := b.nextConn(endpoint.WithNodeID(ctx, 1, endpoint.WithFallback(false)))
 		require.Nil(t, connection)
 		require.ErrorIs(t, err, conn.ErrClosedPool)
 	})
@@ -390,21 +471,75 @@ func TestApplyDiscoveredEndpointsKeepsFilteredConnectionsUntilDiscoveryDropsThem
 	require.Equal(t, state.Destroyed, selected.State())
 }
 
+func TestApplyDiscoveredEndpointsSkipsFailedChannels(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		limit int
+		want  []uint32
+	}{
+		{name: "Unlimited", want: []uint32{2, 3, 4}},
+		{name: "Limited", limit: 2, want: []uint32{2, 3}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := t.Context()
+			p := userBalancers.WithMaxConnections(
+				userBalancers.PreferLocationsWithFallback(userBalancers.RandomChoice(), "local"), test.limit,
+			)
+			cfg := config.New(config.WithBalancer(p), config.WithGrpcOptions(grpc.WithTransportCredentials(
+				credentials.NewTLS(&tls.Config{ServerName: "expected", MinVersion: tls.VersionTLS12}),
+			)))
+			pool := conn.NewPool(ctx, cfg)
+			b := &Balancer{driverConfig: cfg, policy: p, pool: pool, random: noShuffleRand{}}
+			t.Cleanup(func() {
+				require.NoError(t, b.Close(ctx))
+				require.NoError(t, pool.RemoveRef(ctx))
+			})
+			old := endpoint.New("old:2135", endpoint.WithID(5))
+			require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{old}, ""))
+			oldChannel := connByNodeID(b, 5)
+
+			require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{
+				endpoint.New("bad:2135", endpoint.WithID(1), endpoint.WithLocation("local"),
+					endpoint.WithSslTargetNameOverride("other")),
+				endpoint.New("local:2135", endpoint.WithID(2), endpoint.WithLocation("local")),
+				endpoint.New("remote-1:2135", endpoint.WithID(3)),
+				endpoint.New("remote-2:2135", endpoint.WithID(4)),
+			}, ""))
+			require.Equal(t, test.want, activeNodeIDs(b))
+			require.Equal(t, state.Destroyed, oldChannel.State())
+			selected, err := b.nextConn(ctx)
+			require.NoError(t, err)
+			require.EqualValues(t, 2, selected.NodeID())
+		})
+	}
+}
+
 func TestFailedDiscoveryUpdateKeepsPreviousChannels(t *testing.T) {
 	ctx := t.Context()
 	cfg := config.New()
 	pool := conn.NewPool(ctx, cfg)
 	defer func() { require.NoError(t, pool.RemoveRef(ctx)) }()
-	b := &Balancer{driverConfig: cfg, pool: pool}
-	e := endpoint.New("node:2135", endpoint.WithID(1))
+	p := userBalancers.PreferLocations(userBalancers.RandomChoice(), "local")
+	b := &Balancer{driverConfig: cfg, policy: p, pool: pool}
+	e := endpoint.New("node:2135", endpoint.WithID(1), endpoint.WithLocation("local"))
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e}, ""))
 	previous := b.connections()
-	err := b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e, endpoint.New("invalid%target")}, "")
-	require.Error(t, err)
+	invalid := endpoint.New("dns:///%", endpoint.WithID(2), endpoint.WithLocation("local"))
+	filtered := endpoint.New("filtered:2135", endpoint.WithID(3))
+	filteredConn, err := pool.Get(filtered)
+	require.NoError(t, err)
+
+	err = b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{invalid, filtered}, "")
+	require.ErrorContains(t, err, "could not create gRPC channel")
 	require.Same(t, previous, b.connections())
 	require.NotEqual(t, state.Destroyed, previous.all[0].State())
+	pool.Put(ctx, filteredConn)
+	require.Equal(t, state.Destroyed, filteredConn.State())
 
-	require.NoError(t, b.applyDiscoveredEndpoints(ctx, nil, ""))
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{
+		invalid.Copy(endpoint.WithLocation("remote")),
+	}, ""))
+	require.Empty(t, b.connections().All())
 	require.Equal(t, state.Destroyed, previous.all[0].State())
 }
 
@@ -1802,6 +1937,15 @@ func connByNodeID(balancer *Balancer, nodeID uint32) *balancerConn {
 	}
 
 	return nil
+}
+
+func (b *Balancer) nextConn(ctx context.Context) (*balancerConn, error) {
+	c, err := b.acquireConn(ctx)
+	if err == nil {
+		c.inFlight.Add(-1)
+	}
+
+	return c, err
 }
 
 func activeNodeIDs(balancer *Balancer) []uint32 {
