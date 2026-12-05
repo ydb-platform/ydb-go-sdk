@@ -280,6 +280,9 @@ func TestConnEndpoint(t *testing.T) {
 	require.Equal(t, uint32(123), c.NodeID())
 	require.Same(t, e, c.Endpoint())
 
+	stream := &grpcClientStream{parentConn: c}
+	require.Same(t, e, stream.Endpoint())
+
 	var noConn *Conn
 	require.Equal(t, uint32(0), noConn.NodeID())
 	require.Nil(t, noConn.Endpoint())
