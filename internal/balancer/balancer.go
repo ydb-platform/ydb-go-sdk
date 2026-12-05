@@ -2,6 +2,7 @@ package balancer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/ydb-platform/ydb-go-genproto/Ydb_Discovery_V1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/config"
@@ -23,7 +25,6 @@ import (
 	discoveryConfig "github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/meta"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/repeater"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/stack"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xcontext"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
@@ -64,16 +65,16 @@ func (s *streamWrapper) RecvMsg(m any) error {
 }
 
 type Balancer struct {
-	driverConfig      *config.Config
-	policy            policy.Policy
-	discoveryConfig   *discoveryConfig.Config
-	pool              *conn.Pool
-	discoveryRepeater repeater.Repeater
+	driverConfig    *config.Config
+	policy          policy.Policy
+	discoveryConfig *discoveryConfig.Config
+	pool            *conn.Pool
+	discoveryLoop   *discoveryWorker
 
 	address string
 	cc      atomic.Pointer[grpc.ClientConn]
 
-	discover        func(context.Context, *grpc.ClientConn) (endpoints []endpoint.Endpoint, location string, err error)
+	discover        func(context.Context, *grpc.ClientConn, []byte) (internalDiscovery.Snapshot, error)
 	localDCDetector func(ctx context.Context, endpoints []endpoint.Endpoint) (string, error)
 
 	connectionsState atomic.Pointer[connectionsState]
@@ -84,11 +85,12 @@ type Balancer struct {
 	closed  bool
 }
 
-func (b *Balancer) clusterDiscovery(ctx context.Context) (err error) {
-	return retry.Retry(
-		repeater.WithEvent(ctx, repeater.EventInit),
+func (b *Balancer) clusterDiscovery(ctx context.Context) (hash []byte, err error) {
+	attempt := discoveryAttempt{event: internalDiscovery.EventInit}
+	err = retry.Retry(
+		internalDiscovery.WithEvent(ctx, attempt.event),
 		func(childCtx context.Context) (err error) {
-			if err = b.clusterDiscoveryAttemptWithDial(childCtx); err != nil {
+			if hash, err = b.clusterDiscoveryAttemptWithDial(childCtx, attempt); err != nil {
 				if credentials.IsAccessError(err) {
 					return credentials.AccessError("cluster discovery failed", err,
 						credentials.WithEndpoint(b.driverConfig.Endpoint()),
@@ -110,6 +112,8 @@ func (b *Balancer) clusterDiscovery(ctx context.Context) (err error) {
 		retry.WithTrace(b.driverConfig.TraceRetry()),
 		retry.WithBudget(b.driverConfig.RetryBudget()),
 	)
+
+	return hash, err
 }
 
 // discoveryConn returns connection to database endpoint for discovery call
@@ -168,7 +172,9 @@ func (b *Balancer) tryStoreDiscoveryConn(cc *grpc.ClientConn) error {
 	return nil
 }
 
-func (b *Balancer) clusterDiscoveryAttemptWithDial(ctx context.Context) (finalErr error) {
+func (b *Balancer) clusterDiscoveryAttemptWithDial(
+	ctx context.Context, attempt discoveryAttempt,
+) (_ []byte, finalErr error) {
 	onDone := gtrace.DriverOnBalancerClusterDiscoveryAttempt(
 		b.driverConfig.Trace(), &ctx,
 		stack.FunctionID(
@@ -178,35 +184,76 @@ func (b *Balancer) clusterDiscoveryAttemptWithDial(ctx context.Context) (finalEr
 		b.driverConfig.Database(),
 	)
 	defer func() {
-		onDone(finalErr)
+		onDone(attempt.traceError(ctx, finalErr))
 	}()
 
 	cc, err := b.discoveryConn(ctx)
 	if err != nil {
-		return xerrors.WithStackTrace(err)
+		return nil, xerrors.WithStackTrace(err)
 	}
 
-	if err = b.clusterDiscoveryAttempt(ctx, cc); err != nil {
-		return xerrors.WithStackTrace(err)
-	}
-
-	return nil
+	return b.clusterDiscoveryAttempt(ctx, cc, attempt)
 }
 
-func (b *Balancer) clusterDiscoveryAttempt(ctx context.Context, cc *grpc.ClientConn) error {
-	endpoints, location, err := b.discover(ctx, cc)
+func (b *Balancer) clusterDiscoveryAttempt(
+	ctx context.Context, cc *grpc.ClientConn, attempt discoveryAttempt,
+) (_ []byte, finalErr error) {
+	onDone := gtrace.DriverOnBalancerClusterDiscoveryAttempt(
+		b.driverConfig.Trace(), &ctx,
+		stack.FunctionID(
+			"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer.(*Balancer).clusterDiscoveryAttempt",
+		),
+		b.address,
+		b.driverConfig.Database(),
+	)
+	defer func() {
+		onDone(attempt.traceError(ctx, finalErr))
+	}()
+
+	ctx, traceID, err := meta.TraceID(ctx)
+	if err == nil {
+		ctx, err = b.driverConfig.Meta().DiscoveryContext(ctx)
+	}
 	if err != nil {
-		return xerrors.WithStackTrace(err)
+		return nil, xerrors.WithStackTrace(
+			fmt.Errorf("failed to enrich context with meta, traceID %q: %w", traceID, err),
+		)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, xerrors.WithStackTrace(err)
+	}
+
+	hash := attempt.hash
+	if len(hash) > 0 {
+		b.discoveryLoop.pollAt = b.discoveryConfig.Clock().Now().Add(minPollInterval)
+	}
+	snapshot, err := b.discover(ctx, cc, hash)
+	if err != nil {
+		if len(hash) > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) &&
+			(errors.Is(err, context.DeadlineExceeded) || xerrors.IsTransportError(err, codes.DeadlineExceeded)) {
+			return hash, nil
+		}
+
+		return nil, xerrors.WithStackTrace(fmt.Errorf("failed to discover database %q (address %q, traceID %q): %w",
+			b.driverConfig.Database(), b.driverConfig.Endpoint(), traceID, err,
+		))
 	}
 
 	if b.policy.DetectsNearestDC() {
-		location, err = b.localDCDetector(ctx, endpoints)
+		snapshot.Location, err = b.localDCDetector(ctx, snapshot.Endpoints)
 		if err != nil {
-			return xerrors.WithStackTrace(err)
+			return nil, xerrors.WithStackTrace(err)
 		}
 	}
+	if len(hash) == 0 {
+		b.acknowledgeDiscovery()
+	}
+	if err := b.applyDiscoveredEndpoints(ctx, snapshot.Endpoints, snapshot.Location); err != nil {
+		return nil, xerrors.WithStackTrace(err)
+	}
 
-	return b.applyDiscoveredEndpoints(ctx, endpoints, location)
+	return snapshot.Hash, nil
 }
 
 func (b *Balancer) releaseConnections(ctx context.Context, connections []*balancerConn) {
@@ -303,9 +350,6 @@ func (b *Balancer) Close(ctx context.Context) (err error) {
 
 	oldState := b.connectionsState.Swap(nil)
 
-	discoveryRepeater := b.discoveryRepeater
-	b.discoveryRepeater = nil
-
 	discoveryCC := b.cc.Swap(nil)
 
 	b.closeMu.Unlock()
@@ -318,8 +362,8 @@ func (b *Balancer) Close(ctx context.Context) (err error) {
 		onDone(err)
 	}()
 
-	if discoveryRepeater != nil {
-		discoveryRepeater.Stop()
+	if b.discoveryLoop != nil {
+		b.discoveryLoop.stop()
 	}
 
 	b.releaseConnections(ctx, oldState.All())
@@ -329,39 +373,6 @@ func (b *Balancer) Close(ctx context.Context) (err error) {
 	}
 
 	return nil
-}
-
-func makeDiscoveryFunc(
-	driverConfig *config.Config, discoveryConfig *discoveryConfig.Config,
-) func(ctx context.Context, cc *grpc.ClientConn) (endpoints []endpoint.Endpoint, location string, err error) {
-	return func(ctx context.Context, cc *grpc.ClientConn) (endpoints []endpoint.Endpoint, location string, err error) {
-		ctx, traceID, err := meta.TraceID(ctx)
-		if err != nil {
-			return endpoints, location, xerrors.WithStackTrace(
-				fmt.Errorf("failed to enrich context with meta, traceID %q: %w", traceID, err),
-			)
-		}
-
-		ctx, err = driverConfig.Meta().DiscoveryContext(ctx)
-		if err != nil {
-			return endpoints, location, xerrors.WithStackTrace(
-				fmt.Errorf("failed to enrich context with meta, traceID %q: %w", traceID, err),
-			)
-		}
-
-		endpoints, location, err = internalDiscovery.Discover(ctx,
-			Ydb_Discovery_V1.NewDiscoveryServiceClient(cc), discoveryConfig,
-		)
-		if err != nil {
-			return endpoints, location, xerrors.WithStackTrace(
-				fmt.Errorf("failed to discover database %q (address %q, traceID %q): %w",
-					driverConfig.Database(), driverConfig.Endpoint(), traceID, err,
-				),
-			)
-		}
-
-		return endpoints, location, nil
-	}
 }
 
 func New(ctx context.Context, driverConfig *config.Config, pool *conn.Pool, opts ...discoveryConfig.Option) (
@@ -404,7 +415,9 @@ func New(ctx context.Context, driverConfig *config.Config, pool *conn.Pool, opts
 		b.random = xrand.New(xrand.WithSeed(time.Now().UnixNano()))
 	}
 
-	b.discover = makeDiscoveryFunc(b.driverConfig, b.discoveryConfig)
+	b.discover = func(ctx context.Context, cc *grpc.ClientConn, hash []byte) (internalDiscovery.Snapshot, error) {
+		return internalDiscovery.Discover(ctx, Ydb_Discovery_V1.NewDiscoveryServiceClient(cc), b.discoveryConfig, hash)
+	}
 	if !policy.SingleConnection() && b.discoveryConfig.Interval() <= 0 {
 		return nil, xerrors.WithStackTrace(errPeriodicDiscoveryDisabled)
 	}
@@ -414,14 +427,12 @@ func New(ctx context.Context, driverConfig *config.Config, pool *conn.Pool, opts
 		if err := b.applyDiscoveredEndpoints(ctx, endpoints, ""); err != nil {
 			return nil, err
 		}
-	} else if err := b.clusterDiscovery(ctx); err != nil {
-		return nil, xerrors.WithStackTrace(err)
 	} else {
-		b.discoveryRepeater = repeater.New(xcontext.ValueOnly(ctx),
-			b.discoveryConfig.Interval(), b.clusterDiscoveryAttemptWithDial,
-			repeater.WithName("discovery"),
-			repeater.WithTrace(b.driverConfig.Trace()),
-		)
+		hash, err := b.clusterDiscovery(ctx)
+		if err != nil {
+			return nil, xerrors.WithStackTrace(err)
+		}
+		b.startDiscovery(hash)
 	}
 
 	return b, nil
@@ -502,21 +513,6 @@ func (b *Balancer) wrapCall(ctx context.Context, f func(ctx context.Context, cc 
 
 func (b *Balancer) connections() *connectionsState {
 	return b.connectionsState.Load()
-}
-
-func (b *Balancer) forceDiscovery() {
-	discoveryRepeater := b.currentDiscoveryRepeater()
-
-	if discoveryRepeater != nil {
-		discoveryRepeater.Force()
-	}
-}
-
-func (b *Balancer) currentDiscoveryRepeater() repeater.Repeater {
-	b.closeMu.Lock()
-	defer b.closeMu.Unlock()
-
-	return b.discoveryRepeater
 }
 
 func (b *Balancer) acquireConn(ctx context.Context) (c *balancerConn, err error) {

@@ -7,7 +7,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/repeater"
+	internalDiscovery "github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
@@ -24,22 +24,32 @@ func (fakeEndpoint) LocalDC() bool          { return true }
 func TestDriverInitializeSpan(t *testing.T) {
 	cases := []struct {
 		name      string
-		event     repeater.Event
+		event     string
+		callID    string
 		wantSpans int
 	}{
 		{
-			name:      "init",
-			event:     repeater.EventInit,
+			name:      "init outer: emits ydb.Driver.Initialize",
+			event:     internalDiscovery.EventInit,
+			callID:    outerCallID,
 			wantSpans: 1,
 		},
 		{
-			name:      "periodic tick",
-			event:     repeater.EventTick,
+			name:      "init inner: skipped (only outer is named)",
+			event:     internalDiscovery.EventInit,
+			callID:    innerCallID,
 			wantSpans: 0,
 		},
 		{
-			name:      "force refresh",
-			event:     repeater.EventForce,
+			name:      "periodic tick: skipped (not initial)",
+			event:     internalDiscovery.EventTick,
+			callID:    outerCallID,
+			wantSpans: 0,
+		},
+		{
+			name:      "force refresh: skipped (not initial)",
+			event:     internalDiscovery.EventForce,
+			callID:    outerCallID,
 			wantSpans: 0,
 		},
 	}
@@ -49,7 +59,7 @@ func TestDriverInitializeSpan(t *testing.T) {
 			adapter := &recordingAdapter{}
 			d := driver(adapter)
 
-			ctx := repeater.WithEvent(context.Background(), tc.event)
+			ctx := internalDiscovery.WithEvent(context.Background(), tc.event)
 			done := d.OnBalancerClusterDiscoveryAttempt(
 				trace.DriverBalancerClusterDiscoveryAttemptStartInfo{
 					Context:  &ctx,
