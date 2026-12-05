@@ -186,28 +186,33 @@ func TestApplyDiscoveredEndpointsMaxConnections(t *testing.T) {
 	require.Equal(t, []uint32{2, 3}, activeNodeIDs(b), "a banned connection must free its active-set slot")
 }
 
-func TestMaxConnectionsKeepsConnectionSelectedForRPC(t *testing.T) {
+func TestDiscoveryKeepsConnectionSelectedForRPC(t *testing.T) {
 	server := startDynamicDiscoveryServer(t, []uint32{1, 2})
 	first := endpoint.New(server.endpoint(), endpoint.WithID(1), endpoint.WithLocation("local"))
 	second := endpoint.New(server.endpoint(), endpoint.WithID(2), endpoint.WithLocation("remote"))
-	p := userBalancers.WithMaxConnections(
+	capped := userBalancers.WithMaxConnections(
 		userBalancers.PreferLocationsWithFallback(userBalancers.RandomChoice(), "local"), 1,
 	)
+	strict := userBalancers.PreferLocations(userBalancers.RandomChoice(), "local")
+	swapped := []endpoint.Endpoint{
+		first.Copy(endpoint.WithLocation("remote")),
+		second.Copy(endpoint.WithLocation("local")),
+	}
 	for _, tt := range []struct {
 		name        string
+		policy      policy.Policy
 		nodeID      uint32
 		afterChoose []endpoint.Endpoint
 	}{
-		{"unary", 1, []endpoint.Endpoint{
-			first.Copy(endpoint.WithLocation("remote")),
-			second.Copy(endpoint.WithLocation("local")),
-		}},
-		{"pinned stream", 2, []endpoint.Endpoint{first, second}},
+		{"capped unary", capped, 1, swapped},
+		{"capped pinned stream", capped, 2, []endpoint.Endpoint{first, second}},
+		{"strict unary", strict, 1, swapped},
+		{"strict pinned stream", strict, 2, []endpoint.Endpoint{first, second}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			b := &Balancer{policy: p, random: noShuffleRand{}}
+			b := &Balancer{policy: tt.policy, random: noShuffleRand{}}
 			var selected *balancerConn
 			cfg := config.New(
 				config.WithGrpcOptions(grpc.WithTransportCredentials(insecure.NewCredentials())),
@@ -221,6 +226,10 @@ func TestMaxConnectionsKeepsConnectionSelectedForRPC(t *testing.T) {
 							b.closeMu.Unlock()
 							selected = connByNodeID(b, tt.nodeID)
 							require.NoError(t, b.applyDiscoveredEndpoints(ctx, tt.afterChoose, ""))
+							retained := connByNodeID(b, tt.nodeID)
+							require.NotNil(t, retained)
+							require.True(t, retained.priority.Excluded)
+							require.Same(t, selected.inFlight, retained.inFlight)
 						}
 					},
 				}),
@@ -431,48 +440,6 @@ func TestWithNodeIDUnavailable(t *testing.T) {
 	})
 }
 
-func TestApplyDiscoveredEndpointsKeepsFilteredConnectionsUntilDiscoveryDropsThem(t *testing.T) {
-	ctx := context.Background()
-
-	cfg := config.New()
-	pool := conn.NewPool(ctx, cfg)
-	defer func() { _ = pool.RemoveRef(ctx) }()
-
-	b := &Balancer{
-		driverConfig: cfg,
-		pool:         pool,
-	}
-
-	e1 := endpoint.New("e1.example:2135", endpoint.WithID(1))
-	e2 := endpoint.New("e2.example:2135", endpoint.WithID(2))
-
-	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e1, e2}, ""))
-	require.Len(t, b.connections().All(), 2)
-	require.Equal(t, []policy.EndpointPriority{
-		{Key: e1.Key()},
-		{Key: e2.Key()},
-	}, connectionPriorities(b.connections().All()))
-
-	b.policy = policy.Prefer(
-		policy.Policy{}, "NodeID(1)",
-		func(_ policy.Info, candidate endpoint.Info) bool {
-			return candidate.NodeID() == 1
-		},
-	)
-	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e1, e2}, ""))
-	require.Len(t, b.connections().All(), 2, "selection policy must not change connection ownership")
-	require.Equal(t, []policy.EndpointPriority{
-		{Key: e1.Key()},
-		{Key: e2.Key(), Excluded: true},
-	}, connectionPriorities(b.connections().All()))
-	selected, err := b.nextConn(endpoint.WithNodeID(ctx, 2))
-	require.NoError(t, err)
-	require.Equal(t, e2.Key(), selected.Endpoint().Key())
-
-	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e1}, ""))
-	require.Equal(t, state.Destroyed, selected.State())
-}
-
 func TestApplyDiscoveredEndpointsSkipsFailedChannels(t *testing.T) {
 	for _, test := range []struct {
 		name  string
@@ -531,13 +498,13 @@ func TestFailedDiscoveryUpdateKeepsPreviousChannels(t *testing.T) {
 	p := userBalancers.PreferLocations(userBalancers.RandomChoice(), "local")
 	b := &Balancer{driverConfig: cfg, policy: p, pool: pool}
 	e := endpoint.New("node:2135", endpoint.WithID(1), endpoint.WithLocation("local"))
-	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e}, ""))
-	require.Equal(t, 1, updates)
-	previous := b.connections()
 	invalid := endpoint.New("dns:///%", endpoint.WithID(2), endpoint.WithLocation("local"))
 	filtered := endpoint.New("filtered:2135", endpoint.WithID(3))
-	filteredConn, err := pool.Get(filtered)
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e, filtered}, ""))
+	require.Equal(t, 1, updates)
+	filteredConn, err := b.acquireConn(endpoint.WithNodeID(ctx, 3, endpoint.WithFallback(false)))
 	require.NoError(t, err)
+	previous := b.connections()
 
 	b.discover = func(context.Context, *grpc.ClientConn, []byte) (internalDiscovery.Snapshot, error) {
 		return internalDiscovery.Snapshot{Endpoints: []endpoint.Endpoint{invalid, filtered}, Hash: []byte("rejected")}, nil
@@ -548,15 +515,17 @@ func TestFailedDiscoveryUpdateKeepsPreviousChannels(t *testing.T) {
 	require.Same(t, previous, b.connections())
 	require.Equal(t, 1, updates, "a rejected snapshot must not emit a balancer update")
 	require.NotEqual(t, state.Destroyed, previous.All()[0].State())
-	pool.Put(ctx, filteredConn)
-	require.Equal(t, state.Destroyed, filteredConn.State())
+	require.NotEqual(t, state.Destroyed, filteredConn.State())
+	filteredConn.inFlight.Add(-1)
 
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{
 		invalid.Copy(endpoint.WithLocation("remote")),
+		filtered,
 	}, ""))
 	require.Equal(t, 2, updates)
 	require.Empty(t, b.connections().All())
 	require.Equal(t, state.Destroyed, previous.All()[0].State())
+	require.Equal(t, state.Destroyed, filteredConn.State())
 }
 
 func TestApplyDiscoveredEndpointsClosedPool(t *testing.T) {
@@ -1261,8 +1230,8 @@ func TestPolicyUsesFreshDiscoveryEndpointBeforePoolGet(t *testing.T) {
 
 	first := locationEndpoints("preferred", "fallback")
 	require.NoError(t, balancer.applyDiscoveredEndpoints(ctx, first, ""))
-	reused := balancer.connections().byKey(first[1].Key())
-	require.NotNil(t, reused)
+	reused, err := balancer.nextConn(endpoint.WithNodeID(ctx, 2, endpoint.WithFallback(false)))
+	require.NoError(t, err)
 
 	second := locationEndpoints("fallback", "preferred")
 	require.NoError(t, balancer.applyDiscoveredEndpoints(ctx, second, ""))
