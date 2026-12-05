@@ -99,6 +99,20 @@ func TestAdaptiveDiscovery(t *testing.T) {
 	d.waitCanceled(pollE)
 }
 
+func TestDiscoveryAlternatingHashes(t *testing.T) {
+	const interval = 10 * time.Second
+	d := newDiscoveryTest(t, interval, "A")
+	d.next("A").reply <- discoveryReply{hash: "B", node: 1}
+	d.advance(250 * time.Millisecond)
+	d.next("B").reply <- discoveryReply{hash: "A", node: 1}
+
+	d.advance(interval - 250*time.Millisecond)
+	d.next("").reply <- discoveryReply{hash: "C", node: 2}
+	d.advance(250 * time.Millisecond)
+	d.next("C")
+	require.Equal(t, []uint32{2}, activeNodeIDs(d.balancer))
+}
+
 func TestDiscoveryPollErrorRecovery(t *testing.T) {
 	const interval = 10 * time.Second
 	d := newDiscoveryTest(t, interval, "A")
