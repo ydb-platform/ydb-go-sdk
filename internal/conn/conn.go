@@ -3,10 +3,7 @@ package conn
 import (
 	"context"
 	"fmt"
-	"io"
-	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 	"google.golang.org/grpc"
@@ -26,56 +23,20 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
-var (
-	// errOperationNotReady specified error when operation is not ready
-	errOperationNotReady = xerrors.Wrap(fmt.Errorf("operation is not ready yet"))
+var errOperationNotReady = xerrors.Wrap(fmt.Errorf("operation is not ready yet"))
 
-	// errClosedConnection specified error when connection are closed early
-	errClosedConnection = xerrors.Wrap(fmt.Errorf("connection closed early"))
-)
-
-type Conn interface {
-	grpc.ClientConnInterface
-
-	Endpoint() endpoint.Endpoint
-	State() state.State
-	InFlight() int64
-	Unban(ctx context.Context)
-	Ban(ctx context.Context)
+// Conn adapts a pooled gRPC channel for an endpoint's RPCs.
+type Conn struct {
+	cc       *grpc.ClientConn
+	endpoint endpoint.Endpoint
+	trace    *trace.Driver
 }
 
-type (
-	connConfig interface {
-		Trace() *trace.Driver
-		DialTimeout() time.Duration
-		GrpcDialOptions() []grpc.DialOption
-	}
-	grpcClientConnInterface interface {
-		grpc.ClientConnInterface
-		io.Closer
-
-		GetState() connectivity.State
-	}
-	conn struct {
-		config                  connConfig // ro access
-		grpcConn                grpcClientConnInterface
-		dialMu                  sync.Mutex
-		lifetime                context.Context //nolint:containedctx
-		cancel                  context.CancelFunc
-		endpoint                endpoint.Endpoint // ro access
-		mu                      sync.Mutex
-		state                   state.State
-		transports              int
-		inFlight                atomic.Int64
-		lastClusterAnnouncement atomic.Int64
-	}
-)
-
-func (c *conn) Address() string {
+func (c *Conn) Address() string {
 	return c.endpoint.Address()
 }
 
-func (c *conn) NodeID() uint32 {
+func (c *Conn) NodeID() uint32 {
 	if c != nil {
 		return c.endpoint.NodeID()
 	}
@@ -83,181 +44,23 @@ func (c *conn) NodeID() uint32 {
 	return 0
 }
 
-func (c *conn) Endpoint() endpoint.Endpoint {
+func (c *Conn) Endpoint() endpoint.Endpoint {
 	if c != nil {
-		return c.endpoint.Copy(
-			endpoint.WithLastUpdated(time.Unix(c.lastClusterAnnouncement.Load(), 0)),
-		)
+		return c.endpoint
 	}
 
 	return nil
 }
 
-func SetState(ctx context.Context, c Conn, s state.State) state.State {
-	if cc, ok := c.(*conn); ok {
-		cc.setState(ctx, s)
-	}
-
-	return s
-}
-
-func (c *conn) setState(ctx context.Context, s state.State) bool {
-	return c.updateState(ctx, func() { c.state = s })
-}
-
-func (c *conn) updateState(ctx context.Context, update func()) bool {
-	c.mu.Lock()
-	previous := c.stateLocked()
-	if previous == state.Destroyed {
-		c.mu.Unlock()
-
-		return false
-	}
-	update()
-	next := c.stateLocked()
-	c.mu.Unlock()
-
-	if previous == next {
-		return false
-	}
-
-	gtrace.DriverOnConnStateChange(
-		c.config.Trace(), &ctx,
-		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*conn).updateState"),
-		c.Endpoint(), previous,
-	)(next)
-
-	return true
-}
-
-func (c *conn) Unban(ctx context.Context) {
-	onDone := gtrace.DriverOnConnAllow(
-		c.config.Trace(), &ctx,
-		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*conn).Unban"),
-		c.Endpoint(), c.State(),
-	)
-	c.setState(ctx, state.Offline)
-	onDone(c.State())
-}
-
-func (c *conn) Ban(ctx context.Context) {
-	c.setState(ctx, state.Banned)
-}
-
-func (c *conn) State() state.State {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	return c.stateLocked()
-}
-
-func (c *conn) stateLocked() state.State {
-	if c.state == state.Offline && c.transports > 0 {
+func (c *Conn) State() state.State {
+	switch c.cc.GetState() {
+	case connectivity.Ready:
 		return state.Online
+	case connectivity.Shutdown:
+		return state.Destroyed
+	default:
+		return state.Offline
 	}
-
-	return c.state
-}
-
-func (c *conn) InFlight() int64 {
-	return c.inFlight.Load()
-}
-
-func (c *conn) withLifetime(ctx context.Context) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(c.lifetime, cancel)
-
-	return ctx, func() {
-		stop()
-		cancel()
-	}
-}
-
-func (c *conn) realConn(ctx context.Context) (grpcClientConnInterface, error) {
-	c.dialMu.Lock()
-	defer c.dialMu.Unlock()
-
-	if c.isClosed() {
-		return nil, errClosedConnection
-	}
-	if c.grpcConn != nil {
-		return c.grpcConn, nil
-	}
-
-	ctx, cancel := c.withLifetime(ctx)
-	defer cancel()
-	if timeout := c.config.DialTimeout(); timeout > 0 {
-		var cancelTimeout context.CancelFunc
-		ctx, cancelTimeout = context.WithTimeout(ctx, timeout)
-		defer cancelTimeout()
-	}
-
-	dialOpts := append([]grpc.DialOption{}, c.config.GrpcDialOptions()...)
-	dialOpts = append(dialOpts, grpc.WithStatsHandler(statsHandler{conn: c}))
-
-	if overrideHost := c.endpoint.OverrideHost(); overrideHost != "" {
-		dialOpts = append(dialOpts, grpc.WithAuthority(overrideHost))
-	}
-	dialOpts = append(dialOpts, grpc.WithChainStreamInterceptor(FallbackCodecStreamInterceptor))
-
-	//nolint:staticcheck,nolintlint
-	cc, err := grpc.DialContext(ctx, c.endpoint.Address(), dialOpts...)
-	if err != nil {
-		if xerrors.IsContextError(err) {
-			return nil, err
-		}
-
-		return nil, xerrors.WithStackTrace(
-			xerrors.Retryable(
-				xerrors.Transport(err),
-				xerrors.WithName(
-					stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*conn).realConn").String(),
-				),
-			),
-		)
-	}
-
-	c.grpcConn = cc
-
-	return cc, nil
-}
-
-func (c *conn) isClosed() bool {
-	return c.State() == state.Destroyed
-}
-
-func (c *conn) Close(ctx context.Context) (err error) {
-	if !c.setState(ctx, state.Destroyed) {
-		return nil
-	}
-
-	if c.cancel != nil {
-		c.cancel()
-	}
-
-	onDone := gtrace.DriverOnConnClose(
-		c.config.Trace(), &ctx,
-		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*conn).Close"),
-		c.Endpoint(),
-	)
-	defer func() { onDone(err) }()
-
-	c.dialMu.Lock()
-	cc := c.grpcConn
-	c.dialMu.Unlock()
-	if cc == nil {
-		return nil
-	}
-	err = cc.Close()
-
-	if !UseWrapping(ctx) {
-		return err
-	}
-
-	return xerrors.WithStackTrace(xerrors.Transport(err,
-		xerrors.WithAddress(c.Address()),
-		xerrors.WithNodeID(c.NodeID()),
-	))
 }
 
 func replyWrapper(reply any) (opID string, issues []trace.Issue) {
@@ -375,22 +178,19 @@ func invoke(
 	return opID, issues, nil
 }
 
-func (c *conn) Invoke(
+func (c *Conn) Invoke(
 	ctx context.Context,
 	method string,
 	req any,
 	res any,
 	opts ...grpc.CallOption,
 ) (err error) {
-	c.inFlight.Add(1)
-	defer c.inFlight.Add(-1)
-
 	var (
 		opID   string
 		issues []trace.Issue
 		onDone = gtrace.DriverOnConnInvoke(
-			c.config.Trace(), &ctx,
-			stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*conn).Invoke"),
+			c.trace, &ctx,
+			stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*Conn).Invoke"),
 			c.Endpoint(), trace.Method(method),
 		)
 		md = metadata.MD{}
@@ -400,17 +200,12 @@ func (c *conn) Invoke(
 		onDone(err, issues, opID, c.State(), md)
 	}()
 
-	cc, err := c.realConn(ctx)
-	if err != nil {
-		return xerrors.WithStackTrace(err)
-	}
-
 	opID, issues, err = invoke(
 		ctx,
 		method,
 		req,
 		res,
-		cc,
+		c.cc,
 		c.Address(),
 		c.NodeID(),
 		append(opts, grpc.Trailer(&md))...,
@@ -419,25 +214,16 @@ func (c *conn) Invoke(
 	return err
 }
 
-//nolint:funlen
-func (c *conn) NewStream(
+func (c *Conn) NewStream(
 	ctx context.Context,
 	desc *grpc.StreamDesc,
 	method string,
 	opts ...grpc.CallOption,
 ) (_ grpc.ClientStream, finalErr error) {
-	c.inFlight.Add(1)
-	stopInFlight := sync.OnceFunc(func() { c.inFlight.Add(-1) })
-	defer func() {
-		if finalErr != nil {
-			stopInFlight()
-		}
-	}()
-
 	var (
 		onDone = gtrace.DriverOnConnNewStream(
-			c.config.Trace(), &ctx,
-			stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*conn).NewStream"),
+			c.trace, &ctx,
+			stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*Conn).NewStream"),
 			c.Endpoint(), trace.Method(method),
 		)
 		useWrapping = UseWrapping(ctx)
@@ -446,11 +232,6 @@ func (c *conn) NewStream(
 	defer func() {
 		onDone(finalErr, c.State())
 	}()
-
-	cc, err := c.realConn(ctx)
-	if err != nil {
-		return nil, xerrors.WithStackTrace(err)
-	}
 
 	ctx, traceID, err := meta.TraceID(ctx)
 	if err != nil {
@@ -467,15 +248,8 @@ func (c *conn) NewStream(
 		sentMark:   sentMark,
 	}
 
-	streamCtx, cancel := c.withLifetime(ctx)
-
-	s.stream, err = cc.NewStream(streamCtx, desc, method, append(opts, grpc.OnFinish(func(err error) {
-		cancel()
-		stopInFlight()
-		s.finish(err)
-	}))...)
+	s.stream, err = c.cc.NewStream(ctx, desc, method, append(opts, grpc.OnFinish(s.finish))...)
 	if err != nil {
-		cancel()
 		if !useWrapping {
 			return nil, err
 		}
@@ -502,17 +276,12 @@ func (c *conn) NewStream(
 	return s, nil
 }
 
-func newConn(e endpoint.Endpoint, config connConfig) *conn {
-	c := &conn{endpoint: e, config: config, state: state.Created}
-	c.lifetime, c.cancel = context.WithCancel(context.Background())
-	c.lastClusterAnnouncement.Store(time.Now().Unix())
-
-	return c
-}
-
 var _ stats.Handler = statsHandler{}
 
-type statsHandler struct{ conn *conn }
+type statsHandler struct {
+	endpoint endpoint.Endpoint
+	trace    *trace.Driver
+}
 
 func (statsHandler) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
 	return ctx
@@ -531,18 +300,21 @@ func (statsHandler) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.C
 }
 
 func (h statsHandler) HandleConn(ctx context.Context, event stats.ConnStats) {
-	c := h.conn
-	c.updateState(ctx, func() {
-		switch event.(type) {
-		case *stats.ConnBegin:
-			c.transports++
-		case *stats.ConnEnd:
-			c.transports--
-		}
-		if c.state == state.Created {
-			c.state = state.Offline
-		}
-	})
+	var previous, next state.State
+	switch event.(type) {
+	case *stats.ConnBegin:
+		previous, next = state.Created, state.Online
+	case *stats.ConnEnd:
+		previous, next = state.Online, state.Destroyed
+	default:
+		return
+	}
+
+	gtrace.DriverOnConnStateChange(
+		h.trace, &ctx,
+		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.statsHandler.HandleConn"),
+		h.endpoint, previous,
+	)(next)
 }
 
 type ctxHandleRPCKey struct{}

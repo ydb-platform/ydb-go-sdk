@@ -216,7 +216,9 @@ func WithConnectionString(connectionString string) Option {
 	}
 }
 
-// WithConnectionTTL configures the idle interval after which gRPC connections are parked.
+// WithConnectionTTL sets the idle timeout for pooled gRPC channels.
+// Active RPCs, including streams between messages, keep the channel active.
+// A non-positive value leaves the gRPC setting unchanged (30 minutes by default).
 func WithConnectionTTL(ttl time.Duration) Option {
 	return func(_ context.Context, d *Driver) error {
 		d.options = append(d.options, config.WithConnectionTTL(ttl))

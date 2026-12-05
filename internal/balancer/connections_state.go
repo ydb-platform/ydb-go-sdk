@@ -1,8 +1,8 @@
 package balancer
 
 import (
-	"context"
 	"slices"
+	"sync/atomic"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer/policy"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
@@ -10,35 +10,47 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xrand"
 )
 
+type balancerConn struct {
+	*conn.Conn
+
+	banned   atomic.Bool
+	inFlight *atomic.Int64
+}
+
+func newBalancerConn(cc *conn.Conn, previous *balancerConn) *balancerConn {
+	if previous != nil {
+		return &balancerConn{Conn: cc, inFlight: previous.inFlight}
+	}
+
+	return &balancerConn{Conn: cc, inFlight: new(atomic.Int64)}
+}
+
 type connectionsState struct {
-	connByNodeID map[uint32]conn.Conn
+	connByNodeID map[uint32]*balancerConn
 	elector      *endpointElector
 
-	all        []conn.Conn
-	quarantine []conn.Conn
+	all []*balancerConn
 }
 
 func newConnectionsStateWithPriorities(
-	connections []conn.Conn,
+	connections []*balancerConn,
 	priorities []policy.EndpointPriority,
-	quarantine []conn.Conn,
 	rand xrand.Rand,
 ) *connectionsState {
-	connectionsByKey := make(map[endpoint.Key]conn.Conn, len(connections))
+	connectionsByKey := make(map[endpoint.Key]*balancerConn, len(connections))
 	for _, connection := range connections {
 		connectionsByKey[connection.Endpoint().Key()] = connection
 	}
 	result := &connectionsState{
 		connByNodeID: connsToNodeIDMap(connections),
-		all:          append([]conn.Conn(nil), connections...),
-		quarantine:   quarantine,
+		all:          append([]*balancerConn(nil), connections...),
 	}
 	result.elector = newEndpointElector(priorities, connectionsByKey, rand)
 
 	return result
 }
 
-func (s *connectionsState) All() []conn.Conn {
+func (s *connectionsState) All() []*balancerConn {
 	if s == nil {
 		return nil
 	}
@@ -46,22 +58,27 @@ func (s *connectionsState) All() []conn.Conn {
 	return slices.Clone(s.all)
 }
 
-func (s *connectionsState) preferConnection(ctx context.Context) conn.Conn {
-	if nodeID, hasPreferredEndpoint := endpoint.ContextNodeID(ctx); hasPreferredEndpoint {
-		connection := s.connByNodeID[nodeID]
-		if connection != nil && isConnectionStateUsable(connection.State(), false) {
-			return connection
-		}
+func (s *connectionsState) byKey(key endpoint.Key) *balancerConn {
+	if s == nil {
+		return nil
+	}
+
+	return s.elector.connections[key]
+}
+
+func (s *connectionsState) preferConnection(nodeID uint32) *balancerConn {
+	if connection := s.connByNodeID[nodeID]; connection != nil && !connection.banned.Load() {
+		return connection
 	}
 
 	return nil
 }
 
-func connsToNodeIDMap(connections []conn.Conn) map[uint32]conn.Conn {
+func connsToNodeIDMap(connections []*balancerConn) map[uint32]*balancerConn {
 	if len(connections) == 0 {
 		return nil
 	}
-	nodes := make(map[uint32]conn.Conn, len(connections))
+	nodes := make(map[uint32]*balancerConn, len(connections))
 	for _, connection := range connections {
 		nodes[connection.Endpoint().NodeID()] = connection
 	}
