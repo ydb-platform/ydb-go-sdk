@@ -199,6 +199,26 @@ func TestDiscoveryForceCoalesces(t *testing.T) {
 	require.Equal(t, []uint32{3}, activeNodeIDs(d.balancer))
 }
 
+func TestDiscoveryForceAfterPublication(t *testing.T) {
+	force := make(chan func(), 1)
+	d := newDiscoveryTest(t, time.Minute, "", config.WithTrace(trace.Driver{
+		OnBalancerUpdate: func(trace.DriverBalancerUpdateStartInfo) func(trace.DriverBalancerUpdateDoneInfo) {
+			return func(trace.DriverBalancerUpdateDoneInfo) {
+				select {
+				case f := <-force:
+					f()
+				default:
+				}
+			}
+		},
+	}))
+	force <- d.balancer.forceDiscovery
+	d.balancer.forceDiscovery()
+	d.next("").reply <- discoveryReply{hash: "A", node: 2}
+	d.next("")
+	require.Equal(t, []uint32{2}, activeNodeIDs(d.balancer))
+}
+
 func TestDiscoveryForcePreservesBackoff(t *testing.T) {
 	const interval = 10 * time.Second
 	d := newDiscoveryTest(t, interval, "")
