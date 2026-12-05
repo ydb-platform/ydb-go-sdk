@@ -14,14 +14,9 @@ import (
 type activeEndpointCandidate struct {
 	endpoint endpoint.Endpoint
 	priority policy.EndpointPriority
+	previous *balancerConn
 	sticky   bool
 	usable   bool
-	inFlight bool
-}
-
-type previousEndpointState struct {
-	banned   bool
-	sticky   bool
 	inFlight bool
 }
 
@@ -29,7 +24,7 @@ func (b *Balancer) acquireDiscoveredConnections(
 	previous *connectionsState,
 	endpoints []endpoint.Endpoint,
 	priorities []policy.EndpointPriority,
-) ([]*balancerConn, []policy.EndpointPriority, error) {
+) ([]*balancerConn, error) {
 	limit := b.policy.MaxConnections()
 	candidates := rankActiveEndpoints(previous, endpoints, priorities, limit, b.random)
 	capacity := len(candidates)
@@ -37,7 +32,6 @@ func (b *Balancer) acquireDiscoveredConnections(
 		capacity = min(limit, capacity)
 	}
 	connections := make([]*balancerConn, 0, capacity)
-	selectedPriorities := make([]policy.EndpointPriority, 0, capacity)
 	var activeCount int
 	var activeErr error
 	for _, candidate := range candidates {
@@ -52,7 +46,7 @@ func (b *Balancer) acquireDiscoveredConnections(
 		cc, err := b.pool.Get(candidate.endpoint)
 		if err != nil {
 			if errors.Is(err, conn.ErrClosedPool) {
-				return connections, nil, err
+				return connections, err
 			}
 			if !priority.Excluded && activeErr == nil {
 				activeErr = err
@@ -60,17 +54,16 @@ func (b *Balancer) acquireDiscoveredConnections(
 
 			continue
 		}
-		connections = append(connections, newBalancerConn(cc, previous.byKey(priority.Key)))
-		selectedPriorities = append(selectedPriorities, priority)
+		connections = append(connections, newBalancerConn(cc, priority, candidate.previous))
 		if !priority.Excluded {
 			activeCount++
 		}
 	}
 	if activeCount == 0 && activeErr != nil {
-		return connections, nil, activeErr
+		return connections, activeErr
 	}
 
-	return connections, selectedPriorities, nil
+	return connections, nil
 }
 
 func rankActiveEndpoints(
@@ -79,25 +72,23 @@ func rankActiveEndpoints(
 	priorities []policy.EndpointPriority,
 	limit int, random xrand.Rand,
 ) []activeEndpointCandidate {
-	var previousStates map[endpoint.Key]previousEndpointState
-	if limit > 0 {
-		previousStates = collectPreviousEndpointStates(previous)
-	}
-
 	candidates := make([]activeEndpointCandidate, 0, len(endpoints))
-	for i, candidate := range endpoints {
-		priority := priorities[i]
-		previousState := previousStates[priority.Key]
-		if limit > 0 && priority.Excluded && !previousState.inFlight {
+	for i, e := range endpoints {
+		candidate := activeEndpointCandidate{
+			endpoint: e,
+			priority: priorities[i],
+			previous: previous.byKey(priorities[i].Key),
+			usable:   true,
+		}
+		if old := candidate.previous; limit > 0 && old != nil {
+			candidate.usable = !old.banned.Load()
+			candidate.sticky = !old.priority.Excluded && candidate.usable
+			candidate.inFlight = old.inFlight.Load() > 0
+		}
+		if limit > 0 && candidate.priority.Excluded && !candidate.inFlight {
 			continue
 		}
-		candidates = append(candidates, activeEndpointCandidate{
-			endpoint: candidate,
-			priority: priority,
-			sticky:   previousState.sticky,
-			usable:   !previousState.banned,
-			inFlight: previousState.inFlight,
-		})
+		candidates = append(candidates, candidate)
 	}
 	if limit > 0 {
 		random.Shuffle(len(candidates), func(i, j int) {
@@ -107,25 +98,6 @@ func rankActiveEndpoints(
 	}
 
 	return candidates
-}
-
-func collectPreviousEndpointStates(previous *connectionsState) map[endpoint.Key]previousEndpointState {
-	if previous == nil {
-		return nil
-	}
-	states := make(map[endpoint.Key]previousEndpointState, len(previous.all))
-	for _, priority := range previous.elector.priorities {
-		if connection := previous.byKey(priority.Key); connection != nil {
-			banned := connection.banned.Load()
-			states[priority.Key] = previousEndpointState{
-				banned:   banned,
-				sticky:   !priority.Excluded && !banned,
-				inFlight: connection.inFlight.Load() > 0,
-			}
-		}
-	}
-
-	return states
 }
 
 func compareActiveEndpointCandidates(lhs, rhs activeEndpointCandidate) int {

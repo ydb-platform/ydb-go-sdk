@@ -25,31 +25,21 @@ func TestDriverInitializeSpan(t *testing.T) {
 	cases := []struct {
 		name      string
 		event     string
-		callID    string
 		wantSpans int
 	}{
 		{
-			name:      "init outer: emits ydb.Driver.Initialize",
+			name:      "init",
 			event:     internalDiscovery.EventInit,
-			callID:    outerCallID,
 			wantSpans: 1,
 		},
 		{
-			name:      "init inner: skipped (only outer is named)",
-			event:     internalDiscovery.EventInit,
-			callID:    innerCallID,
-			wantSpans: 0,
-		},
-		{
-			name:      "periodic tick: skipped (not initial)",
+			name:      "periodic tick",
 			event:     internalDiscovery.EventTick,
-			callID:    outerCallID,
 			wantSpans: 0,
 		},
 		{
-			name:      "force refresh: skipped (not initial)",
+			name:      "force refresh",
 			event:     internalDiscovery.EventForce,
-			callID:    outerCallID,
 			wantSpans: 0,
 		},
 	}

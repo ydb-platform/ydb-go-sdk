@@ -127,16 +127,18 @@ func TestDiscoveryPollErrorRecovery(t *testing.T) {
 }
 
 func TestDiscoveryTrace(t *testing.T) {
-	var attempts, wakeups []string
+	var starts, finishes, wakeups []string
 	var failure error
 	starting := make(chan struct{})
 	d := newDiscoveryTest(t, time.Minute, "A", config.WithTrace(trace.Driver{
 		OnBalancerClusterDiscoveryAttempt: func(info trace.DriverBalancerClusterDiscoveryAttemptStartInfo) func(
 			trace.DriverBalancerClusterDiscoveryAttemptDoneInfo,
 		) {
-			attempts = append(attempts, discovery.EventType(*info.Context))
+			event := discovery.EventType(*info.Context)
+			starts = append(starts, event)
 
 			return func(done trace.DriverBalancerClusterDiscoveryAttemptDoneInfo) {
+				finishes = append(finishes, event)
 				failure = errors.Join(failure, done.Error)
 			}
 		},
@@ -164,7 +166,8 @@ func TestDiscoveryTrace(t *testing.T) {
 
 	require.NoError(t, failure)
 	require.Equal(t, []string{"tick", "force"}, wakeups)
-	require.Equal(t, []string{"init", "init", "tick", "tick", "force", "force"}, attempts)
+	require.Equal(t, []string{"init", "tick", "force"}, starts)
+	require.Equal(t, starts, finishes)
 }
 
 func TestDiscoveryForceCoalesces(t *testing.T) {

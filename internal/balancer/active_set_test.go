@@ -44,9 +44,10 @@ func TestSelectActiveEndpointsUsesPriorityBeforeStickiness(t *testing.T) {
 		testBalancerConn(t, endpoints[1], false),
 		testBalancerConn(t, endpoints[3], false),
 	}
+	previous[1].priority.Priority = 1
 
 	selected, selectedPriorities := selectActiveEndpoints(
-		t, newConnectionsStateWithPriorities(previous, priorities, nil),
+		t, makeConnectionsState(previous, nil),
 		endpoints, priorities, 3, noShuffleRand{},
 	)
 
@@ -79,7 +80,7 @@ func TestSelectActiveEndpointsReplacesBannedConnections(t *testing.T) {
 	}
 
 	selected, _ := selectActiveEndpoints(
-		t, newConnectionsStateWithPriorities(previous, priorities, nil),
+		t, makeConnectionsState(previous, nil),
 		endpoints, priorities, 2, noShuffleRand{},
 	)
 
@@ -97,9 +98,10 @@ func TestSelectActiveEndpointsUsesBannedConnectionsAsLastResort(t *testing.T) {
 		testBalancerConn(t, endpoints[0], true),
 		testBalancerConn(t, endpoints[2], false),
 	}
+	previous[1].priority.Priority = 1
 
 	selected, _ := selectActiveEndpoints(
-		t, newConnectionsStateWithPriorities(previous, priorities, nil),
+		t, makeConnectionsState(previous, nil),
 		endpoints, priorities, 3, noShuffleRand{},
 	)
 
@@ -115,7 +117,7 @@ func TestSelectActiveEndpointsExcludesIneligibleEndpoints(t *testing.T) {
 	previous := []*balancerConn{testBalancerConn(t, endpoints[0], false)}
 
 	selected, selectedPriorities := selectActiveEndpoints(
-		t, newConnectionsStateWithPriorities(previous, priorities, nil),
+		t, makeConnectionsState(previous, nil),
 		endpoints, priorities, 3, noShuffleRand{},
 	)
 
@@ -138,8 +140,9 @@ func TestActiveExcludedPinDoesNotConsumeSelectionSlot(t *testing.T) {
 	priorities := activeSetPriorities(endpoints)
 	priorities[1].Excluded = true
 	pinned := testBalancerConn(t, endpoints[1], false)
+	pinned.priority.Excluded = true
 	pinned.inFlight.Add(1)
-	previous := newConnectionsStateWithPriorities([]*balancerConn{pinned}, priorities[1:], nil)
+	previous := makeConnectionsState([]*balancerConn{pinned}, nil)
 
 	for _, random := range []xrand.Rand{noShuffleRand{}, reverseRand{}} {
 		selected, got := selectActiveEndpoints(t, previous, endpoints, priorities, 1, random)
@@ -154,13 +157,10 @@ func TestSelectActiveEndpointsDoesNotTreatPinnedOverflowAsSticky(t *testing.T) {
 		testBalancerConn(t, endpoints[1], false),
 		testBalancerConn(t, endpoints[0], false),
 	}
-	previousPriorities := []policy.EndpointPriority{
-		{Key: endpoints[1].Key()},
-		{Key: endpoints[0].Key(), Excluded: true},
-	}
+	previous[1].priority.Excluded = true
 
 	selected, _ := selectActiveEndpoints(
-		t, newConnectionsStateWithPriorities(previous, previousPriorities, nil),
+		t, makeConnectionsState(previous, nil),
 		endpoints, activeSetPriorities(endpoints), 1, noShuffleRand{},
 	)
 
@@ -186,14 +186,14 @@ func selectActiveEndpoints(
 	pool := conn.NewPool(ctx, config.New())
 	t.Cleanup(func() { require.NoError(t, pool.RemoveRef(ctx)) })
 	b := &Balancer{pool: pool, policy: policy.WithMaxConnections(policy.Policy{}, limit), random: random}
-	connections, selectedPriorities, err := b.acquireDiscoveredConnections(previous, endpoints, priorities)
+	connections, err := b.acquireDiscoveredConnections(previous, endpoints, priorities)
 	require.NoError(t, err)
 	selected := make([]endpoint.Endpoint, 0, len(connections))
 	for _, connection := range connections {
 		selected = append(selected, connection.Endpoint())
 	}
 
-	return selected, selectedPriorities
+	return selected, connectionPriorities(connections)
 }
 
 func activeSetEndpoints(nodeIDs ...uint32) []endpoint.Endpoint {

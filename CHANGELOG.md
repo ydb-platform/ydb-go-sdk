@@ -1,4 +1,5 @@
 * Added automatic long polling for endpoint discovery when supported by the server
+* Changed `OnBalancerUpdate` to start after the balancer publishes a snapshot. Rejected updates no longer change `driver.balancer.endpoints` or increment `driver.balancer.updates`
 * Removed the extra discovery cycle before closing unused endpoint channels. Removing the last reference now interrupts active RPCs immediately
 * Changed pooled channels to use `grpc.NewClient`. Pooled channels ignore blocking dial options such as `grpc.WithBlock`. Discovery and username/password login still honor them
 * Changed endpoint bans and load accounting to be local to each balancer. Drivers created with `Driver.With` still share gRPC channels

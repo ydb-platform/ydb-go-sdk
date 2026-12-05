@@ -8,7 +8,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer/policy"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xrand"
 )
@@ -16,12 +15,8 @@ import (
 func TestEndpointElectorSelectsRandomEndpointFromBestPriority(t *testing.T) {
 	first := electorConnection(t, "first", 1, false)
 	second := electorConnection(t, "second", 2, false)
-	connections := connectionMap(first, second)
 	rand := &electorRand{intValue: 1}
-	elector := newEndpointElector([]policy.EndpointPriority{
-		{Key: first.Endpoint().Key()},
-		{Key: second.Endpoint().Key()},
-	}, connections, rand)
+	elector := makeConnectionsState([]*balancerConn{first, second}, rand)
 
 	selected := elector.Next()
 	require.Same(t, second, selected)
@@ -31,10 +26,9 @@ func TestEndpointElectorUsesBestHealthyPriority(t *testing.T) {
 	first := electorConnection(t, "first", 1, false)
 	second := electorConnection(t, "second", 2, false)
 	second.inFlight.Store(100)
-	elector := newEndpointElector([]policy.EndpointPriority{
-		{Key: first.Endpoint().Key(), Priority: 2},
-		{Key: second.Endpoint().Key(), Priority: 1},
-	}, connectionMap(first, second), &electorRand{})
+	first.priority.Priority = 2
+	second.priority.Priority = 1
+	elector := makeConnectionsState([]*balancerConn{first, second}, &electorRand{})
 
 	selected := elector.Next()
 	require.Same(t, second, selected)
@@ -44,10 +38,8 @@ func TestEndpointElectorPessimizationPromotesNextPriority(t *testing.T) {
 	local := electorConnection(t, "local", 1, false)
 	remote := electorConnection(t, "remote", 2, false)
 	local.inFlight.Store(100)
-	elector := newEndpointElector([]policy.EndpointPriority{
-		{Key: local.Endpoint().Key()},
-		{Key: remote.Endpoint().Key(), Priority: 1},
-	}, connectionMap(local, remote), &electorRand{})
+	remote.priority.Priority = 1
+	elector := makeConnectionsState([]*balancerConn{local, remote}, &electorRand{})
 	selected := elector.Next()
 	require.Same(t, local, selected)
 
@@ -62,10 +54,8 @@ func TestEndpointElectorNeverSelectsExcludedEndpoint(t *testing.T) {
 	preferred := electorConnection(t, "preferred", 1, true)
 	excluded := electorConnection(t, "excluded", 2, false)
 	preferred.inFlight.Store(100)
-	elector := newEndpointElector([]policy.EndpointPriority{
-		{Key: preferred.Endpoint().Key()},
-		{Key: excluded.Endpoint().Key(), Excluded: true},
-	}, connectionMap(preferred, excluded), &electorRand{})
+	excluded.priority.Excluded = true
+	elector := makeConnectionsState([]*balancerConn{preferred, excluded}, &electorRand{})
 
 	selected := elector.Next()
 	require.Same(t, preferred, selected)
@@ -73,9 +63,8 @@ func TestEndpointElectorNeverSelectsExcludedEndpoint(t *testing.T) {
 
 func TestEndpointElectorReturnsEmptyWhenEveryEndpointIsExcluded(t *testing.T) {
 	excluded := electorConnection(t, "excluded", 1, false)
-	elector := newEndpointElector([]policy.EndpointPriority{
-		{Key: excluded.Endpoint().Key(), Excluded: true},
-	}, connectionMap(excluded), &electorRand{})
+	excluded.priority.Excluded = true
+	elector := makeConnectionsState([]*balancerConn{excluded}, &electorRand{})
 
 	selected := elector.Next()
 	require.Nil(t, selected)
@@ -84,10 +73,7 @@ func TestEndpointElectorReturnsEmptyWhenEveryEndpointIsExcluded(t *testing.T) {
 func TestEndpointElectorPessimizeAndLastResort(t *testing.T) {
 	first := electorConnection(t, "first", 1, false)
 	second := electorConnection(t, "second", 2, false)
-	elector := newEndpointElector([]policy.EndpointPriority{
-		{Key: first.Endpoint().Key()},
-		{Key: second.Endpoint().Key()},
-	}, connectionMap(first, second), &electorRand{})
+	elector := makeConnectionsState([]*balancerConn{first, second}, &electorRand{})
 
 	first.banned.Store(true)
 	require.False(t, elector.Refresh(), "exactly 50% banned must not force discovery")
@@ -103,14 +89,8 @@ func TestEndpointElectorPessimizeAndLastResort(t *testing.T) {
 func TestEndpointElectorRefreshRestoresUnbannedConnection(t *testing.T) {
 	preferred := electorConnection(t, "preferred", 1, true)
 	fallback := electorConnection(t, "fallback", 2, false)
-	elector := newEndpointElector(
-		[]policy.EndpointPriority{
-			{Key: preferred.Endpoint().Key()},
-			{Key: fallback.Endpoint().Key(), Priority: 1},
-		},
-		connectionMap(preferred, fallback),
-		&electorRand{},
-	)
+	fallback.priority.Priority = 1
+	elector := makeConnectionsState([]*balancerConn{preferred, fallback}, &electorRand{})
 
 	selected := elector.Next()
 	require.Same(t, fallback, selected)
@@ -121,33 +101,29 @@ func TestEndpointElectorRefreshRestoresUnbannedConnection(t *testing.T) {
 	require.Same(t, preferred, selected)
 }
 
-func TestEndpointElectorSkipsMissingConnections(t *testing.T) {
-	preferred := electorConnection(t, "preferred", 1, false)
+func TestEndpointElectorUsesOneWrapperForDuplicateKeys(t *testing.T) {
+	first := electorConnection(t, "duplicate", 1, false)
+	last := electorConnection(t, "duplicate", 1, false)
+	last.priority.Priority = 2
 	fallback := electorConnection(t, "fallback", 2, false)
-	banned := electorConnection(t, "banned", 4, true)
-	missing := endpoint.New("missing", endpoint.WithID(7))
-	connections := connectionMap(preferred, fallback, banned)
-	priorities := []policy.EndpointPriority{
-		{Key: preferred.Endpoint().Key(), Priority: 1},
-		{Key: fallback.Endpoint().Key(), Priority: 2},
-		{Key: banned.Endpoint().Key()},
-		{Key: missing.Key()},
-	}
-	elector := newEndpointElector(priorities, connections, &electorRand{})
-	elector.Refresh()
+	fallback.priority.Priority = 1
+	elector := makeConnectionsState([]*balancerConn{first, last, fallback}, &electorRand{})
 
-	selected := elector.Next()
-	require.Same(t, preferred, selected)
+	require.Same(t, last, elector.Next())
+
+	last.banned.Store(true)
+	require.True(t, elector.Refresh())
+	require.Same(t, fallback, elector.Next())
 }
 
 func TestEndpointElectorEmpty(t *testing.T) {
-	var zero endpointElector
+	var zero connectionsState
 	selected := zero.Next()
 	require.Nil(t, selected)
-	var nilElector *endpointElector
+	var nilElector *connectionsState
 	require.False(t, nilElector.Refresh())
 
-	empty := newEndpointElector([]policy.EndpointPriority{{}}, nil, nil)
+	empty := makeConnectionsState(nil, nil)
 	selected = empty.Next()
 	require.Nil(t, selected)
 	require.NotNil(t, empty.snapshot.Load())
@@ -156,10 +132,8 @@ func TestEndpointElectorEmpty(t *testing.T) {
 func TestEndpointElectorBannedPriorityDoesNotCollideWithHealthyMaxPriority(t *testing.T) {
 	healthy := electorConnection(t, "healthy", 1, false)
 	banned := electorConnection(t, "banned", 2, true)
-	elector := newEndpointElector([]policy.EndpointPriority{
-		{Key: healthy.Endpoint().Key(), Priority: math.MaxUint64},
-		{Key: banned.Endpoint().Key()},
-	}, connectionMap(healthy, banned), &electorRand{})
+	healthy.priority.Priority = math.MaxUint64
+	elector := makeConnectionsState([]*balancerConn{healthy, banned}, &electorRand{})
 
 	selected := elector.Next()
 	require.Same(t, healthy, selected)
@@ -175,12 +149,10 @@ func TestEndpointElectorForcesDiscoveryOnceAfterMostRecordsAreBanned(t *testing.
 	second := electorConnection(t, "second", 2, false)
 	third := electorConnection(t, "third", 3, false)
 	fallback := electorConnection(t, "fallback", 4, false)
-	elector := newEndpointElector([]policy.EndpointPriority{
-		{Key: first.Endpoint().Key()},
-		{Key: second.Endpoint().Key(), Priority: 1},
-		{Key: third.Endpoint().Key(), Priority: 1},
-		{Key: fallback.Endpoint().Key(), Priority: 1},
-	}, connectionMap(first, second, third, fallback), &electorRand{})
+	second.priority.Priority = 1
+	third.priority.Priority = 1
+	fallback.priority.Priority = 1
+	elector := makeConnectionsState([]*balancerConn{first, second, third, fallback}, &electorRand{})
 
 	first.banned.Store(true)
 	require.False(t, elector.Refresh(), "one unavailable best-bucket endpoint is only 25% of all records")
@@ -203,11 +175,8 @@ func TestEndpointElectorPessimizationThresholdIgnoresExcludedEndpoints(t *testin
 	first := electorConnection(t, "first", 1, false)
 	second := electorConnection(t, "second", 2, false)
 	excluded := electorConnection(t, "excluded", 3, true)
-	elector := newEndpointElector([]policy.EndpointPriority{
-		{Key: first.Endpoint().Key()},
-		{Key: second.Endpoint().Key()},
-		{Key: excluded.Endpoint().Key(), Excluded: true},
-	}, connectionMap(first, second, excluded), &electorRand{})
+	excluded.priority.Excluded = true
+	elector := makeConnectionsState([]*balancerConn{first, second, excluded}, &electorRand{})
 
 	first.banned.Store(true)
 	require.False(t, elector.Refresh(), "exactly half of eligible endpoints are banned")
@@ -234,15 +203,13 @@ func TestEndpointElectorChoosesLessBusyConnection(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			connections := make([]*balancerConn, 3)
-			priorities := make([]policy.EndpointPriority, 3)
 			for i := range connections {
 				c := electorConnection(t, "node", uint32(i+1), false)
 				c.inFlight.Store(test.loads[i])
 				connections[i] = c
-				priorities[i] = policy.EndpointPriority{Key: c.Endpoint().Key()}
 			}
 			rand := &electorDrawsRand{t: t, draws: []int{test.first, test.second}, limits: []int{3, 2}}
-			elector := newEndpointElector(priorities, connectionMap(connections...), rand)
+			elector := makeConnectionsState(connections, rand)
 			selected := elector.Next()
 			require.Same(t, connections[test.want], selected)
 			require.Equal(t, 2, rand.calls)
@@ -254,9 +221,7 @@ func TestEndpointElectorReadsCurrentLoadWithoutRefresh(t *testing.T) {
 	first := electorConnection(t, "first", 1, false)
 	second := electorConnection(t, "second", 2, false)
 	first.inFlight.Store(10)
-	elector := newEndpointElector([]policy.EndpointPriority{
-		{Key: first.Endpoint().Key()}, {Key: second.Endpoint().Key()},
-	}, connectionMap(first, second), &electorRand{})
+	elector := makeConnectionsState([]*balancerConn{first, second}, &electorRand{})
 	selected := elector.Next()
 	require.Same(t, second, selected)
 	first.inFlight.Store(0)
@@ -271,9 +236,7 @@ func TestEndpointElectorConcurrentSelectionsAvoidBusyConnection(t *testing.T) {
 		electorConnection(t, "first", 1, false),
 		electorConnection(t, "second", 2, false),
 	}
-	elector := newEndpointElector([]policy.EndpointPriority{
-		{Key: connections[0].Endpoint().Key()}, {Key: connections[1].Endpoint().Key()},
-	}, connectionMap(connections[0], connections[1]), nil)
+	elector := makeConnectionsState(connections, nil)
 	for busy := range connections {
 		t.Run(strconv.Itoa(busy), func(t *testing.T) {
 			idle := 1 - busy
@@ -320,8 +283,7 @@ func TestEndpointElectorConcurrentSelectionsAvoidBusyConnection(t *testing.T) {
 func TestEndpointElectorSingleCandidateNeedsNoRandomDraw(t *testing.T) {
 	connection := electorConnection(t, "single", 1, false)
 	rand := &electorDrawsRand{t: t}
-	elector := newEndpointElector([]policy.EndpointPriority{{Key: connection.Endpoint().Key()}},
-		connectionMap(connection), rand)
+	elector := makeConnectionsState([]*balancerConn{connection}, rand)
 	selected := elector.Next()
 	require.Same(t, connection, selected)
 }
@@ -365,16 +327,14 @@ func BenchmarkEndpointElector(b *testing.B) {
 				}
 				b.Run(name+"/"+strconv.Itoa(size)+"/"+mode, func(b *testing.B) {
 					connections := make([]*balancerConn, size)
-					priorities := make([]policy.EndpointPriority, size)
 					for i := range connections {
 						c := electorConnection(b, "node", uint32(i+1), false)
 						if skewed {
 							c.inFlight.Store(int64(i % 8))
 						}
 						connections[i] = c
-						priorities[i] = policy.EndpointPriority{Key: c.Endpoint().Key()}
 					}
-					elector := newEndpointElector(priorities, connectionMap(connections...), xrand.New(xrand.WithLock()))
+					elector := makeConnectionsState(connections, xrand.New(xrand.WithLock()))
 					b.ReportAllocs()
 					b.ResetTimer()
 					if parallel {
@@ -418,15 +378,6 @@ func (r *electorDrawsRand) Int(maximum int) int {
 
 func electorConnection(t testing.TB, address string, nodeID uint32, banned bool) *balancerConn {
 	return testBalancerConn(t, endpoint.New(address, endpoint.WithID(nodeID)), banned)
-}
-
-func connectionMap(connections ...*balancerConn) map[endpoint.Key]*balancerConn {
-	result := make(map[endpoint.Key]*balancerConn, len(connections))
-	for _, connection := range connections {
-		result[connection.Endpoint().Key()] = connection
-	}
-
-	return result
 }
 
 type electorRand struct {

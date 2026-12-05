@@ -98,8 +98,9 @@ func TestBalancer_discoveryConn(t *testing.T) {
 		),
 	}
 
-	_, err := balancer.discoveryConn(ctx)
+	cc, err := balancer.discoveryConn(ctx)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = cc.Close() })
 }
 
 func TestApplyDiscoveredEndpoints(t *testing.T) {
@@ -372,7 +373,7 @@ func TestWithNodeIDCountsRPC(t *testing.T) {
 		endpoint.New("127.0.0.1:2", endpoint.WithID(2), endpoint.WithLocation("local")),
 		endpoint.New("127.0.0.1:3", endpoint.WithID(3), endpoint.WithLocation("remote")),
 	}, ""))
-	b.connections().elector.rand = &electorDrawsRand{t: t}
+	b.connections().rand = &electorDrawsRand{t: t}
 	pinnedCtx := userBalancers.WithNodeID(conn.WithoutWrapping(ctx), 3)
 	target, err := b.nextConn(pinnedCtx)
 	require.NoError(t, err)
@@ -385,7 +386,7 @@ func TestWithNodeIDCountsRPC(t *testing.T) {
 		t.Fatal("pinned RPC did not enter transport")
 	}
 	require.EqualValues(t, 1, target.inFlight.Load())
-	candidates := b.connections().elector.snapshot.Load().connections
+	candidates := b.connections().snapshot.Load().connections
 	require.Len(t, candidates, 2)
 	for _, candidate := range candidates {
 		require.NotEqualValues(t, 3, candidate.Endpoint().NodeID())
@@ -450,7 +451,7 @@ func TestApplyDiscoveredEndpointsKeepsFilteredConnectionsUntilDiscoveryDropsThem
 	require.Equal(t, []policy.EndpointPriority{
 		{Key: e1.Key()},
 		{Key: e2.Key()},
-	}, b.connections().elector.priorities)
+	}, connectionPriorities(b.connections().All()))
 
 	b.policy = policy.Prefer(
 		policy.Policy{}, "NodeID(1)",
@@ -463,7 +464,7 @@ func TestApplyDiscoveredEndpointsKeepsFilteredConnectionsUntilDiscoveryDropsThem
 	require.Equal(t, []policy.EndpointPriority{
 		{Key: e1.Key()},
 		{Key: e2.Key(), Excluded: true},
-	}, b.connections().elector.priorities)
+	}, connectionPriorities(b.connections().All()))
 	selected, err := b.nextConn(endpoint.WithNodeID(ctx, 2))
 	require.NoError(t, err)
 	require.Equal(t, e2.Key(), selected.Endpoint().Key())
@@ -517,31 +518,45 @@ func TestApplyDiscoveredEndpointsSkipsFailedChannels(t *testing.T) {
 
 func TestFailedDiscoveryUpdateKeepsPreviousChannels(t *testing.T) {
 	ctx := t.Context()
-	cfg := config.New()
+	updates := 0
+	cfg := config.New(config.WithTrace(trace.Driver{
+		OnBalancerUpdate: func(trace.DriverBalancerUpdateStartInfo) func(trace.DriverBalancerUpdateDoneInfo) {
+			updates++
+
+			return nil
+		},
+	}))
 	pool := conn.NewPool(ctx, cfg)
 	defer func() { require.NoError(t, pool.RemoveRef(ctx)) }()
 	p := userBalancers.PreferLocations(userBalancers.RandomChoice(), "local")
 	b := &Balancer{driverConfig: cfg, policy: p, pool: pool}
 	e := endpoint.New("node:2135", endpoint.WithID(1), endpoint.WithLocation("local"))
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e}, ""))
+	require.Equal(t, 1, updates)
 	previous := b.connections()
 	invalid := endpoint.New("dns:///%", endpoint.WithID(2), endpoint.WithLocation("local"))
 	filtered := endpoint.New("filtered:2135", endpoint.WithID(3))
 	filteredConn, err := pool.Get(filtered)
 	require.NoError(t, err)
 
-	err = b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{invalid, filtered}, "")
+	b.discover = func(context.Context, *grpc.ClientConn, []byte) (internalDiscovery.Snapshot, error) {
+		return internalDiscovery.Snapshot{Endpoints: []endpoint.Endpoint{invalid, filtered}, Hash: []byte("rejected")}, nil
+	}
+	hash, err := b.clusterDiscoveryAttempt(ctx, nil, nil)
+	require.Empty(t, hash)
 	require.ErrorContains(t, err, "could not create gRPC channel")
 	require.Same(t, previous, b.connections())
-	require.NotEqual(t, state.Destroyed, previous.all[0].State())
+	require.Equal(t, 1, updates, "a rejected snapshot must not emit a balancer update")
+	require.NotEqual(t, state.Destroyed, previous.All()[0].State())
 	pool.Put(ctx, filteredConn)
 	require.Equal(t, state.Destroyed, filteredConn.State())
 
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{
 		invalid.Copy(endpoint.WithLocation("remote")),
 	}, ""))
+	require.Equal(t, 2, updates)
 	require.Empty(t, b.connections().All())
-	require.Equal(t, state.Destroyed, previous.all[0].State())
+	require.Equal(t, state.Destroyed, previous.All()[0].State())
 }
 
 func TestApplyDiscoveredEndpointsClosedPool(t *testing.T) {
@@ -567,7 +582,7 @@ func TestBalancer_Close(t *testing.T) {
 
 		b := &Balancer{driverConfig: cfg, pool: pool}
 		require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{endpoint.New("node:2135")}, ""))
-		cc := b.connections().all[0]
+		cc := b.connections().All()[0]
 		require.NoError(t, b.Close(ctx))
 
 		require.Equal(t, state.Destroyed, cc.State())
@@ -673,11 +688,11 @@ func TestBalancer_Close(t *testing.T) {
 		b := &Balancer{
 			driverConfig: cfg,
 			pool:         pool,
+			cc:           cc,
 		}
 		b.connectionsState.Store(newConnectionsState(nil,
 			nil, policy.Info{},
 		))
-		b.cc.Store(cc)
 
 		require.NoError(t, b.Close(ctx))
 		require.Equal(t, connectivity.Shutdown, cc.GetState())
@@ -721,23 +736,18 @@ func TestBalancer_CloseWhileDiscoveryDialInFlight(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	lis := bufconn.Listen(1024 * 1024)
-	t.Cleanup(func() { _ = lis.Close() })
-
-	srv := grpc.NewServer()
-	t.Cleanup(srv.Stop)
-	go func() { _ = srv.Serve(lis) }()
-
 	dialStarted := make(chan struct{})
-	continueDial := make(chan struct{})
+	dialCanceled := make(chan struct{})
 	cfg := config.New(
 		config.WithEndpoint("test"),
 		config.WithGrpcOptions(
-			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			grpc.WithContextDialer(func(dialCtx context.Context, _ string) (net.Conn, error) {
 				close(dialStarted)
 				select {
-				case <-continueDial:
-					return lis.DialContext(ctx)
+				case <-dialCtx.Done():
+					close(dialCanceled)
+
+					return nil, dialCtx.Err()
 				case <-ctx.Done():
 					return nil, ctx.Err()
 				}
@@ -753,33 +763,29 @@ func TestBalancer_CloseWhileDiscoveryDialInFlight(t *testing.T) {
 		driverConfig: cfg,
 		pool:         pool,
 	}
-	b.connectionsState.Store(newConnectionsState(
-		nil,
-		nil,
-		policy.Info{},
-	))
+	b.startDiscovery(discoveryConfig.New(), nil)
+	t.Cleanup(func() { _ = b.Close(context.WithoutCancel(ctx)) })
+	b.forceDiscovery()
 
-	type discoveryConnResult struct {
-		cc  *grpc.ClientConn
-		err error
+	select {
+	case <-dialStarted:
+	case <-ctx.Done():
+		t.Fatal("discovery dial did not start")
 	}
-	result := make(chan discoveryConnResult, 1)
-	go func() {
-		cc, err := b.discoveryConn(ctx)
-		result <- discoveryConnResult{cc: cc, err: err}
-	}()
 
-	<-dialStarted
-	closeErr := b.Close(ctx)
-	close(continueDial)
-	require.NoError(t, closeErr)
+	closed := make(chan error, 1)
+	go func() { closed <- b.Close(ctx) }()
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("balancer did not close during the discovery dial")
+	}
 
-	res := <-result
-	require.ErrorIs(t, res.err, errBalancerClosed)
-	require.Nil(t, res.cc)
-
-	if leaked := b.cc.Load(); leaked != nil {
-		t.Fatalf("an in-flight discovery dial published a connection in state %s after Balancer.Close", leaked.GetState())
+	select {
+	case <-dialCanceled:
+	case <-ctx.Done():
+		t.Fatal("closing the balancer did not cancel the discovery dial")
 	}
 }
 
@@ -1255,7 +1261,7 @@ func TestPolicyUsesFreshDiscoveryEndpointBeforePoolGet(t *testing.T) {
 
 	first := locationEndpoints("preferred", "fallback")
 	require.NoError(t, balancer.applyDiscoveredEndpoints(ctx, first, ""))
-	reused := balancer.connections().elector.connections[first[1].Key()]
+	reused := balancer.connections().byKey(first[1].Key())
 	require.NotNil(t, reused)
 
 	second := locationEndpoints("fallback", "preferred")
@@ -1330,7 +1336,7 @@ func (c lateCredentials) Token(context.Context) (string, error) {
 }
 
 func TestNextConnReturnsNoEndpointsWhenElectionSnapshotIsEmpty(t *testing.T) {
-	connections := newConnectionsStateWithPriorities(nil, nil, nil)
+	connections := makeConnectionsState(nil, nil)
 	balancer := &Balancer{driverConfig: config.New()}
 	balancer.connectionsState.Store(connections)
 
@@ -1564,7 +1570,7 @@ func TestUserBalancerConfigurations(t *testing.T) {
 
 			for index := range len(test.allowed) {
 				rand := userAPITestRand{index: index}
-				balancer.connectionsState.Load().elector.rand = rand
+				balancer.connectionsState.Load().rand = rand
 				selected, err := balancer.nextConn(t.Context())
 				require.NoError(t, err)
 				selectedNodeIDs[selected.Endpoint().NodeID()] = struct{}{}
@@ -1723,7 +1729,7 @@ func benchmarkNextConn(b *testing.B, nodeCount, bannedCount int, balancerOption 
 	for i := range min(bannedCount, len(connections)) {
 		connections[i].banned.Store(true)
 	}
-	balancer.connections().elector.Refresh()
+	balancer.connections().Refresh()
 	for range nodeCount {
 		if _, err = balancer.nextConn(ctx); err != nil {
 			b.Fatal(err)
@@ -2001,6 +2007,7 @@ func TestBalancerDiscoveryDropClosesGRPC(t *testing.T) {
 
 	balancer, err := New(ctx, cfg, pool, discoveryConfig.WithInterval(0))
 	require.NoError(t, err)
+	defer func() { _ = balancer.Close(ctx) }()
 
 	require.ElementsMatch(t, []uint32{node1, node2}, activeNodeIDs(balancer))
 
@@ -2023,14 +2030,18 @@ func TestBalancerDiscoveryDropClosesGRPC(t *testing.T) {
 	require.NoError(t, err)
 	_, err = stream.Recv()
 	require.NoError(t, err)
-	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, nil)
-	require.NoError(t, err)
+	previous := balancer.connections()
+	balancer.forceDiscovery()
+	require.Eventually(t, func() bool {
+		return balancer.connections() != previous
+	}, time.Second, time.Millisecond)
 	require.EqualValues(t, 1, connByNodeID(balancer, node2).inFlight.Load())
 	server.setNodeIDs([]uint32{node1})
-	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, nil)
-	require.NoError(t, err)
+	balancer.forceDiscovery()
+	require.Eventually(t, func() bool {
+		return node2Channel.GetState() == connectivity.Shutdown
+	}, time.Second, time.Millisecond)
 	require.Equal(t, []uint32{node1}, activeNodeIDs(balancer))
-	require.Equal(t, connectivity.Shutdown, node2Channel.GetState())
 	_, err = stream.Recv()
 	require.Error(t, err)
 	require.NoError(t, streamCtx.Err())
@@ -2070,6 +2081,7 @@ func TestBalancerDiscoveryDropDestroysParkedConnection(t *testing.T) {
 
 	balancer, err := New(ctx, cfg, pool, discoveryConfig.WithInterval(0))
 	require.NoError(t, err)
+	defer func() { _ = balancer.Close(ctx) }()
 
 	dialWhoAmI(t, balancer, node2)
 	node2Channel := channels[node2]
@@ -2087,10 +2099,11 @@ func TestBalancerDiscoveryDropDestroysParkedConnection(t *testing.T) {
 	require.Eventually(t, isParked, time.Second, 10*time.Millisecond)
 
 	server.setNodeIDs([]uint32{node1})
-	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, nil)
-	require.NoError(t, err)
+	balancer.forceDiscovery()
+	require.Eventually(t, func() bool {
+		return node2Conn.State() == state.Destroyed
+	}, time.Second, time.Millisecond)
 	require.Equal(t, connectivity.Shutdown, node2Channel.GetState())
-	require.Equal(t, state.Destroyed, node2Conn.State())
 	require.NoError(t, balancer.Close(ctx))
 }
 
