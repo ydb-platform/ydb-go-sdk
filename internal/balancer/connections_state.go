@@ -66,14 +66,6 @@ func (s *connectionsState) byKey(key endpoint.Key) *balancerConn {
 	return s.elector.connections[key]
 }
 
-func (s *connectionsState) preferConnection(nodeID uint32) *balancerConn {
-	if connection := s.connByNodeID[nodeID]; connection != nil && !connection.banned.Load() {
-		return connection
-	}
-
-	return nil
-}
-
 func connsToNodeIDMap(connections []*balancerConn) map[uint32]*balancerConn {
 	if len(connections) == 0 {
 		return nil

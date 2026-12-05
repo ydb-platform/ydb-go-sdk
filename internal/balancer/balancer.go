@@ -277,18 +277,9 @@ func (b *Balancer) publishDiscoveredEndpoints(
 	}
 
 	previous = b.connectionsState.Load()
-	selectedEndpoints, selectedPriorities := selectActiveEndpoints(
-		previous, endpoints, priorities, b.policy.MaxConnections(), b.random,
-	)
-
-	next = make([]*balancerConn, 0, len(selectedEndpoints))
-	for _, e := range selectedEndpoints {
-		cc, getErr := b.pool.Get(e)
-		if getErr != nil {
-			return previous, next, xerrors.WithStackTrace(getErr)
-		}
-
-		next = append(next, newBalancerConn(cc, previous.byKey(e.Key())))
+	next, selectedPriorities, err := b.acquireDiscoveredConnections(previous, endpoints, priorities)
+	if err != nil {
+		return previous, next, xerrors.WithStackTrace(err)
 	}
 
 	if b.policy.MaxConnections() > 0 {
@@ -444,7 +435,6 @@ func (b *Balancer) Invoke(
 	opts ...grpc.CallOption,
 ) error {
 	return b.wrapCall(ctx, func(ctx context.Context, cc *balancerConn) error {
-		cc.inFlight.Add(1)
 		defer cc.inFlight.Add(-1)
 
 		return cc.Invoke(ctx, method, args, reply, opts...)
@@ -459,7 +449,6 @@ func (b *Balancer) NewStream(
 ) (grpc.ClientStream, error) {
 	var stream grpc.ClientStream
 	if err := b.wrapCall(ctx, func(ctx context.Context, cc *balancerConn) error {
-		cc.inFlight.Add(1)
 		finish := sync.OnceFunc(func() { cc.inFlight.Add(-1) })
 		inner, err := cc.NewStream(ctx, desc, method, append(opts, grpc.OnFinish(func(error) {
 			finish()
@@ -490,7 +479,7 @@ func (b *Balancer) banOnError(ctx context.Context, cc *balancerConn, err error) 
 }
 
 func (b *Balancer) wrapCall(ctx context.Context, f func(ctx context.Context, cc *balancerConn) error) error {
-	cc, err := b.nextConn(ctx)
+	cc, err := b.acquireConn(ctx)
 	if err != nil {
 		return xerrors.WithStackTrace(err)
 	}
@@ -530,10 +519,10 @@ func (b *Balancer) currentDiscoveryRepeater() repeater.Repeater {
 	return b.discoveryRepeater
 }
 
-func (b *Balancer) nextConn(ctx context.Context) (c *balancerConn, err error) {
+func (b *Balancer) acquireConn(ctx context.Context) (c *balancerConn, err error) {
 	onDone := gtrace.DriverOnBalancerChooseEndpoint(
 		b.driverConfig.Trace(), &ctx,
-		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer.(*Balancer).nextConn"),
+		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer.(*Balancer).acquireConn"),
 	)
 	defer func() {
 		if err == nil {
@@ -543,7 +532,23 @@ func (b *Balancer) nextConn(ctx context.Context) (c *balancerConn, err error) {
 		}
 	}()
 
-	if err = ctx.Err(); err != nil {
+	// Discovery must see the reservation before deciding which channels to retain.
+	if b.policy.MaxConnections() > 0 {
+		b.closeMu.Lock()
+		defer b.closeMu.Unlock()
+	}
+
+	c, err = b.selectConnection(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c.inFlight.Add(1)
+
+	return c, nil
+}
+
+func (b *Balancer) selectConnection(ctx context.Context) (*balancerConn, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, xerrors.WithStackTrace(err)
 	}
 
@@ -554,44 +559,24 @@ func (b *Balancer) nextConn(ctx context.Context) (c *balancerConn, err error) {
 	}
 
 	if nodeID, ok := endpoint.ContextNodeID(ctx); ok {
-		var handled bool
-		c, handled, err = b.pinnedConnection(ctx, state, nodeID)
-		if handled {
-			return c, err
+		connection, err := b.pinnedConnection(state, nodeID)
+		if connection != nil && !connection.banned.Load() {
+			return connection, nil
+		}
+		if !endpoint.ContextFallback(ctx) {
+			if err != nil {
+				return nil, err
+			}
+
+			return nil, xerrors.WithStackTrace(fmt.Errorf("%w: pinned node %d is not available", ErrNoEndpoints, nodeID))
 		}
 	}
-	c = state.elector.Next()
+	c := state.elector.Next()
 	if c == nil {
 		return nil, xerrors.WithStackTrace(ErrNoEndpoints)
 	}
 
 	return c, nil
-}
-
-func (b *Balancer) pinnedConnection(
-	ctx context.Context,
-	current *connectionsState,
-	nodeID uint32,
-) (connection *balancerConn, handled bool, err error) {
-	if connection := current.preferConnection(nodeID); connection != nil {
-		return connection, true, nil
-	}
-	if b.policy.MaxConnections() > 0 {
-		connection, err := b.tryAddPinnedConnection(nodeID)
-		if err != nil {
-			return nil, true, err
-		}
-		if connection != nil {
-			return connection, true, nil
-		}
-	}
-	if !endpoint.ContextFallback(ctx) {
-		return nil, true, xerrors.WithStackTrace(
-			fmt.Errorf("%w: pinned node %d is not available", ErrNoEndpoints, nodeID),
-		)
-	}
-
-	return nil, false, nil
 }
 
 func (b *Balancer) ban(ctx context.Context, connection *balancerConn, cause error) {
@@ -629,16 +614,9 @@ func (b *Balancer) markBanned(connection *balancerConn) (banned, forceDiscovery 
 }
 
 //nolint:nilnil // A pin can be unavailable without an acquisition error.
-func (b *Balancer) tryAddPinnedConnection(nodeID uint32) (*balancerConn, error) {
-	b.closeMu.Lock()
-	defer b.closeMu.Unlock()
-
-	current := b.connections()
-	if b.closed || current == nil {
-		return nil, nil
-	}
-	if current.connByNodeID[nodeID] != nil {
-		return current.preferConnection(nodeID), nil
+func (b *Balancer) pinnedConnection(current *connectionsState, nodeID uint32) (*balancerConn, error) {
+	if connection := current.connByNodeID[nodeID]; connection != nil || b.policy.MaxConnections() <= 0 {
+		return connection, nil
 	}
 
 	var discovered endpoint.Endpoint
