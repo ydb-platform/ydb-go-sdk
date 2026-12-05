@@ -1,3 +1,10 @@
+* Removed the extra discovery cycle before closing unused endpoint channels. Removing the last reference now interrupts active RPCs immediately
+* Changed pooled channels to use `grpc.NewClient`. Pooled channels ignore blocking dial options such as `grpc.WithBlock`. Discovery and username/password login still honor them
+* Changed endpoint bans and load accounting to be local to each balancer. Drivers created with `Driver.With` still share gRPC channels
+* Changed `OnConnStateChange` and `driver.conns` to track open gRPC transports. Endpoint bans are reported separately through `OnConnBan` and `driver.conn.banned`
+* Deprecated `trace.Driver.OnConnDial` and `trace.Driver.OnConnPark`. The driver no longer emits these events
+* Changed `WithConnectionTTL` to use gRPC idle mode so active streams keep their transport open even between messages
+
 ## v3.158.13
 * Fixed `topic.Client.Create` not sending operation params (sync operation mode, `ydb.WithOperationTimeout` and `ydb.WithOperationCancelAfter` values) in the create topic request
 * Fixed `sugar.Result`, which dropped non-EOF errors of `NextResultSet` and `NextRow` and always returned `nil` from `Err()`, so a failed read looked like a normal end of rows
