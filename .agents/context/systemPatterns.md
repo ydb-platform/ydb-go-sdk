@@ -129,8 +129,8 @@ composed pipeline wins immediately. `balancers.WithNodeID` still bypasses these 
 3. With multiple candidates, power of two choices (P2C) samples two distinct nodes at random and picks the one with fewer in-flight RPCs. A stream counts until it finishes.
 4. Each balancer tracks its own load and bans. A successful refresh clears bans and preserves load counters for retained endpoints. A ban triggers discovery when the banned share crosses above half of eligible nodes, or on every new ban with a connection limit. `SingleConn` skips bans and periodic discovery.
 
-`WithMaxConnections` limits normal selection. A pin can acquire an extra node from the latest discovery response.
-With the limit enabled, selection and the in-flight increment share the discovery update lock. The RPC runs outside the lock.
+A strict preference or `WithMaxConnections` can exclude a node from normal selection. The balancer creates its channel only if a caller pins to it.
+With either policy, selection and the in-flight increment share the discovery update lock. The RPC runs outside the lock.
 On refresh, a still-advertised node with active RPCs can stay outside the normal selection set until a later refresh finds it idle.
 
 Compatibility tests must keep existing public constructor expressions source-usable and verify persisted

@@ -183,6 +183,13 @@ func (p Policy) MaxConnections() int {
 	return p.maxConnections
 }
 
+// LimitsActiveSet reports whether discovery can leave advertised nodes available only by ID.
+func LimitsActiveSet(p Policy) bool {
+	return p.maxConnections > 0 || slices.ContainsFunc(p.preferences, func(pref preference) bool {
+		return !pref.allowFallback
+	})
+}
+
 func (p Policy) String() string {
 	mode := "Priority"
 	if p.singleConnection {

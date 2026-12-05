@@ -19,17 +19,11 @@ func TestSelectActiveEndpointsUnlimited(t *testing.T) {
 		{Key: endpoints[1].Key(), Excluded: true},
 	}
 
-	selected, selectedPriorities := selectActiveEndpoints(
-		t, nil, endpoints, priorities, 0, nil,
-	)
-	require.Equal(t, endpoints, selected)
-	require.Equal(t, priorities, selectedPriorities)
-
-	selected, selectedPriorities = selectActiveEndpoints(
-		t, nil, endpoints, priorities, -1, nil,
-	)
-	require.Equal(t, endpoints, selected)
-	require.Equal(t, priorities, selectedPriorities)
+	for _, limit := range []int{0, -1} {
+		selected, selectedPriorities := selectActiveEndpoints(t, nil, endpoints, priorities, limit, nil)
+		require.Equal(t, endpoints[:1], selected)
+		require.Equal(t, priorities[:1], selectedPriorities)
+	}
 }
 
 func TestSelectActiveEndpointsUsesPriorityBeforeStickiness(t *testing.T) {

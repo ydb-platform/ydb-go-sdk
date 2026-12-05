@@ -80,12 +80,12 @@ func rankActiveEndpoints(
 			previous: previous.byKey(priorities[i].Key),
 			usable:   true,
 		}
-		if old := candidate.previous; limit > 0 && old != nil {
+		if old := candidate.previous; old != nil {
 			candidate.usable = !old.banned.Load()
 			candidate.sticky = !old.priority.Excluded && candidate.usable
 			candidate.inFlight = old.inFlight.Load() > 0
 		}
-		if limit > 0 && candidate.priority.Excluded && !candidate.inFlight {
+		if candidate.priority.Excluded && !candidate.inFlight {
 			continue
 		}
 		candidates = append(candidates, candidate)

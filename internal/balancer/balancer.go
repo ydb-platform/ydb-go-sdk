@@ -297,7 +297,7 @@ func (b *Balancer) publishDiscoveredEndpoints(
 		return previous, next, xerrors.WithStackTrace(err)
 	}
 
-	if b.policy.MaxConnections() > 0 {
+	if policy.LimitsActiveSet(b.policy) {
 		b.lastDiscovered = append(b.lastDiscovered[:0], endpoints...)
 	}
 	b.connectionsState.Store(makeConnectionsState(next, nil))
@@ -496,7 +496,7 @@ func (b *Balancer) acquireConn(ctx context.Context) (c *balancerConn, err error)
 	}()
 
 	// Discovery must see the reservation before deciding which channels to retain.
-	if b.policy.MaxConnections() > 0 {
+	if policy.LimitsActiveSet(b.policy) {
 		b.closeMu.Lock()
 		defer b.closeMu.Unlock()
 	}
@@ -578,7 +578,7 @@ func (b *Balancer) markBanned(connection *balancerConn) (banned, forceDiscovery 
 
 //nolint:nilnil // A pin can be unavailable without an acquisition error.
 func (b *Balancer) pinnedConnection(current *connectionsState, nodeID uint32) (*balancerConn, error) {
-	if connection := current.connByNodeID[nodeID]; connection != nil || b.policy.MaxConnections() <= 0 {
+	if connection := current.connByNodeID[nodeID]; connection != nil || !policy.LimitsActiveSet(b.policy) {
 		return connection, nil
 	}
 
