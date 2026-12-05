@@ -331,17 +331,18 @@ func TestTryAddPinnedConnectionDefensivePaths(t *testing.T) {
 
 	t.Run("closed pool", func(t *testing.T) {
 		ctx := t.Context()
-		pool := conn.NewPool(ctx, config.New())
+		cfg := config.New()
+		pool := conn.NewPool(ctx, cfg)
 		require.NoError(t, pool.RemoveRef(ctx))
 		b := &Balancer{
+			driverConfig:   cfg,
+			policy:         policy.WithMaxConnections(policy.Policy{}, 1),
 			pool:           pool,
 			lastDiscovered: []endpoint.Endpoint{endpoint.New("node", endpoint.WithID(1))},
 		}
-		b.connectionsState.Store(newConnectionsStateWithPolicy(
-			nil, policy.Policy{}, policy.Info{},
-		))
+		b.connectionsState.Store(newConnectionsStateWithPolicy(nil, b.policy, policy.Info{}))
 
-		connection, err := b.tryAddPinnedConnection(1)
+		connection, err := b.nextConn(endpoint.WithNodeID(ctx, 1))
 		require.Nil(t, connection)
 		require.ErrorIs(t, err, conn.ErrClosedPool)
 	})
@@ -789,6 +790,16 @@ func TestNew(t *testing.T) {
 		require.NotNil(t, b.random)
 		require.NoError(t, b.Close(ctx))
 	})
+	t.Run("single connection rejects invalid target", func(t *testing.T) {
+		ctx := t.Context()
+		cfg := config.New(config.WithEndpoint("invalid%target"), config.WithBalancer(policy.SingleConn()))
+		pool := conn.NewPool(ctx, cfg)
+		defer func() { require.NoError(t, pool.RemoveRef(ctx)) }()
+
+		b, err := New(ctx, cfg, pool)
+		require.ErrorContains(t, err, "invalid%target")
+		require.Nil(t, b)
+	})
 	t.Run("single connection policy skips discovery", func(t *testing.T) {
 		ctx := t.Context()
 		cfg := config.New(
@@ -962,6 +973,23 @@ func TestPessimizationOnOverloaded(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAccessErrorIdentifiesSelectedEndpoint(t *testing.T) {
+	denied := status.Error(codes.PermissionDenied, "denied")
+	b := newRPCBalancer(t, grpc.WithUnaryInterceptor(func(
+		context.Context, string, any, any, *grpc.ClientConn, grpc.UnaryInvoker, ...grpc.CallOption,
+	) error {
+		return denied
+	}))
+	ctx := endpoint.WithNodeID(t.Context(), 2)
+
+	err := b.Invoke(ctx, "/test", nil, nil)
+	require.True(t, xerrors.IsTransportError(err, codes.PermissionDenied))
+	require.ErrorContains(t, err, "node2:2135")
+	require.ErrorContains(t, err, "nodeID:2")
+	require.ErrorContains(t, err, "credentials:")
+	require.Same(t, denied, b.Invoke(conn.WithoutWrapping(ctx), "/test", nil, nil))
 }
 
 func TestBanCallbackSurvivesSuccessfulRPC(t *testing.T) {
