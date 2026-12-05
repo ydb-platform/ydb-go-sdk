@@ -324,7 +324,15 @@ func WithTLSSInsecureSkipVerify() Option {
 // WithGrpcOptions appends custom gRPC dial options to the defaults.
 // Pooled channels use grpc.NewClient, which ignores blocking dial options such as grpc.WithBlock.
 // To wait for a ready transport, use grpc.WaitForReady(true) with an RPC deadline.
-// Use an explicit scheme (for example, custom:///node) for custom resolvers.
+//
+// For resolvers registered only via grpc.WithResolvers, use a URI such as custom:///node.
+// The SDK treats opaque targets such as custom:123 as host:port.
+// Handle transient failures inside the resolver. If Build returns an error,
+// subsequent RPCs on the pooled channel may keep failing until it goes idle.
+//
+// Closing a pooled channel cancels its gRPC streams. Stream interceptors must
+// arrange cancellation for work that waits before calling the streamer or
+// runs on a different channel.
 func WithGrpcOptions(option ...grpc.DialOption) Option {
 	return func(c *Config) {
 		c.grpcOptions = append(c.grpcOptions, option...)

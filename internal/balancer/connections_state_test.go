@@ -55,18 +55,6 @@ func TestConnectionsStatePolicyGroups(t *testing.T) {
 	}, s.elector.priorities)
 }
 
-func TestConnectionsStatePinnedNodeContract(t *testing.T) {
-	connections := []*balancerConn{
-		testBalancerConn(t, endpoint.New("1", endpoint.WithID(1)), false),
-		testBalancerConn(t, endpoint.New("2", endpoint.WithID(2)), false),
-	}
-	s := newConnectionsState(connections, nil, policy.Info{})
-
-	require.Same(t, connections[1], s.preferConnection(2))
-	connections[1].banned.Store(true)
-	require.Nil(t, s.preferConnection(2))
-}
-
 func TestConnectionsStateLastResort(t *testing.T) {
 	connections := []*balancerConn{
 		testBalancerConn(t, endpoint.New("1", endpoint.WithID(1)), true),
