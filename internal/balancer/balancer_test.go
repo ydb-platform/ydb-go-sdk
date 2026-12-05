@@ -1185,7 +1185,7 @@ func TestDiscoveryCredentialsDeadline(t *testing.T) {
 	defer cancel()
 	b := &Balancer{driverConfig: config.New(config.WithCredentials(errorCredentials{err: context.DeadlineExceeded}))}
 
-	hash, err := b.clusterDiscoveryAttempt(ctx, nil, discoveryAttempt{hash: []byte("current")})
+	hash, err := b.clusterDiscoveryAttempt(ctx, nil, []byte("current"))
 
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Empty(t, hash)
@@ -1196,9 +1196,8 @@ func TestDiscoveryCredentialsReturnTokenAfterDeadline(t *testing.T) {
 	defer cancel(nil)
 	ctx := discoveryDeadlineContext{Context: t.Context(), canceled: canceled}
 	b := &Balancer{
-		driverConfig:    config.New(config.WithCredentials(lateCredentials{expire: cancel})),
-		discoveryConfig: discoveryConfig.New(),
-		discoveryLoop:   &discoveryWorker{},
+		driverConfig:  config.New(config.WithCredentials(lateCredentials{expire: cancel})),
+		discoveryLoop: &discoveryWorker{},
 		discover: func(ctx context.Context, _ *grpc.ClientConn, _ []byte) (internalDiscovery.Snapshot, error) {
 			t.Error("discovery RPC started after credential lookup expired")
 
@@ -1206,7 +1205,7 @@ func TestDiscoveryCredentialsReturnTokenAfterDeadline(t *testing.T) {
 		},
 	}
 
-	hash, err := b.clusterDiscoveryAttempt(ctx, nil, discoveryAttempt{hash: []byte("current")})
+	hash, err := b.clusterDiscoveryAttempt(ctx, nil, []byte("current"))
 
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Empty(t, hash)
@@ -1229,7 +1228,7 @@ func TestClusterDiscoveryAttemptReturnsLocalDCDetectorError(t *testing.T) {
 		},
 	}
 
-	_, err := balancer.clusterDiscoveryAttempt(t.Context(), nil, discoveryAttempt{})
+	_, err := balancer.clusterDiscoveryAttempt(t.Context(), nil, nil)
 
 	require.ErrorIs(t, err, expectedErr)
 }
@@ -1289,7 +1288,7 @@ func TestDiscoveryReuseIPAndHostName(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, balancer.pool.RemoveRef(ctx)) })
 
 	check := func() {
-		_, err := balancer.clusterDiscoveryAttempt(ctx, nil, discoveryAttempt{})
+		_, err := balancer.clusterDiscoveryAttempt(ctx, nil, nil)
 		require.NoError(t, err)
 		selected, err := balancer.nextConn(ctx)
 		require.NoError(t, err)
@@ -2024,11 +2023,11 @@ func TestBalancerDiscoveryDropClosesGRPC(t *testing.T) {
 	require.NoError(t, err)
 	_, err = stream.Recv()
 	require.NoError(t, err)
-	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, discoveryAttempt{})
+	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, nil)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, connByNodeID(balancer, node2).inFlight.Load())
 	server.setNodeIDs([]uint32{node1})
-	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, discoveryAttempt{})
+	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, nil)
 	require.NoError(t, err)
 	require.Equal(t, []uint32{node1}, activeNodeIDs(balancer))
 	require.Equal(t, connectivity.Shutdown, node2Channel.GetState())
@@ -2088,7 +2087,7 @@ func TestBalancerDiscoveryDropDestroysParkedConnection(t *testing.T) {
 	require.Eventually(t, isParked, time.Second, 10*time.Millisecond)
 
 	server.setNodeIDs([]uint32{node1})
-	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, discoveryAttempt{})
+	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, nil)
 	require.NoError(t, err)
 	require.Equal(t, connectivity.Shutdown, node2Channel.GetState())
 	require.Equal(t, state.Destroyed, node2Conn.State())

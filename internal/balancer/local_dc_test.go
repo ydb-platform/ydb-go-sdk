@@ -164,7 +164,7 @@ func TestLocalDCDiscovery(t *testing.T) {
 		},
 	}
 
-	_, err := r.clusterDiscoveryAttempt(ctx, nil, discoveryAttempt{})
+	_, err := r.clusterDiscoveryAttempt(ctx, nil, nil)
 	require.NoError(t, err)
 
 	for range 100 {
