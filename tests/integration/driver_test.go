@@ -637,16 +637,16 @@ func TestPinExcludedDiscoveryEndpoint(t *testing.T) {
 	require.NotEmpty(t, endpoints)
 
 	client := Ydb_Discovery_V1.NewDiscoveryServiceClient(ydb.GRPCConn(db))
-	request := &Ydb_Discovery.WhoAmIRequest{}
-	_, err = client.WhoAmI(ctx, request)
+	request := &Ydb_Discovery.ListEndpointsRequest{Database: db.Name()}
+	_, err = client.ListEndpoints(ctx, request)
 	require.ErrorIs(t, err, balancer.ErrNoEndpoints)
 
 	pinned := balancers.WithNodeID(ctx, endpoints[0].NodeID())
-	response, err := client.WhoAmI(pinned, request)
+	response, err := client.ListEndpoints(pinned, request)
 	require.NoError(t, err)
 	require.Equal(t, Ydb.StatusIds_SUCCESS, response.GetOperation().GetStatus())
 
-	_, err = client.WhoAmI(ctx, request)
+	_, err = client.ListEndpoints(ctx, request)
 	require.ErrorIs(t, err, balancer.ErrNoEndpoints)
 }
 
