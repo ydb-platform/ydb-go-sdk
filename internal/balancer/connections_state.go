@@ -13,49 +13,58 @@ import (
 type balancerConn struct {
 	*conn.Conn
 
+	priority policy.EndpointPriority
 	banned   atomic.Bool
 	inFlight *atomic.Int64
 }
 
-func newBalancerConn(cc *conn.Conn, previous *balancerConn) *balancerConn {
+func newBalancerConn(cc *conn.Conn, priority policy.EndpointPriority, previous *balancerConn) *balancerConn {
 	if previous != nil {
-		return &balancerConn{Conn: cc, inFlight: previous.inFlight}
+		return &balancerConn{Conn: cc, priority: priority, inFlight: previous.inFlight}
 	}
 
-	return &balancerConn{Conn: cc, inFlight: new(atomic.Int64)}
+	return &balancerConn{Conn: cc, priority: priority, inFlight: new(atomic.Int64)}
 }
 
 type connectionsState struct {
+	connections  []*balancerConn
+	connByKey    map[endpoint.Key]*balancerConn
 	connByNodeID map[uint32]*balancerConn
-	elector      *endpointElector
-
-	all []*balancerConn
+	rand         xrand.Rand
+	snapshot     atomic.Pointer[electionSnapshot]
 }
 
-func newConnectionsStateWithPriorities(
-	connections []*balancerConn,
-	priorities []policy.EndpointPriority,
-	rand xrand.Rand,
-) *connectionsState {
-	connectionsByKey := make(map[endpoint.Key]*balancerConn, len(connections))
+func makeConnectionsState(connections []*balancerConn, rand xrand.Rand) *connectionsState {
+	if rand == nil {
+		rand = xrand.New(xrand.WithLock())
+	}
+	s := &connectionsState{
+		connections:  connections,
+		connByKey:    make(map[endpoint.Key]*balancerConn, len(connections)),
+		connByNodeID: make(map[uint32]*balancerConn, len(connections)),
+		rand:         rand,
+	}
 	for _, connection := range connections {
-		connectionsByKey[connection.Endpoint().Key()] = connection
+		key := connection.priority.Key
+		// An excluded duplicate retained for an active RPC must not hide an eligible entry.
+		if old := s.connByKey[key]; old != nil && !old.priority.Excluded && connection.priority.Excluded {
+			connection = old
+		}
+		s.connByKey[key] = connection
+		s.connByNodeID[key.NodeID] = connection
 	}
-	result := &connectionsState{
-		connByNodeID: connsToNodeIDMap(connections),
-		all:          append([]*balancerConn(nil), connections...),
-	}
-	result.elector = newEndpointElector(priorities, connectionsByKey, rand)
+	s.Refresh()
 
-	return result
+	return s
 }
 
+// All returns a read-only view. Appending starts a new snapshot.
 func (s *connectionsState) All() []*balancerConn {
 	if s == nil {
 		return nil
 	}
 
-	return slices.Clone(s.all)
+	return slices.Clip(s.connections)
 }
 
 func (s *connectionsState) byKey(key endpoint.Key) *balancerConn {
@@ -63,17 +72,5 @@ func (s *connectionsState) byKey(key endpoint.Key) *balancerConn {
 		return nil
 	}
 
-	return s.elector.connections[key]
-}
-
-func connsToNodeIDMap(connections []*balancerConn) map[uint32]*balancerConn {
-	if len(connections) == 0 {
-		return nil
-	}
-	nodes := make(map[uint32]*balancerConn, len(connections))
-	for _, connection := range connections {
-		nodes[connection.Endpoint().NodeID()] = connection
-	}
-
-	return nodes
+	return s.connByKey[key]
 }

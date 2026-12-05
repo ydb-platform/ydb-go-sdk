@@ -71,7 +71,7 @@ type Balancer struct {
 	discoveryLoop *discoveryWorker
 
 	address string
-	cc      atomic.Pointer[grpc.ClientConn]
+	cc      *grpc.ClientConn // Only the discovery worker uses the channel between bootstrap and shutdown.
 
 	discover        func(context.Context, *grpc.ClientConn, []byte) (internalDiscovery.Snapshot, error)
 	localDCDetector func(ctx context.Context, endpoints []endpoint.Endpoint) (string, error)
@@ -116,14 +116,13 @@ func (b *Balancer) clusterDiscovery(ctx context.Context) (hash []byte, err error
 
 // discoveryConn returns connection to database endpoint for discovery call
 func (b *Balancer) discoveryConn(ctx context.Context) (*grpc.ClientConn, error) {
-	if cc := b.cc.Load(); cc != nil {
-		if cc.GetState() == connectivity.Ready {
-			return cc, nil
+	if b.cc != nil {
+		if b.cc.GetState() == connectivity.Ready {
+			return b.cc, nil
 		}
 
-		if b.cc.CompareAndSwap(cc, nil) {
-			cc.Close()
-		}
+		_ = b.cc.Close()
+		b.cc = nil
 	}
 
 	if dialTimeout := b.driverConfig.DialTimeout(); dialTimeout > 0 {
@@ -148,26 +147,9 @@ func (b *Balancer) discoveryConn(ctx context.Context) (*grpc.ClientConn, error) 
 		)
 	}
 
-	if err := b.tryStoreDiscoveryConn(cc); err != nil {
-		_ = cc.Close()
-
-		return nil, xerrors.WithStackTrace(err)
-	}
+	b.cc = cc
 
 	return cc, nil
-}
-
-func (b *Balancer) tryStoreDiscoveryConn(cc *grpc.ClientConn) error {
-	b.closeMu.Lock()
-	defer b.closeMu.Unlock()
-
-	if b.closed {
-		return xerrors.WithStackTrace(errBalancerClosed)
-	}
-
-	b.cc.Store(cc)
-
-	return nil
 }
 
 func (b *Balancer) clusterDiscoveryAttemptWithDial(
@@ -195,19 +177,7 @@ func (b *Balancer) clusterDiscoveryAttemptWithDial(
 
 func (b *Balancer) clusterDiscoveryAttempt(
 	ctx context.Context, cc *grpc.ClientConn, hash []byte,
-) (_ []byte, finalErr error) {
-	onDone := gtrace.DriverOnBalancerClusterDiscoveryAttempt(
-		b.driverConfig.Trace(), &ctx,
-		stack.FunctionID(
-			"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer.(*Balancer).clusterDiscoveryAttempt",
-		),
-		b.address,
-		b.driverConfig.Database(),
-	)
-	defer func() {
-		onDone(b.discoveryTraceError(ctx, finalErr))
-	}()
-
+) ([]byte, error) {
 	ctx, traceID, err := meta.TraceID(ctx)
 	if err == nil {
 		ctx, err = b.driverConfig.Meta().DiscoveryContext(ctx)
@@ -264,6 +234,13 @@ func (b *Balancer) applyDiscoveredEndpoints(
 	endpoints []endpoint.Endpoint,
 	selfLocation string,
 ) error {
+	previous, next, err := b.publishDiscoveredEndpoints(endpoints, selfLocation)
+	if err != nil {
+		b.releaseConnections(ctx, next)
+
+		return err
+	}
+
 	onDone := gtrace.DriverOnBalancerUpdate(
 		b.driverConfig.Trace(), &ctx,
 		stack.FunctionID(
@@ -271,31 +248,25 @@ func (b *Balancer) applyDiscoveredEndpoints(
 		b.policy.DetectsNearestDC(),
 		b.driverConfig.Database(),
 	)
-	previous, next, err := b.publishDiscoveredEndpoints(endpoints, selfLocation)
-	var added, dropped []endpoint.Endpoint
-	if err != nil {
-		b.releaseConnections(ctx, next)
-	} else {
-		previousConnections := previous.All()
-		b.releaseConnections(ctx, previousConnections)
-		for _, cc := range next {
-			if old := previous.byKey(cc.Endpoint().Key()); old == nil || !old.banned.Load() {
-				continue
-			}
-			gtrace.DriverOnConnAllow(
-				b.driverConfig.Trace(), &ctx,
-				stack.FunctionID(
-					"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer.(*Balancer).applyDiscoveredEndpoints",
-				),
-				cc.Endpoint(), state.Banned,
-			)(cc.State())
+	previousConnections := previous.All()
+	b.releaseConnections(ctx, previousConnections)
+	for _, cc := range next {
+		if old := previous.byKey(cc.Endpoint().Key()); old == nil || !old.banned.Load() {
+			continue
 		}
-		_, added, dropped = xslices.Diff(
-			xslices.Transform(previousConnections, (*balancerConn).Endpoint),
-			xslices.Transform(next, (*balancerConn).Endpoint),
-			endpoint.Compare,
-		)
+		gtrace.DriverOnConnAllow(
+			b.driverConfig.Trace(), &ctx,
+			stack.FunctionID(
+				"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer.(*Balancer).applyDiscoveredEndpoints",
+			),
+			cc.Endpoint(), state.Banned,
+		)(cc.State())
 	}
+	_, added, dropped := xslices.Diff(
+		xslices.Transform(previousConnections, (*balancerConn).Endpoint),
+		xslices.Transform(next, (*balancerConn).Endpoint),
+		endpoint.Compare,
+	)
 
 	onDone(
 		xslices.Transform(endpoints, func(e endpoint.Endpoint) trace.EndpointInfo { return e }),
@@ -304,7 +275,7 @@ func (b *Balancer) applyDiscoveredEndpoints(
 		selfLocation,
 	)
 
-	return err
+	return nil
 }
 
 func (b *Balancer) publishDiscoveredEndpoints(
@@ -321,7 +292,7 @@ func (b *Balancer) publishDiscoveredEndpoints(
 	}
 
 	previous = b.connectionsState.Load()
-	next, selectedPriorities, err := b.acquireDiscoveredConnections(previous, endpoints, priorities)
+	next, err = b.acquireDiscoveredConnections(previous, endpoints, priorities)
 	if err != nil {
 		return previous, next, xerrors.WithStackTrace(err)
 	}
@@ -329,7 +300,7 @@ func (b *Balancer) publishDiscoveredEndpoints(
 	if b.policy.MaxConnections() > 0 {
 		b.lastDiscovered = append(b.lastDiscovered[:0], endpoints...)
 	}
-	b.connectionsState.Store(newConnectionsStateWithPriorities(next, selectedPriorities, nil))
+	b.connectionsState.Store(makeConnectionsState(next, nil))
 
 	return previous, next, nil
 }
@@ -347,8 +318,6 @@ func (b *Balancer) Close(ctx context.Context) (err error) {
 
 	oldState := b.connectionsState.Swap(nil)
 
-	discoveryCC := b.cc.Swap(nil)
-
 	b.closeMu.Unlock()
 
 	onDone := gtrace.DriverOnBalancerClose(
@@ -365,8 +334,9 @@ func (b *Balancer) Close(ctx context.Context) (err error) {
 
 	b.releaseConnections(ctx, oldState.All())
 
-	if discoveryCC != nil {
-		_ = discoveryCC.Close()
+	if b.cc != nil {
+		_ = b.cc.Close()
+		b.cc = nil
 	}
 
 	return nil
@@ -564,7 +534,7 @@ func (b *Balancer) selectConnection(ctx context.Context) (*balancerConn, error) 
 			return nil, xerrors.WithStackTrace(fmt.Errorf("%w: pinned node %d is not available", ErrNoEndpoints, nodeID))
 		}
 	}
-	c := state.elector.Next()
+	c := state.Next()
 	if c == nil {
 		return nil, xerrors.WithStackTrace(ErrNoEndpoints)
 	}
@@ -603,7 +573,7 @@ func (b *Balancer) markBanned(connection *balancerConn) (banned, forceDiscovery 
 		return false, false
 	}
 
-	return true, current.elector.Refresh() || b.policy.MaxConnections() > 0
+	return true, current.Refresh() || b.policy.MaxConnections() > 0
 }
 
 //nolint:nilnil // A pin can be unavailable without an acquisition error.
@@ -628,17 +598,12 @@ func (b *Balancer) pinnedConnection(current *connectionsState, nodeID uint32) (*
 	if err != nil {
 		return nil, xerrors.WithStackTrace(err)
 	}
-	connection := newBalancerConn(cc, nil)
-
-	connections := append(current.All(), connection)
-	priorities := append([]policy.EndpointPriority(nil), current.elector.priorities...)
-	priorities = append(priorities, policy.EndpointPriority{
+	connection := newBalancerConn(cc, policy.EndpointPriority{
 		Key:      discovered.Key(),
 		Excluded: true,
-	})
-	b.connectionsState.Store(newConnectionsStateWithPriorities(
-		connections, priorities, current.elector.rand,
-	))
+	}, nil)
+	connections := append(current.All(), connection)
+	b.connectionsState.Store(makeConnectionsState(connections, current.rand))
 
 	return connection, nil
 }

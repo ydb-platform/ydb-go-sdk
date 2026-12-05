@@ -52,7 +52,7 @@ Service clients are **lazy**: `d.Table()` calls `d.table.Must()` which runs the 
 Balanced service clients receive the same `*balancerWithMeta` (implements `grpc.ClientConnInterface`):
 
 - `Invoke()` / `NewStream()` inject `meta.Meta` into context, then delegate to `internal/balancer.Balancer`.
-- `Balancer.nextConn` selects an endpoint from the current discovery snapshot. Its `conn.Conn` executes the RPC.
+- `Balancer.acquireConn` selects an endpoint from the current discovery snapshot. Its `conn.Conn` executes the RPC.
 - On stream/call errors that indicate a bad connection, the endpoint may be **banned** (pessimization) and rediscovered.
 
 Route service RPCs through the balancer. Discovery uses the bootstrap paths described below.
@@ -125,7 +125,7 @@ composed pipeline wins immediately. `balancers.WithNodeID` still bypasses these 
 ### RPC selection, load and bans
 
 1. `balancers.WithNodeID` tries the requested unbanned node first, bypassing policy and P2C. If unavailable, it falls back to normal selection. Internal callers can request a strict pin with `endpoint.WithFallback(false)`, which propagates errors when acquiring an extra channel and returns `ErrNoEndpoints` when the node is missing or banned.
-2. `endpointElector` selects the best priority group with unbanned candidates. If all eligible nodes are banned, it uses all eligible banned nodes. An empty set returns `ErrNoEndpoints`.
+2. `connectionsState.Refresh` selects the best priority group with unbanned candidates. If all eligible nodes are banned, it uses all eligible banned nodes. An empty set returns `ErrNoEndpoints`.
 3. With multiple candidates, power of two choices (P2C) samples two distinct nodes at random and picks the one with fewer in-flight RPCs. A stream counts until it finishes.
 4. Each balancer tracks its own load and bans. A successful refresh clears bans and preserves load counters for retained endpoints. A ban triggers discovery when the banned share crosses above half of eligible nodes, or on every new ban with a connection limit. `SingleConn` skips bans and periodic discovery.
 
