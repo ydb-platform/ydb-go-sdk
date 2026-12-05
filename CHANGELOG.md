@@ -5,7 +5,7 @@
 * Changed endpoint bans and load accounting to be local to each balancer. Drivers created with `Driver.With` still share gRPC channels
 * Changed `OnConnStateChange` and `driver.conns` to track open gRPC transports. Endpoint bans are reported separately through `OnConnBan` and `driver.conn.banned`
 * Deprecated `trace.Driver.OnConnDial` and `trace.Driver.OnConnPark`. The driver no longer emits these events
-* Changed `WithConnectionTTL` to use gRPC idle mode so active streams keep their transport open even between messages
+* Changed `WithConnectionTTL` to use gRPC idle mode so active streams keep their transport open even between messages. An unset or zero TTL previously disabled SDK idle parking and now uses the gRPC idle timeout (30 minutes by default). To keep idle transports open, leave the TTL unset and pass `ydb.With(config.WithGrpcOptions(grpc.WithIdleTimeout(0)))`
 
 ## v3.158.14
 * Fixed stream context cleanup when reading the first scripting, table read or scan query response fails
