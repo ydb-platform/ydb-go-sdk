@@ -7,6 +7,7 @@ import (
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer/policy"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xrand"
 )
 
 func TestSelectActiveEndpointsUnlimited(t *testing.T) {
@@ -128,6 +129,21 @@ func TestSelectActiveEndpointsRandomizesNewCandidates(t *testing.T) {
 	)
 
 	require.Equal(t, []endpoint.Endpoint{endpoints[2], endpoints[1]}, selected)
+}
+
+func TestActiveExcludedPinDoesNotConsumeSelectionSlot(t *testing.T) {
+	endpoints := activeSetEndpoints(1, 2)
+	priorities := activeSetPriorities(endpoints)
+	priorities[1].Excluded = true
+	pinned := testBalancerConn(t, endpoints[1], false)
+	pinned.inFlight.Add(1)
+	previous := newConnectionsStateWithPriorities([]*balancerConn{pinned}, priorities[1:], nil)
+
+	for _, random := range []xrand.Rand{noShuffleRand{}, reverseRand{}} {
+		selected, got := selectActiveEndpoints(previous, endpoints, priorities, 1, random)
+		require.Equal(t, endpoints, selected)
+		require.Equal(t, priorities, got)
+	}
 }
 
 func TestSelectActiveEndpointsDoesNotTreatPinnedOverflowAsSticky(t *testing.T) {

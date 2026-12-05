@@ -368,6 +368,7 @@ func TestStatsHandler(t *testing.T) {
 		}
 		handler.HandleConn(ctx, &stats.ConnBegin{})
 		handler.HandleConn(ctx, &stats.ConnBegin{})
+		handler.HandleConn(ctx, nil)
 		handler.HandleConn(ctx, &stats.ConnEnd{})
 		handler.HandleConn(ctx, &stats.ConnEnd{})
 		require.Equal(t, [][2]trace.ConnState{
@@ -424,6 +425,80 @@ func TestConnNewStreamWithoutWrappingPreservesStatus(t *testing.T) {
 	}
 }
 
+func TestConnWrappedRPCErrors(t *testing.T) {
+	interceptorErr := fmt.Errorf("interceptor failed: %w", context.DeadlineExceeded)
+	tests := []struct {
+		name       string
+		rpcErr     error
+		cancel     bool
+		sent       bool
+		contextErr error
+		retryable  bool
+	}{
+		{
+			name:       "ContextErrorFromInterceptor",
+			rpcErr:     interceptorErr,
+			contextErr: interceptorErr,
+		},
+		{
+			name:       "CanceledContext",
+			rpcErr:     grpcStatus.Error(grpcCodes.Canceled, "rpc canceled"),
+			cancel:     true,
+			contextErr: context.Canceled,
+		},
+		{
+			name:      "ServerCanceledWhileContextIsActive",
+			rpcErr:    grpcStatus.Error(grpcCodes.Canceled, "server canceled"),
+			retryable: true,
+		},
+		{
+			name:   "UnavailableAfterSendAndCancellation",
+			rpcErr: grpcStatus.Error(grpcCodes.Unavailable, "transport failed"),
+			cancel: true,
+			sent:   true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tt.cancel {
+				cancel()
+			}
+			failRPC := func(ctx context.Context) error {
+				if tt.sent {
+					statsHandler{}.HandleRPC(ctx, &stats.OutHeader{})
+				}
+
+				return tt.rpcErr
+			}
+			c := newTestAdapter(t, endpoint.New("test"), &trace.Driver{}, grpc.WithUnaryInterceptor(func(
+				ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption,
+			) error {
+				return failRPC(ctx)
+			}), grpc.WithStreamInterceptor(func(
+				ctx context.Context, _ *grpc.StreamDesc, _ *grpc.ClientConn, _ string, _ grpc.Streamer, _ ...grpc.CallOption,
+			) (grpc.ClientStream, error) {
+				return nil, failRPC(ctx)
+			}))
+
+			unaryErr := c.Invoke(ctx, "/test", nil, nil)
+			stream, streamErr := c.NewStream(ctx, &grpc.StreamDesc{}, "/test")
+			require.Nil(t, stream)
+			for _, err := range []error{unaryErr, streamErr} {
+				require.Equal(t, tt.retryable, xerrors.IsRetryableError(err))
+				if tt.contextErr != nil {
+					require.ErrorIs(t, err, tt.contextErr)
+					require.False(t, xerrors.IsTransportError(err))
+				} else {
+					require.ErrorIs(t, err, tt.rpcErr)
+					require.True(t, xerrors.IsTransportError(err, grpcStatus.Code(tt.rpcErr)))
+				}
+			}
+		})
+	}
+}
+
 func TestConnStreamFinish(t *testing.T) {
 	for _, finish := range []string{"Server", "CancelContext", "CloseConnection"} {
 		t.Run(finish, func(t *testing.T) {
@@ -465,6 +540,7 @@ func TestConnStreamFinish(t *testing.T) {
 				stopStream()
 			case "CloseConnection":
 				require.NoError(t, c.cc.Close())
+				require.Equal(t, state.Destroyed, c.State())
 				select {
 				case <-finished:
 				case <-ctx.Done():
