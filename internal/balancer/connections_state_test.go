@@ -139,7 +139,7 @@ func TestDiscoveryRetainsActivePinnedStream(t *testing.T) {
 	require.EqualValues(t, 1, original.inFlight.Load())
 
 	updatedAt := node2.LastUpdated().Add(time.Minute)
-	refreshed := []endpoint.Endpoint{node1, node2.Copy(endpoint.WithLastUpdated(updatedAt))}
+	refreshed := []endpoint.Endpoint{node1, node2.Copy(endpoint.WithLastUpdated(updatedAt), endpoint.WithLoadFactor(0.5))}
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, refreshed, ""))
 
 	next := b.connections().connByNodeID[2]
@@ -147,6 +147,8 @@ func TestDiscoveryRetainsActivePinnedStream(t *testing.T) {
 	require.NotSame(t, original.Conn, next.Conn)
 	require.Same(t, original.inFlight, next.inFlight)
 	require.Equal(t, updatedAt, next.Endpoint().LastUpdated())
+	require.Equal(t, float32(0.5), next.Endpoint().LoadFactor())
+	require.Zero(t, original.Endpoint().LoadFactor())
 	require.EqualValues(t, 1, next.inFlight.Load())
 	require.EqualValues(t, 1, b.connections().elector.Next().Endpoint().NodeID())
 
