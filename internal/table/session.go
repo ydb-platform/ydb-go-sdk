@@ -1323,11 +1323,14 @@ func (s *Session) StreamReadTable(
 	}
 
 	ctx, cancel := xcontext.WithCancel(ctx)
+	defer func() {
+		if err != nil {
+			cancel()
+		}
+	}()
 
 	stream, err = s.client.StreamReadTable(ctx, &request)
 	if err != nil {
-		cancel()
-
 		return nil, xerrors.WithStackTrace(err)
 	}
 
@@ -1419,11 +1422,14 @@ func (s *Session) StreamExecuteScanQuery(ctx context.Context, sql string, parame
 	}
 
 	ctx, cancel := xcontext.WithCancel(ctx)
+	defer func() {
+		if err != nil {
+			cancel()
+		}
+	}()
 
 	stream, err = s.client.StreamExecuteScanQuery(ctx, &request, callOptions...)
 	if err != nil {
-		cancel()
-
 		return nil, xerrors.WithStackTrace(err)
 	}
 

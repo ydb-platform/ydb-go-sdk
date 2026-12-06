@@ -210,7 +210,9 @@ func WithConnectionString(connectionString string) Option {
 			)
 		}
 		d.options = append(d.options, info.Options...)
-		d.userInfo = info.UserInfo
+		if info.UserInfo != nil {
+			d.userInfo = info.UserInfo
+		}
 
 		return nil
 	}
