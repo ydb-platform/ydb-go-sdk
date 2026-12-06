@@ -104,6 +104,21 @@ func TestBalancer_discoveryConn(t *testing.T) {
 	t.Cleanup(func() { _ = cc.Close() })
 }
 
+func TestDiscoveryConnDropsIdleChannelOnDialFailure(t *testing.T) {
+	b := &Balancer{address: "localhost:0", driverConfig: config.New()}
+	idle, err := grpc.NewClient(b.address, b.driverConfig.GrpcDialOptions()...)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = idle.Close() })
+	b.cc = idle
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = b.discoveryConn(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, connectivity.Shutdown, idle.GetState())
+	require.Nil(t, b.cc)
+}
+
 func TestApplyDiscoveredEndpoints(t *testing.T) {
 	ctx := context.Background()
 
