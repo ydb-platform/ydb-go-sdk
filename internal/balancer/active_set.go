@@ -2,11 +2,11 @@ package balancer
 
 import (
 	"cmp"
+	"errors"
 	"slices"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer/policy"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/state"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xrand"
 )
@@ -14,92 +14,100 @@ import (
 type activeEndpointCandidate struct {
 	endpoint endpoint.Endpoint
 	priority policy.EndpointPriority
+	previous *balancerConn
 	sticky   bool
 	usable   bool
+	inFlight bool
 }
 
-type previousEndpointState struct {
-	state  state.State
-	sticky bool
-}
-
-// selectActiveEndpoints applies the connection limit after policy priorities
-// have been calculated and before connection wrappers are acquired from the
-// pool. Existing usable endpoints are preferred within the same priority
-// bucket. Known unusable endpoints are selected only when no usable endpoint
-// can fill the remaining slots.
-func selectActiveEndpoints(
-	previous, quarantine []conn.Conn,
-	previousPriorities []policy.EndpointPriority,
+func (b *Balancer) acquireDiscoveredConnections(
+	previous *connectionsState,
 	endpoints []endpoint.Endpoint,
 	priorities []policy.EndpointPriority,
-	maxConnections int, random xrand.Rand,
-) ([]endpoint.Endpoint, []policy.EndpointPriority) {
-	if maxConnections <= 0 {
-		return endpoints, priorities
+) ([]*balancerConn, error) {
+	limit := b.policy.MaxConnections()
+	candidates := rankActiveEndpoints(previous, endpoints, priorities, limit, b.random)
+	capacity := len(candidates)
+	if limit > 0 {
+		capacity = min(limit, capacity)
 	}
-	previousStates := collectPreviousEndpointStates(previous, quarantine, previousPriorities)
-
-	candidates := make([]activeEndpointCandidate, 0, len(endpoints))
-	for i, candidate := range endpoints {
-		key := candidate.Key()
-		priority := priorities[i]
-		if priority.Excluded {
-			continue
+	connections := make([]*balancerConn, 0, capacity)
+	var activeCount int
+	var activeErr error
+	for _, candidate := range candidates {
+		priority := candidate.priority
+		if limit > 0 && activeCount == limit {
+			if !candidate.inFlight {
+				continue
+			}
+			priority.Excluded = true
 		}
 
-		previousState, known := previousStates[key]
-		candidates = append(candidates, activeEndpointCandidate{
-			endpoint: candidate,
-			priority: priority,
-			sticky:   previousState.sticky,
-			usable:   !known || isConnectionStateUsable(previousState.state, false),
-		})
-	}
-	random.Shuffle(len(candidates), func(i, j int) {
-		candidates[i], candidates[j] = candidates[j], candidates[i]
-	})
-	slices.SortStableFunc(candidates, compareActiveEndpointCandidates)
+		cc, err := b.pool.Get(candidate.endpoint)
+		if err != nil {
+			if errors.Is(err, conn.ErrClosedPool) {
+				return connections, err
+			}
+			if !priority.Excluded && activeErr == nil {
+				activeErr = err
+			}
 
-	selectedCount := min(maxConnections, len(candidates))
-	selectedEndpoints := make([]endpoint.Endpoint, selectedCount)
-	selectedPriorities := make([]policy.EndpointPriority, selectedCount)
-	for i, candidate := range candidates[:selectedCount] {
-		selectedEndpoints[i] = candidate.endpoint
-		selectedPriorities[i] = candidate.priority
+			continue
+		}
+		connections = append(connections, newBalancerConn(cc, priority, candidate.previous))
+		if !priority.Excluded {
+			activeCount++
+		}
+	}
+	if activeCount == 0 && activeErr != nil {
+		return connections, activeErr
 	}
 
-	return selectedEndpoints, selectedPriorities
+	return connections, nil
 }
 
-func collectPreviousEndpointStates(
-	previous, quarantine []conn.Conn,
-	previousPriorities []policy.EndpointPriority,
-) map[endpoint.Key]previousEndpointState {
-	states := make(map[endpoint.Key]previousEndpointState, len(previous)+len(quarantine))
-	for _, connection := range quarantine {
-		if connection != nil {
-			states[connection.Endpoint().Key()] = previousEndpointState{state: connection.State()}
+func rankActiveEndpoints(
+	previous *connectionsState,
+	endpoints []endpoint.Endpoint,
+	priorities []policy.EndpointPriority,
+	limit int, random xrand.Rand,
+) []activeEndpointCandidate {
+	candidates := make([]activeEndpointCandidate, 0, len(endpoints))
+	for i, e := range endpoints {
+		candidate := activeEndpointCandidate{
+			endpoint: e,
+			priority: priorities[i],
+			previous: previous.byKey(priorities[i].Key),
+			usable:   true,
 		}
-	}
-	for _, connection := range previous {
-		if connection != nil {
-			states[connection.Endpoint().Key()] = previousEndpointState{state: connection.State()}
+		if old := candidate.previous; old != nil {
+			candidate.usable = !old.banned.Load()
+			candidate.sticky = !old.priority.Excluded && candidate.usable
+			candidate.inFlight = old.inFlight.Load() > 0
 		}
-	}
-	for _, priority := range previousPriorities {
-		previousState, ok := states[priority.Key]
-		if !ok || priority.Excluded || !isConnectionStateUsable(previousState.state, false) {
+		if candidate.priority.Excluded && !candidate.inFlight {
 			continue
 		}
-		previousState.sticky = true
-		states[priority.Key] = previousState
+		candidates = append(candidates, candidate)
+	}
+	if limit > 0 {
+		random.Shuffle(len(candidates), func(i, j int) {
+			candidates[i], candidates[j] = candidates[j], candidates[i]
+		})
+		slices.SortStableFunc(candidates, compareActiveEndpointCandidates)
 	}
 
-	return states
+	return candidates
 }
 
 func compareActiveEndpointCandidates(lhs, rhs activeEndpointCandidate) int {
+	if lhs.priority.Excluded != rhs.priority.Excluded {
+		if lhs.priority.Excluded {
+			return 1
+		}
+
+		return -1
+	}
 	if lhs.usable != rhs.usable {
 		if lhs.usable {
 			return -1

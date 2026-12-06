@@ -216,7 +216,9 @@ func WithConnectionString(connectionString string) Option {
 	}
 }
 
-// WithConnectionTTL configures the idle interval after which gRPC connections are parked.
+// WithConnectionTTL sets the idle timeout for pooled gRPC channels.
+// Active RPCs, including streams between messages, keep the channel active.
+// A non-positive value leaves the gRPC setting unchanged (30 minutes by default).
 func WithConnectionTTL(ttl time.Duration) Option {
 	return func(_ context.Context, d *Driver) error {
 		d.options = append(d.options, config.WithConnectionTTL(ttl))
@@ -408,7 +410,9 @@ func MergeOptions(opts ...Option) Option {
 	}
 }
 
-// WithDiscoveryInterval sets interval between cluster discovery calls.
+// WithDiscoveryInterval sets the interval between scheduled full cluster discovery calls.
+// Forced refreshes and retries can run between scheduled calls.
+// Servers supporting long polling can report endpoint changes sooner.
 // A negative interval is supported only with balancers.SingleConn; other policies
 // require periodic discovery and make driver initialization return an error.
 func WithDiscoveryInterval(discoveryInterval time.Duration) Option {

@@ -478,41 +478,6 @@ func Compose(lhs *trace.Driver, rhs *trace.Driver, opts ...DriverComposeOption) 
 		}
 	}
 	{
-		h1 := lhs.OnConnDial
-		h2 := rhs.OnConnDial
-		ret.OnConnDial = func(d trace.DriverConnDialStartInfo) func(trace.DriverConnDialDoneInfo) {
-			if options.panicCallback != nil {
-				defer func() {
-					if e := recover(); e != nil {
-						options.panicCallback(e)
-					}
-				}()
-			}
-			var r, r1 func(trace.DriverConnDialDoneInfo)
-			if h1 != nil {
-				r = h1(d)
-			}
-			if h2 != nil {
-				r1 = h2(d)
-			}
-			return func(d trace.DriverConnDialDoneInfo) {
-				if options.panicCallback != nil {
-					defer func() {
-						if e := recover(); e != nil {
-							options.panicCallback(e)
-						}
-					}()
-				}
-				if r != nil {
-					r(d)
-				}
-				if r1 != nil {
-					r1(d)
-				}
-			}
-		}
-	}
-	{
 		h1 := lhs.OnConnBan
 		h2 := rhs.OnConnBan
 		ret.OnConnBan = func(d trace.DriverConnBanStartInfo) func(trace.DriverConnBanDoneInfo) {
@@ -566,41 +531,6 @@ func Compose(lhs *trace.Driver, rhs *trace.Driver, opts ...DriverComposeOption) 
 				r1 = h2(d)
 			}
 			return func(d trace.DriverConnAllowDoneInfo) {
-				if options.panicCallback != nil {
-					defer func() {
-						if e := recover(); e != nil {
-							options.panicCallback(e)
-						}
-					}()
-				}
-				if r != nil {
-					r(d)
-				}
-				if r1 != nil {
-					r1(d)
-				}
-			}
-		}
-	}
-	{
-		h1 := lhs.OnConnPark
-		h2 := rhs.OnConnPark
-		ret.OnConnPark = func(d trace.DriverConnParkStartInfo) func(trace.DriverConnParkDoneInfo) {
-			if options.panicCallback != nil {
-				defer func() {
-					if e := recover(); e != nil {
-						options.panicCallback(e)
-					}
-				}()
-			}
-			var r, r1 func(trace.DriverConnParkDoneInfo)
-			if h1 != nil {
-				r = h1(d)
-			}
-			if h2 != nil {
-				r1 = h2(d)
-			}
-			return func(d trace.DriverConnParkDoneInfo) {
 				if options.panicCallback != nil {
 					defer func() {
 						if e := recover(); e != nil {
@@ -1086,21 +1016,6 @@ func onConnStreamFinish(t *trace.Driver, info trace.DriverConnStreamFinishInfo) 
 	}
 	fn(info)
 }
-func onConnDial(t *trace.Driver, d trace.DriverConnDialStartInfo) func(trace.DriverConnDialDoneInfo) {
-	fn := t.OnConnDial
-	if fn == nil {
-		return func(trace.DriverConnDialDoneInfo) {
-			return
-		}
-	}
-	res := fn(d)
-	if res == nil {
-		return func(trace.DriverConnDialDoneInfo) {
-			return
-		}
-	}
-	return res
-}
 func onConnBan(t *trace.Driver, d trace.DriverConnBanStartInfo) func(trace.DriverConnBanDoneInfo) {
 	fn := t.OnConnBan
 	if fn == nil {
@@ -1126,21 +1041,6 @@ func onConnAllow(t *trace.Driver, d trace.DriverConnAllowStartInfo) func(trace.D
 	res := fn(d)
 	if res == nil {
 		return func(trace.DriverConnAllowDoneInfo) {
-			return
-		}
-	}
-	return res
-}
-func onConnPark(t *trace.Driver, d trace.DriverConnParkStartInfo) func(trace.DriverConnParkDoneInfo) {
-	fn := t.OnConnPark
-	if fn == nil {
-		return func(trace.DriverConnParkDoneInfo) {
-			return
-		}
-	}
-	res := fn(d)
-	if res == nil {
-		return func(trace.DriverConnParkDoneInfo) {
 			return
 		}
 	}
@@ -1436,19 +1336,6 @@ func DriverOnConnStreamFinish(t *trace.Driver, c context.Context, c1 trace.Call,
 	onConnStreamFinish(t, p)
 }
 // Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
-func DriverOnConnDial(t *trace.Driver, c *context.Context, c1 trace.Call, endpoint trace.EndpointInfo) func(error) {
-	var p trace.DriverConnDialStartInfo
-	p.Context = c
-	p.Call = c1
-	p.Endpoint = endpoint
-	res := onConnDial(t, p)
-	return func(e error) {
-		var p trace.DriverConnDialDoneInfo
-		p.Error = e
-		res(p)
-	}
-}
-// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 func DriverOnConnBan(t *trace.Driver, c *context.Context, c1 trace.Call, endpoint trace.EndpointInfo, state trace.ConnState, cause error) func(state trace.ConnState) {
 	var p trace.DriverConnBanStartInfo
 	p.Context = c
@@ -1474,19 +1361,6 @@ func DriverOnConnAllow(t *trace.Driver, c *context.Context, c1 trace.Call, endpo
 	return func(state trace.ConnState) {
 		var p trace.DriverConnAllowDoneInfo
 		p.State = state
-		res(p)
-	}
-}
-// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
-func DriverOnConnPark(t *trace.Driver, c *context.Context, c1 trace.Call, endpoint trace.EndpointInfo) func(error) {
-	var p trace.DriverConnParkStartInfo
-	p.Context = c
-	p.Call = c1
-	p.Endpoint = endpoint
-	res := onConnPark(t, p)
-	return func(e error) {
-		var p trace.DriverConnParkDoneInfo
-		p.Error = e
 		res(p)
 	}
 }

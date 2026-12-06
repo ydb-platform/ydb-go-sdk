@@ -1,151 +1,76 @@
 package balancer
 
-import (
-	"math"
-	"sync/atomic"
-
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer/policy"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/state"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xrand"
-)
+import "math"
 
 type electionSnapshot struct {
-	connections    []conn.Conn
-	allowBanned    bool
-	candidateCount int
-	bannedCount    int
-	recordCount    int
+	connections  []*balancerConn
+	mostlyBanned bool
 }
 
-// endpointElector combines immutable policy priorities with connection health snapshots.
-type endpointElector struct {
-	priorities  []policy.EndpointPriority
-	connections map[endpoint.Key]conn.Conn
-	rand        xrand.Rand
-
-	snapshot atomic.Pointer[electionSnapshot]
-}
-
-func newEndpointElector(
-	priorities []policy.EndpointPriority,
-	connections map[endpoint.Key]conn.Conn,
-	rand xrand.Rand,
-) *endpointElector {
-	if rand == nil {
-		rand = xrand.New(xrand.WithLock())
-	}
-	elector := &endpointElector{
-		priorities:  append([]policy.EndpointPriority(nil), priorities...),
-		connections: connections,
-		rand:        rand,
-	}
-	elector.Refresh()
-
-	return elector
-}
-
-func (e *endpointElector) Next() (connection conn.Conn, allowBanned bool, ok bool) {
-	snapshot := e.snapshot.Load()
+func (s *connectionsState) Next() *balancerConn {
+	snapshot := s.snapshot.Load()
 	if snapshot == nil || len(snapshot.connections) == 0 {
-		return nil, false, false
+		return nil
 	}
 
 	connectionCount := len(snapshot.connections)
 	if connectionCount == 1 {
-		return snapshot.connections[0], snapshot.allowBanned, true
+		return snapshot.connections[0]
 	}
-	first := e.rand.Int(connectionCount)
-	second := e.rand.Int(connectionCount - 1)
+	first := s.rand.Int(connectionCount)
+	second := s.rand.Int(connectionCount - 1)
 	if second >= first {
 		second++
 	}
-	connection = snapshot.connections[first]
-	if other := snapshot.connections[second]; other.InFlight() < connection.InFlight() {
+	connection := snapshot.connections[first]
+	if other := snapshot.connections[second]; other.inFlight.Load() < connection.inFlight.Load() {
 		connection = other
 	}
 
-	return connection, snapshot.allowBanned, true
+	return connection
 }
 
-func (e *endpointElector) CandidateCount() int {
-	if e == nil {
-		return 0
-	}
-
-	snapshot := e.snapshot.Load()
-	if snapshot == nil {
-		return 0
-	}
-
-	return snapshot.candidateCount
-}
-
-// Refresh atomically publishes a new election snapshot derived from conn.State().
-// Concurrent refreshes may overwrite each other, but a stale selected connection is
-// checked by nextAvailableConn and causes another refresh.
-// It reports whether the share of banned records has just crossed 50%.
-func (e *endpointElector) Refresh() (forceDiscovery bool) {
-	if e == nil {
+// Refresh publishes the best unbanned priority group, or the banned group
+// when all candidates are banned. It reports when most candidates become banned.
+func (s *connectionsState) Refresh() (forceDiscovery bool) {
+	if s == nil {
 		return false
 	}
 
-	previous := e.snapshot.Load()
 	snapshot := &electionSnapshot{
-		connections: make([]conn.Conn, 0, len(e.priorities)),
+		connections: make([]*balancerConn, 0, len(s.connections)),
 	}
-	banned := make([]conn.Conn, 0, len(e.priorities))
+	banned := make([]*balancerConn, 0, len(s.connections))
 	minimumHealthyPriority := uint64(math.MaxUint64)
-	for _, candidate := range e.priorities {
-		if candidate.Excluded {
+	var eligibleCount int
+	for _, candidate := range s.connections {
+		priority := candidate.priority
+		if priority.Excluded {
 			continue
 		}
-		connection := e.connections[candidate.Key]
-		if connection == nil {
-			continue
-		}
-		snapshot.recordCount++
-		connectionState := connection.State()
-		switch {
-		case isConnectionStateUsable(connectionState, false):
-			snapshot.candidateCount++
-			switch {
-			case candidate.Priority < minimumHealthyPriority:
-				minimumHealthyPriority = candidate.Priority
-				snapshot.connections = append(snapshot.connections[:0], connection)
-			case candidate.Priority == minimumHealthyPriority:
-				snapshot.connections = append(snapshot.connections, connection)
-			}
-		case connectionState == state.Banned:
-			snapshot.candidateCount++
-			snapshot.bannedCount++
+		// Duplicate discovery entries share the same wrapper for election and bans.
+		connection := s.connByKey[priority.Key]
+		eligibleCount++
+		if connection.banned.Load() {
 			banned = append(banned, connection)
-		default:
-			// Unknown and destroyed connections are intentionally excluded from election.
+
+			continue
+		}
+
+		switch {
+		case priority.Priority < minimumHealthyPriority:
+			minimumHealthyPriority = priority.Priority
+			snapshot.connections = append(snapshot.connections[:0], connection)
+		case priority.Priority == minimumHealthyPriority:
+			snapshot.connections = append(snapshot.connections, connection)
 		}
 	}
-	if len(snapshot.connections) == 0 && len(banned) > 0 {
+	if len(snapshot.connections) == 0 {
 		snapshot.connections = banned
-		snapshot.allowBanned = true
 	}
+	snapshot.mostlyBanned = len(banned) > eligibleCount/2
 
-	e.snapshot.Store(snapshot)
+	previous := s.snapshot.Swap(snapshot)
 
-	return !pessimizationThresholdExceeded(previous) && pessimizationThresholdExceeded(snapshot)
-}
-
-func pessimizationThresholdExceeded(snapshot *electionSnapshot) bool {
-	return snapshot != nil && snapshot.recordCount > 0 && snapshot.bannedCount > snapshot.recordCount/2
-}
-
-func isConnectionStateUsable(connectionState state.State, allowBanned bool) bool {
-	switch connectionState {
-	case state.Created, state.Online, state.Offline:
-		return true
-	case state.Banned:
-		return allowBanned
-	default:
-		return false
-	}
+	return snapshot.mostlyBanned && (previous == nil || !previous.mostlyBanned)
 }

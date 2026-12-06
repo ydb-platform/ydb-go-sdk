@@ -49,46 +49,29 @@ Service clients are **lazy**: `d.Table()` calls `d.table.Must()` which runs the 
 
 ### `balancerWithMeta` — shared RPC transport
 
-All service clients receive the same `*balancerWithMeta` (implements `grpc.ClientConnInterface`):
+Balanced service clients receive the same `*balancerWithMeta` (implements `grpc.ClientConnInterface`):
 
 - `Invoke()` / `NewStream()` inject `meta.Meta` into context, then delegate to `internal/balancer.Balancer`.
-- Discovery maps fresh endpoints to pooled connection wrappers. `Balancer.nextConn` chooses one wrapper and executes the RPC.
+- `Balancer.acquireConn` selects an endpoint from the current discovery snapshot. Its `conn.Conn` executes the RPC.
 - On stream/call errors that indicate a bad connection, the endpoint may be **banned** (pessimization) and rediscovered.
 
-This is the single production path for gRPC — do not dial around the balancer.
+Route service RPCs through the balancer. Discovery uses the bootstrap paths described below.
 
 ## Two pool layers
 
 ### 1. gRPC connection pool (`internal/conn/pool.go`)
 
-- One `*conn` per `endpoint.Endpoint` (host:port + node metadata).
-- `Get` / `Put` reference-count pooled wrappers; gRPC dial is lazy on first RPC.
-- Refcount and map updates run under `p.mu` with `defer p.mu.Unlock()` in helpers (`tryPut`, `release`); blocking `Close()` runs **after** the helper returns. See mutex rules in [`.agents/rules/coding-standards.md`](../rules/coding-standards.md).
-- Used by balancer to obtain `grpc.ClientConn` for a chosen node.
-
-Connection state lifecycle:
-
-```text
-Created → Online ↔ Banned
-             ↕
-           Offline
-             ↓
-          Destroyed
-```
-
-- `newConn` stores `Created` directly; there is no state-change event at wrapper creation. The first successful lazy dial emits `Created → Online`.
-- `Ban` moves the wrapper to `Banned`; `Unban` chooses `Online` or `Offline` from the underlying gRPC transport readiness.
-- Closing the gRPC transport moves the wrapper to `Offline`; closing the wrapper finishes with `Destroyed`.
-- `conn.setState` is the central transition point and emits `trace.Driver.OnConnStateChange` with the previous and new states. `Online`, `Offline`, and `Banned` are valid operational states; `Created`, `Destroyed`, and `Unknown` are lifecycle sentinels.
+- The pool shares one `*grpc.ClientConn` per `endpoint.Key` (address, node ID, host override). Drivers created with `Driver.With` can share a pool.
+- `Pool.Get` takes a reference and returns a fresh immutable `*conn.Conn` with the channel, discovery metadata and trace hooks. It handles SDK error conversion and RPC tracing.
+- `grpc.NewClient` creates the channel without network I/O. The first RPC starts dialing. gRPC handles reconnects and releases idle transports. A positive `WithConnectionTTL` overrides the default 30-minute idle timeout. Active streams prevent idle shutdown even between messages.
+- Creating channels for selected endpoints during discovery intentionally starts gRPC goroutines before first use. This catches configuration errors before publication and keeps channel initialization out of concurrent RPCs and shutdown. Excluded endpoints acquire channels only when pinned.
+- The DSN scheme controls transport security. Background discovery resolves `ydb:///host:port` through the SDK's DNS wrapper. Pooled endpoints normally use `host:port`. The SDK leaves transient DNS retries to gRPC. It does not probe channel-local resolvers for opaque targets or replace shared channels on resolver startup errors. See `config.WithGrpcOptions` for custom resolver limitations.
+- `Pool.Put` decrements the reference count under the same mutex that protects the map. The last release removes the entry under lock and closes the channel after unlocking. Closing interrupts outstanding RPCs.
 
 ### Driver connection metrics
 
-- The `metrics.Registry` API is push-based (`Gauge.Add` / `Gauge.Set`); it has no scrape-time callback or connection-pool snapshot API.
-- Derive current connection state from the existing `OnConnStateChange` trace. Moving one connection between valid states decrements the old state and increments the new state, so `sum(conns)` remains invariant. Entering the first valid state increments the sum; moving to `Destroyed` decrements it.
-- Do not create a `Created` series from the first `Created → Online` transition: there was no preceding creation event, so decrementing it would produce `-1`.
-- A ban with `cause` is an event and belongs in a counter. Current banned connection cardinality belongs in the `state="banned"` partition of the connection gauge.
-- Adding `state` changes the raw `conns` series shape, but dashboards using only `sum(conns)` retain their query and intended total. Direct selectors, grouping, joins, and alerts must account for the new label.
-- The former dial/close event accounting could drift: redial could add twice after an internal transport reset, while closing a never-dialed wrapper could subtract without a prior add. State transitions avoid both cases.
+- `OnConnStateChange` follows each physical transport. gRPC reports `ConnBegin` (Created → Online) and `ConnEnd` (Online → Destroyed). `driver.conns` counts open transports. A channel can outlive several transports.
+- Bans belong to the balancer. `OnConnBan` and `driver.conn.banned` report ban events. The driver no longer emits the deprecated `OnConnDial` and `OnConnPark` events.
 
 ### 2. YDB session pool (`internal/pool/pool.go`)
 
@@ -113,14 +96,16 @@ Query additionally has **implicit** session pool for server-side session managem
 
 ## Balancer and discovery (`internal/balancer/`)
 
-```
-Balancer
-  ├── clusterDiscovery()       # periodic / on-init endpoint refresh
-  ├── evaluate fresh endpoints # current discovery attributes before pool lookup
-  ├── Policy.Prioritize()      # immutable preference pipeline → key/priority
-  ├── endpointElector          # health + random hot-path snapshot
-  └── wrapCall / wrapStream    # pessimization on retriable connection failures
-```
+The balancer uses a separate bootstrap channel for initial and periodic `ListEndpoints` calls.
+It applies the policy to fresh metadata, acquires pooled channels, publishes the new snapshot, then releases the previous references.
+If channel creation fails for one candidate, discovery tries the next. If all eligible candidates fail, the update returns an error and preserves the previous snapshot.
+Removed nodes leave routing on the first successful update, without quarantine.
+Removing a node can interrupt an RPC that already selected it.
+
+A nonempty snapshot hash enables long polling. Scheduled and forced refreshes still request a full snapshot.
+Different bootstrap replicas can return alternating hashes for a stable cluster. After two consecutive polls
+finish within the 250 ms rate limit, the worker pauses polling for one discovery interval, just as it does
+after two consecutive poll errors. This also limits polling during bursts of real topology changes.
 
 User-facing presets: `balancers/RandomChoice`, `SingleConn`, `PreferNearestDC`, `PreferNearestDCWithFallBack`.
 
@@ -144,28 +129,16 @@ Strict `Prefer*` constructors exclude non-matching endpoints, preserving their e
 `*WithFallback` constructors retain non-matching endpoints in a lower-priority bucket. Any strict exclusion in a
 composed pipeline wins immediately. `balancers.WithNodeID` still bypasses these policy decisions.
 
-The policy runs once for each fresh discovery snapshot, before endpoints are mapped to pooled wrappers. This ensures
-selection uses current endpoint attributes even when `conn.Pool` reuses a wrapper from an older discovery response.
+### RPC selection, load and bans
 
-`conn.State()` is the only source of mutable endpoint health. `endpointElector` stores policy priorities and the
-`endpoint.Key → conn.Conn` mapping, and atomically publishes immutable election snapshots after discovery or a state
-change. The RPC hot path only loads that snapshot and randomly chooses among healthy connections with the lowest
-policy priority. If every connection is banned, banned connections remain a randomized last resort.
+1. `balancers.WithNodeID` tries the requested unbanned node first, bypassing policy and P2C. If unavailable, it falls back to normal selection. Internal callers can request a strict pin with `endpoint.WithFallback(false)`, which propagates errors when acquiring an extra channel and returns `ErrNoEndpoints` when the node is missing or banned.
+2. `connectionsState.Refresh` selects the best priority group with unbanned candidates. If all eligible nodes are banned, it uses all eligible banned nodes. An empty set returns `ErrNoEndpoints`.
+3. With multiple candidates, power of two choices (P2C) samples two distinct nodes at random and picks the one with fewer in-flight RPCs. A stream counts until it finishes.
+4. Each balancer tracks its own load and bans. A successful refresh clears bans and preserves load counters for retained endpoints. A ban triggers discovery when the banned share crosses above half of eligible nodes, or on every new ban with a connection limit. `SingleConn` skips bans and periodic discovery.
 
-Pessimization forces discovery only when the share of banned records among policy-eligible connections crosses
-strictly above 50%. The threshold is edge-triggered, so repeated reports for an already banned connection do not
-schedule additional discovery attempts. `SingleConn` does not ban its only connection and does not run periodic
-discovery.
-
-`nextConn` handles contracts outside policy calculation:
-
-- `balancers.WithNodeID` addresses the requested node before policy selection; its context option independently controls node-ID fallback;
-- `Created`, `Online`, and `Offline` wrappers are usable; `Banned` is eligible only as the last resort;
-- a selected wrapper that becomes unusable refreshes the election snapshot, and a newly lost majority of all
-  connections forces discovery.
-
-Keep these responsibilities separate: `Policy` expresses static endpoint preference, `endpointElector` owns runtime
-health and hot-path choice, and `conn.Pool` owns wrapper lifecycle.
+A strict preference or `WithMaxConnections` can exclude a node from normal selection. The balancer creates its channel only if a caller pins to it.
+With either policy, selection and the in-flight increment share the discovery update lock. The RPC runs outside the lock.
+On refresh, a still-advertised node with active RPCs can stay outside the normal selection set until a later refresh finds it idle.
 
 Compatibility tests must keep existing public constructor expressions source-usable and verify persisted
 `balancers.FromConfig(string)` values. Serialized `fallback=false` retains strict exclusion, while `fallback=true`

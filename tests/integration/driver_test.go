@@ -29,7 +29,9 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3"
+	"github.com/ydb-platform/ydb-go-sdk/v3/balancers"
 	"github.com/ydb-platform/ydb-go-sdk/v3/config"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/credentials"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/meta"
 	"github.com/ydb-platform/ydb-go-sdk/v3/log"
@@ -620,6 +622,32 @@ func TestZeroDialTimeout(t *testing.T) {
 	if !ydb.IsTransportError(err, grpcCodes.DeadlineExceeded) {
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 	}
+}
+
+func TestPinExcludedDiscoveryEndpoint(t *testing.T) {
+	scope := newScope(t)
+	db := scope.Driver(ydb.WithBalancer(balancers.Prefer(balancers.RandomChoice(), func(balancers.Endpoint) bool {
+		return false
+	})))
+	ctx, cancel := context.WithTimeout(scope.Ctx, 10*time.Second)
+	defer cancel()
+
+	endpoints, err := db.Discovery().Discover(ctx)
+	require.NoError(t, err)
+	require.NotEmpty(t, endpoints)
+
+	client := Ydb_Discovery_V1.NewDiscoveryServiceClient(ydb.GRPCConn(db))
+	request := &Ydb_Discovery.ListEndpointsRequest{Database: db.Name()}
+	_, err = client.ListEndpoints(ctx, request)
+	require.ErrorIs(t, err, balancer.ErrNoEndpoints)
+
+	pinned := balancers.WithNodeID(ctx, endpoints[0].NodeID())
+	response, err := client.ListEndpoints(pinned, request)
+	require.NoError(t, err)
+	require.Equal(t, Ydb.StatusIds_SUCCESS, response.GetOperation().GetStatus())
+
+	_, err = client.ListEndpoints(ctx, request)
+	require.ErrorIs(t, err, balancer.ErrNoEndpoints)
 }
 
 func TestClusterDiscoveryRetry(t *testing.T) {

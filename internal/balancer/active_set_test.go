@@ -5,11 +5,11 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/ydb-platform/ydb-go-sdk/v3/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer/policy"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/state"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/mock"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xrand"
 )
 
 func TestSelectActiveEndpointsUnlimited(t *testing.T) {
@@ -19,17 +19,11 @@ func TestSelectActiveEndpointsUnlimited(t *testing.T) {
 		{Key: endpoints[1].Key(), Excluded: true},
 	}
 
-	selected, selectedPriorities := selectActiveEndpoints(
-		nil, nil, nil, endpoints, priorities, 0, nil,
-	)
-	require.Equal(t, endpoints, selected)
-	require.Equal(t, priorities, selectedPriorities)
-
-	selected, selectedPriorities = selectActiveEndpoints(
-		nil, nil, nil, endpoints, priorities, -1, nil,
-	)
-	require.Equal(t, endpoints, selected)
-	require.Equal(t, priorities, selectedPriorities)
+	for _, limit := range []int{0, -1} {
+		selected, selectedPriorities := selectActiveEndpoints(t, nil, endpoints, priorities, limit, nil)
+		require.Equal(t, endpoints[:1], selected)
+		require.Equal(t, priorities[:1], selectedPriorities)
+	}
 }
 
 func TestSelectActiveEndpointsUsesPriorityBeforeStickiness(t *testing.T) {
@@ -40,13 +34,15 @@ func TestSelectActiveEndpointsUsesPriorityBeforeStickiness(t *testing.T) {
 		{Key: endpoints[2].Key()},
 		{Key: endpoints[3].Key(), Priority: 1},
 	}
-	previous := []conn.Conn{
-		activeSetConn(endpoints[1], state.Online),
-		activeSetConn(endpoints[3], state.Online),
+	previous := []*balancerConn{
+		testBalancerConn(t, endpoints[1], false),
+		testBalancerConn(t, endpoints[3], false),
 	}
+	previous[1].priority.Priority = 1
 
 	selected, selectedPriorities := selectActiveEndpoints(
-		previous, nil, priorities, endpoints, priorities, 3, noShuffleRand{},
+		t, makeConnectionsState(previous, nil),
+		endpoints, priorities, 3, noShuffleRand{},
 	)
 
 	require.Equal(t, []endpoint.Endpoint{endpoints[1], endpoints[0], endpoints[2]}, selected)
@@ -62,52 +58,48 @@ func TestSelectActiveEndpointsFillsFromFallbackPriority(t *testing.T) {
 	}
 
 	selected, selectedPriorities := selectActiveEndpoints(
-		nil, nil, nil, endpoints, priorities, 2, noShuffleRand{},
+		t, nil, endpoints, priorities, 2, noShuffleRand{},
 	)
 
 	require.Equal(t, []endpoint.Endpoint{endpoints[0], endpoints[1]}, selected)
 	require.Equal(t, []policy.EndpointPriority{priorities[0], priorities[1]}, selectedPriorities)
 }
 
-func TestSelectActiveEndpointsReplacesKnownUnusableConnections(t *testing.T) {
+func TestSelectActiveEndpointsReplacesBannedConnections(t *testing.T) {
 	endpoints := activeSetEndpoints(1, 2, 3, 4)
 	priorities := activeSetPriorities(endpoints)
-	previous := []conn.Conn{
-		activeSetConn(endpoints[0], state.Banned),
-		activeSetConn(endpoints[1], state.Online),
-	}
-	quarantine := []conn.Conn{
-		activeSetConn(endpoints[2], state.Destroyed),
+	previous := []*balancerConn{
+		testBalancerConn(t, endpoints[0], true),
+		testBalancerConn(t, endpoints[1], false),
 	}
 
 	selected, _ := selectActiveEndpoints(
-		previous, quarantine, priorities, endpoints, priorities, 2, noShuffleRand{},
+		t, makeConnectionsState(previous, nil),
+		endpoints, priorities, 2, noShuffleRand{},
 	)
 
-	require.Equal(t, []endpoint.Endpoint{endpoints[1], endpoints[3]}, selected)
+	require.Equal(t, []endpoint.Endpoint{endpoints[1], endpoints[2]}, selected)
 }
 
-func TestSelectActiveEndpointsUsesKnownUnusableConnectionsAsLastResort(t *testing.T) {
+func TestSelectActiveEndpointsUsesBannedConnectionsAsLastResort(t *testing.T) {
 	endpoints := activeSetEndpoints(1, 2, 3)
 	priorities := []policy.EndpointPriority{
 		{Key: endpoints[0].Key()},
 		{Key: endpoints[1].Key()},
 		{Key: endpoints[2].Key(), Priority: 1},
 	}
-	previous := []conn.Conn{
-		activeSetConn(endpoints[0], state.Banned),
-		activeSetConn(endpoints[2], state.Online),
+	previous := []*balancerConn{
+		testBalancerConn(t, endpoints[0], true),
+		testBalancerConn(t, endpoints[2], false),
 	}
-	quarantine := []conn.Conn{
-		nil,
-		activeSetConn(endpoints[1], state.Unknown),
-	}
+	previous[1].priority.Priority = 1
 
 	selected, _ := selectActiveEndpoints(
-		previous, quarantine, priorities, endpoints, priorities, 3, noShuffleRand{},
+		t, makeConnectionsState(previous, nil),
+		endpoints, priorities, 3, noShuffleRand{},
 	)
 
-	require.Equal(t, []endpoint.Endpoint{endpoints[2], endpoints[0], endpoints[1]}, selected)
+	require.Equal(t, []endpoint.Endpoint{endpoints[1], endpoints[2], endpoints[0]}, selected)
 }
 
 func TestSelectActiveEndpointsExcludesIneligibleEndpoints(t *testing.T) {
@@ -116,10 +108,11 @@ func TestSelectActiveEndpointsExcludesIneligibleEndpoints(t *testing.T) {
 		{Key: endpoints[0].Key()},
 		{Key: endpoints[1].Key(), Excluded: true},
 	}
-	previous := []conn.Conn{nil, activeSetConn(endpoints[0], state.Online)}
+	previous := []*balancerConn{testBalancerConn(t, endpoints[0], false)}
 
 	selected, selectedPriorities := selectActiveEndpoints(
-		previous, nil, priorities, endpoints, priorities, 3, noShuffleRand{},
+		t, makeConnectionsState(previous, nil),
+		endpoints, priorities, 3, noShuffleRand{},
 	)
 
 	require.Equal(t, []endpoint.Endpoint{endpoints[0]}, selected)
@@ -130,25 +123,39 @@ func TestSelectActiveEndpointsRandomizesNewCandidates(t *testing.T) {
 	endpoints := activeSetEndpoints(1, 2, 3)
 
 	selected, _ := selectActiveEndpoints(
-		nil, nil, nil, endpoints, activeSetPriorities(endpoints), 2, reverseRand{},
+		t, nil, endpoints, activeSetPriorities(endpoints), 2, reverseRand{},
 	)
 
 	require.Equal(t, []endpoint.Endpoint{endpoints[2], endpoints[1]}, selected)
 }
 
+func TestActiveExcludedPinDoesNotConsumeSelectionSlot(t *testing.T) {
+	endpoints := activeSetEndpoints(1, 2)
+	priorities := activeSetPriorities(endpoints)
+	priorities[1].Excluded = true
+	pinned := testBalancerConn(t, endpoints[1], false)
+	pinned.priority.Excluded = true
+	pinned.inFlight.Add(1)
+	previous := makeConnectionsState([]*balancerConn{pinned}, nil)
+
+	for _, random := range []xrand.Rand{noShuffleRand{}, reverseRand{}} {
+		selected, got := selectActiveEndpoints(t, previous, endpoints, priorities, 1, random)
+		require.Equal(t, endpoints, selected)
+		require.Equal(t, priorities, got)
+	}
+}
+
 func TestSelectActiveEndpointsDoesNotTreatPinnedOverflowAsSticky(t *testing.T) {
 	endpoints := activeSetEndpoints(1, 2, 3)
-	previous := []conn.Conn{
-		activeSetConn(endpoints[1], state.Online),
-		activeSetConn(endpoints[0], state.Online),
+	previous := []*balancerConn{
+		testBalancerConn(t, endpoints[1], false),
+		testBalancerConn(t, endpoints[0], false),
 	}
-	previousPriorities := []policy.EndpointPriority{
-		{Key: endpoints[1].Key()},
-		{Key: endpoints[0].Key(), Excluded: true},
-	}
+	previous[1].priority.Excluded = true
 
 	selected, _ := selectActiveEndpoints(
-		previous, nil, previousPriorities, endpoints, activeSetPriorities(endpoints), 1, noShuffleRand{},
+		t, makeConnectionsState(previous, nil),
+		endpoints, activeSetPriorities(endpoints), 1, noShuffleRand{},
 	)
 
 	require.Equal(t, []endpoint.Endpoint{endpoints[1]}, selected)
@@ -159,6 +166,28 @@ func TestCompareActiveEndpointCandidatesPlacesUsableFirst(t *testing.T) {
 		activeEndpointCandidate{usable: false},
 		activeEndpointCandidate{usable: true},
 	))
+}
+
+func selectActiveEndpoints(
+	t *testing.T,
+	previous *connectionsState,
+	endpoints []endpoint.Endpoint,
+	priorities []policy.EndpointPriority,
+	limit int,
+	random xrand.Rand,
+) ([]endpoint.Endpoint, []policy.EndpointPriority) {
+	ctx := t.Context()
+	pool := conn.NewPool(ctx, config.New())
+	t.Cleanup(func() { require.NoError(t, pool.RemoveRef(ctx)) })
+	b := &Balancer{pool: pool, policy: policy.WithMaxConnections(policy.Policy{}, limit), random: random}
+	connections, err := b.acquireDiscoveredConnections(previous, endpoints, priorities)
+	require.NoError(t, err)
+	selected := make([]endpoint.Endpoint, 0, len(connections))
+	for _, connection := range connections {
+		selected = append(selected, connection.Endpoint())
+	}
+
+	return selected, connectionPriorities(connections)
 }
 
 func activeSetEndpoints(nodeIDs ...uint32) []endpoint.Endpoint {
@@ -177,14 +206,6 @@ func activeSetPriorities(endpoints []endpoint.Endpoint) []policy.EndpointPriorit
 	}
 
 	return result
-}
-
-func activeSetConn(candidate endpoint.Endpoint, connectionState state.State) conn.Conn {
-	return &mock.Conn{
-		AddrField:   candidate.Address(),
-		NodeIDField: candidate.NodeID(),
-		StateField:  connectionState,
-	}
 }
 
 type noShuffleRand struct{}

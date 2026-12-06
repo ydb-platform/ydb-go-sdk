@@ -1,3 +1,13 @@
+* Added automatic long polling for endpoint discovery when supported by the server
+* Changed `OnBalancerUpdate` to start after the balancer publishes a snapshot. Rejected updates no longer change `driver.balancer.endpoints` or increment `driver.balancer.updates`
+* Removed the extra discovery cycle before closing unused endpoint channels. Removing the last reference now interrupts active RPCs immediately
+* Deferred channel creation for endpoints excluded by a strict balancing policy until a caller requests the node by ID
+* Changed pooled channels to use `grpc.NewClient`. Pooled channels ignore blocking dial options such as `grpc.WithBlock`. Discovery and username/password login still honor them
+* Changed endpoint bans and load accounting to be local to each balancer. Drivers created with `Driver.With` still share gRPC channels
+* Changed `OnConnStateChange` and `driver.conns` to track open gRPC transports. Endpoint bans are reported separately through `OnConnBan` and `driver.conn.banned`
+* Deprecated `trace.Driver.OnConnDial` and `trace.Driver.OnConnPark`. The driver no longer emits these events
+* Changed `WithConnectionTTL` to use gRPC idle mode so active streams keep their transport open even between messages. An unset or zero TTL previously disabled SDK idle parking and now uses the gRPC idle timeout (30 minutes by default). To keep idle transports open, leave the TTL unset and pass `ydb.With(config.WithGrpcOptions(grpc.WithIdleTimeout(0)))`
+
 ## v3.158.14
 * Fixed stream context cleanup when reading the first scripting, table read or scan query response fails
 * Fixed lost operation and context errors in Discovery().Discover

@@ -8,7 +8,7 @@ import (
 )
 
 func TestCompose(t *testing.T) {
-	tracefuzz.TestCompose(t, Compose, WithDriverPanicCallback)
+	tracefuzz.TestCompose(t, Compose, WithDriverPanicCallback, "OnConnDial", "OnConnPark")
 }
 
 func TestHooks(t *testing.T) {
@@ -26,10 +26,8 @@ func TestHooks(t *testing.T) {
 		DriverOnConnStreamSendMsg,
 		DriverOnConnStreamCloseSend,
 		DriverOnConnStreamFinish,
-		DriverOnConnDial,
 		DriverOnConnBan,
 		DriverOnConnAllow,
-		DriverOnConnPark,
 		DriverOnConnClose,
 		DriverOnRepeaterWakeUp,
 		DriverOnBalancerInit,
