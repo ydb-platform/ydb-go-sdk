@@ -199,19 +199,7 @@ func (b *Balancer) clusterDiscoveryAttemptWithDial(ctx context.Context) (finalEr
 	return nil
 }
 
-func (b *Balancer) clusterDiscoveryAttempt(ctx context.Context, cc *grpc.ClientConn) (finalErr error) {
-	onDone := gtrace.DriverOnBalancerClusterDiscoveryAttempt(
-		b.driverConfig.Trace(), &ctx,
-		stack.FunctionID(
-			"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer.(*Balancer).clusterDiscoveryAttempt",
-		),
-		b.address,
-		b.driverConfig.Database(),
-	)
-	defer func() {
-		onDone(finalErr)
-	}()
-
+func (b *Balancer) clusterDiscoveryAttempt(ctx context.Context, cc *grpc.ClientConn) error {
 	endpoints, location, err := b.discover(ctx, cc)
 	if err != nil {
 		return xerrors.WithStackTrace(err)
