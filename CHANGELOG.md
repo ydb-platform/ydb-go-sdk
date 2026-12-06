@@ -1,3 +1,5 @@
+* Fixed `ydb.WithConnectionString` with a connection string without user info, which dropped static credentials set earlier by `ydb.WithStaticCredentials`, `ydb.WithStaticCredentialsLogin` or `ydb.WithStaticCredentialsPassword`
+
 ## v3.158.14
 * Fixed stream context cleanup when reading the first scripting, table read or scan query response fails
 * Fixed lost operation and context errors in Discovery().Discover
