@@ -1,3 +1,5 @@
+* Fixed wrong `WrittenOffsetMin` and `WrittenOffsetMax` values reported to `trace.Topic.OnWriterReceiveResult` (and the `written_offset_min`/`written_offset_max` log fields), which were calculated by comparing written offsets with the minimal sequence number
+
 ## v3.158.13
 * Fixed `topic.Client.Create` not sending operation params (sync operation mode, `ydb.WithOperationTimeout` and `ydb.WithOperationCancelAfter` values) in the create topic request
 * Fixed `sugar.Result`, which dropped non-EOF errors of `NextResultSet` and `NextRow` and always returned `nil` from `Err()`, so a failed read looked like a normal end of rows
