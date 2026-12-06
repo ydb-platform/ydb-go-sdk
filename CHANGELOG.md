@@ -1,3 +1,4 @@
+## v3.158.15
 * Fixed nil pointer dereference panic in `ydb.WithCertificate`, `ydb.WithCertificatesFromFile` and `ydb.WithCertificatesFromPem` when they are applied after `ydb.WithTLSConfig` and the TLS config passed to `ydb.WithTLSConfig` has no `RootCAs`
 * Fixed `ydb.WithConnectionString` with a connection string without user info, which dropped static credentials set earlier by `ydb.WithStaticCredentials`, `ydb.WithStaticCredentialsLogin` or `ydb.WithStaticCredentialsPassword`
 
