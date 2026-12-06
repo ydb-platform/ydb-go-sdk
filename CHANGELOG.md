@@ -1,3 +1,5 @@
+* Fixed nil pointer dereference panic in `query.WithCommit` execute option when it is applied without a transaction control, for example in `db.Query().Exec(ctx, sql, query.WithCommit())`
+
 ## v3.158.13
 * Fixed `topic.Client.Create` not sending operation params (sync operation mode, `ydb.WithOperationTimeout` and `ydb.WithOperationCancelAfter` values) in the create topic request
 * Fixed `sugar.Result`, which dropped non-EOF errors of `NextResultSet` and `NextRow` and always returned `nil` from `Err()`, so a failed read looked like a normal end of rows
