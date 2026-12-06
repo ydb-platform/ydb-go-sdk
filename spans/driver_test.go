@@ -21,14 +21,6 @@ func BenchmarkTraceparent(b *testing.B) {
 	}
 }
 
-type rpcAdapter struct {
-	recordingAdapter
-
-	parent recordedSpan
-}
-
-func (a *rpcAdapter) SpanFromContext(context.Context) Span { return &a.parent }
-
 func TestDriverRPCTracing(t *testing.T) {
 	adapter := &rpcAdapter{}
 	d := driver(adapter)
@@ -50,3 +42,11 @@ func TestDriverRPCTracing(t *testing.T) {
 		require.Equal(t, int64(7), span.attr(AttrYDBNodeID))
 	}
 }
+
+type rpcAdapter struct {
+	recordingAdapter
+
+	parent recordedSpan
+}
+
+func (a *rpcAdapter) SpanFromContext(context.Context) Span { return &a.parent }
