@@ -1,3 +1,4 @@
+* Fixed stream context cleanup when reading the first scripting, table read or scan query response fails
 * Fixed lost operation and context errors in Discovery().Discover
 * Fixed duplicate `OnBalancerClusterDiscoveryAttempt` events. `driver.balancer.discoveries` now counts each attempt once, including dial failures
 
