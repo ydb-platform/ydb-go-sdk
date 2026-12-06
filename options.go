@@ -412,11 +412,11 @@ func MergeOptions(opts ...Option) Option {
 	}
 }
 
-// WithDiscoveryInterval sets the interval between scheduled full cluster discovery calls.
-// Forced refreshes and retries can run between scheduled calls.
-// Servers supporting long polling can report endpoint changes sooner.
+// WithDiscoveryInterval sets the discovery interval when the server returns no snapshot hash.
+// With a hash, the driver long polls continuously and uses this interval to slow down
+// repeated fast responses or failed polls.
 // A negative interval is supported only with balancers.SingleConn; other policies
-// require periodic discovery and make driver initialization return an error.
+// require background discovery and make driver initialization return an error.
 func WithDiscoveryInterval(discoveryInterval time.Duration) Option {
 	return func(ctx context.Context, d *Driver) error {
 		d.discoveryOptions = append(d.discoveryOptions, discoveryConfig.WithInterval(discoveryInterval))

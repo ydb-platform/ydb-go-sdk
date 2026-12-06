@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jonboulle/clockwork"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/ydb-platform/ydb-go-genproto/Ydb_Discovery_V1"
@@ -175,12 +176,12 @@ func TestApplyDiscoveredEndpointsMaxConnections(t *testing.T) {
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{endpoints[2], endpoints[1], endpoints[0]}, ""))
 	require.ElementsMatch(t, []uint32{1, 2}, activeNodeIDs(b), "healthy active set must remain sticky")
 
-	forceCalls := 0
-	b.discoveryLoop = &discoveryWorker{stop: func() {}, interrupt: func() { forceCalls++ }}
 	banned := connByNodeID(b, 1)
 	b.ban(ctx, banned, errors.New("overloaded"))
-	b.ban(ctx, banned, errors.New("duplicate overloaded"))
-	require.Equal(t, 1, forceCalls, "only the first ban transition must force discovery")
+	selected, err := b.nextConn(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, selected.NodeID())
+	require.ElementsMatch(t, []uint32{1, 2}, activeNodeIDs(b))
 
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
 	require.Equal(t, []uint32{2, 3}, activeNodeIDs(b), "a banned connection must free its active-set slot")
@@ -617,14 +618,12 @@ func TestBalancer_Close(t *testing.T) {
 
 		stopCalled := make(chan struct{})
 		closeMuFreeDuringStop := false
-		b.discoveryLoop = &discoveryWorker{
-			stop: func() {
-				if b.closeMu.TryLock() {
-					closeMuFreeDuringStop = true
-					b.closeMu.Unlock()
-				}
-				close(stopCalled)
-			},
+		b.stopDiscovery = func() {
+			if b.closeMu.TryLock() {
+				closeMuFreeDuringStop = true
+				b.closeMu.Unlock()
+			}
+			close(stopCalled)
 		}
 
 		require.NoError(t, b.Close(ctx))
@@ -732,9 +731,12 @@ func TestBalancer_CloseWhileDiscoveryDialInFlight(t *testing.T) {
 		driverConfig: cfg,
 		pool:         pool,
 	}
-	b.startDiscovery(discoveryConfig.New(), nil)
+	const interval = time.Minute
+	clock := clockwork.NewFakeClock()
+	b.startDiscovery(discoveryConfig.New(discoveryConfig.WithInterval(interval), discoveryConfig.WithClock(clock)), nil)
 	t.Cleanup(func() { _ = b.Close(context.WithoutCancel(ctx)) })
-	b.forceDiscovery()
+	require.NoError(t, clock.BlockUntilContext(ctx, 1))
+	clock.Advance(interval)
 
 	select {
 	case <-dialStarted:
@@ -907,7 +909,7 @@ func TestNew(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, b.connections().All(), 1)
 		require.Equal(t, "bootstrap:2135", b.connections().All()[0].Endpoint().Address())
-		require.Nil(t, b.discoveryLoop)
+		require.Nil(t, b.stopDiscovery)
 		require.NoError(t, b.Close(ctx))
 	})
 	t.Run("non-single policy requires periodic discovery", func(t *testing.T) {
@@ -923,7 +925,7 @@ func TestNew(t *testing.T) {
 	})
 }
 
-func TestBalancerForcesDiscoveryWhenMostConnectionsAreBanned(t *testing.T) {
+func TestBalancerSelectsHealthyFallbackAfterBans(t *testing.T) {
 	ctx := t.Context()
 	preferred := userBalancerConn(t, 1, "preferred", false)
 	firstFallback := userBalancerConn(t, 2, "fallback", false)
@@ -934,28 +936,29 @@ func TestBalancerForcesDiscoveryWhenMostConnectionsAreBanned(t *testing.T) {
 			return candidate.Location() == "preferred"
 		},
 	)
-	forceCalls := 0
-	pool := conn.NewPool(ctx, config.New())
+	var bannedNodeIDs []uint32
+	cfg := config.New(config.WithTrace(trace.Driver{
+		OnConnBan: func(info trace.DriverConnBanStartInfo) func(trace.DriverConnBanDoneInfo) {
+			bannedNodeIDs = append(bannedNodeIDs, info.Endpoint.NodeID())
+
+			return nil
+		},
+	}))
+	pool := conn.NewPool(ctx, cfg)
 	defer func() { require.NoError(t, pool.RemoveRef(ctx)) }()
-	balancer := &Balancer{
-		driverConfig: config.New(), pool: pool,
-		discoveryLoop: &discoveryWorker{interrupt: func() { forceCalls++ }},
-	}
+	balancer := &Balancer{driverConfig: cfg, pool: pool}
 	balancer.connectionsState.Store(newConnectionsStateWithPolicy(
 		[]*balancerConn{preferred, firstFallback, secondFallback}, p, policy.Info{},
 	))
 
 	balancer.ban(ctx, preferred, errors.New("preferred unavailable"))
-	require.Zero(t, forceCalls, "one banned preferred endpoint is less than half of all connections")
-
 	selected, err := balancer.nextConn(ctx)
 	require.NoError(t, err)
 	require.True(t, selected == firstFallback || selected == secondFallback)
 
 	balancer.ban(ctx, firstFallback, errors.New("first fallback unavailable"))
-	require.Equal(t, 1, forceCalls, "two of three banned connections must force discovery")
 	balancer.ban(ctx, firstFallback, errors.New("duplicate ban"))
-	require.Equal(t, 1, forceCalls, "remaining above the threshold must not force discovery repeatedly")
+	require.Equal(t, []uint32{1, 2}, bannedNodeIDs)
 
 	selected, err = balancer.nextConn(ctx)
 	require.NoError(t, err)
@@ -1171,8 +1174,7 @@ func TestDiscoveryCredentialsReturnTokenAfterDeadline(t *testing.T) {
 	defer cancel(nil)
 	ctx := discoveryDeadlineContext{Context: t.Context(), canceled: canceled}
 	b := &Balancer{
-		driverConfig:  config.New(config.WithCredentials(lateCredentials{expire: cancel})),
-		discoveryLoop: &discoveryWorker{},
+		driverConfig: config.New(config.WithCredentials(lateCredentials{expire: cancel})),
 		discover: func(ctx context.Context, _ *grpc.ClientConn, _ []byte) (internalDiscovery.Snapshot, error) {
 			t.Error("discovery RPC started after credential lookup expired")
 
@@ -1184,7 +1186,6 @@ func TestDiscoveryCredentialsReturnTokenAfterDeadline(t *testing.T) {
 
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Empty(t, hash)
-	require.True(t, b.discoveryLoop.pollAt.IsZero())
 }
 
 func TestClusterDiscoveryAttemptReturnsLocalDCDetectorError(t *testing.T) {
@@ -1974,7 +1975,7 @@ func TestBalancerDiscoveryDropClosesGRPC(t *testing.T) {
 		require.NoError(t, pool.RemoveRef(ctx))
 	}()
 
-	balancer, err := New(ctx, cfg, pool, discoveryConfig.WithInterval(0))
+	balancer, err := New(ctx, cfg, pool, discoveryConfig.WithClock(clockwork.NewFakeClock()))
 	require.NoError(t, err)
 	defer func() { _ = balancer.Close(ctx) }()
 
@@ -2000,16 +2001,14 @@ func TestBalancerDiscoveryDropClosesGRPC(t *testing.T) {
 	_, err = stream.Recv()
 	require.NoError(t, err)
 	previous := balancer.connections()
-	balancer.forceDiscovery()
-	require.Eventually(t, func() bool {
-		return balancer.connections() != previous
-	}, time.Second, time.Millisecond)
+	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, nil)
+	require.NoError(t, err)
+	require.NotSame(t, previous, balancer.connections())
 	require.EqualValues(t, 1, connByNodeID(balancer, node2).inFlight.Load())
 	server.setNodeIDs([]uint32{node1})
-	balancer.forceDiscovery()
-	require.Eventually(t, func() bool {
-		return node2Channel.GetState() == connectivity.Shutdown
-	}, time.Second, time.Millisecond)
+	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, nil)
+	require.NoError(t, err)
+	require.Equal(t, connectivity.Shutdown, node2Channel.GetState())
 	require.Equal(t, []uint32{node1}, activeNodeIDs(balancer))
 	_, err = stream.Recv()
 	require.Error(t, err)
@@ -2048,7 +2047,7 @@ func TestBalancerDiscoveryDropDestroysParkedConnection(t *testing.T) {
 		require.NoError(t, pool.RemoveRef(ctx))
 	}()
 
-	balancer, err := New(ctx, cfg, pool, discoveryConfig.WithInterval(0))
+	balancer, err := New(ctx, cfg, pool, discoveryConfig.WithClock(clockwork.NewFakeClock()))
 	require.NoError(t, err)
 	defer func() { _ = balancer.Close(ctx) }()
 
@@ -2068,10 +2067,9 @@ func TestBalancerDiscoveryDropDestroysParkedConnection(t *testing.T) {
 	require.Eventually(t, isParked, time.Second, 10*time.Millisecond)
 
 	server.setNodeIDs([]uint32{node1})
-	balancer.forceDiscovery()
-	require.Eventually(t, func() bool {
-		return node2Conn.State() == state.Destroyed
-	}, time.Second, time.Millisecond)
+	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, nil)
+	require.NoError(t, err)
+	require.Equal(t, state.Destroyed, node2Conn.State())
 	require.Equal(t, connectivity.Shutdown, node2Channel.GetState())
 	require.NoError(t, balancer.Close(ctx))
 }

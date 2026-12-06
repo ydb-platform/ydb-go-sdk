@@ -83,20 +83,14 @@ func TestAdaptiveDiscovery(t *testing.T) {
 	pollB.reply <- discoveryReply{hash: "C", node: 4}
 	d.next("C").reply <- discoveryReply{node: 5}
 
-	d.advance(interval - 750*time.Millisecond)
+	d.advance(interval)
 	periodic := d.next("")
 	require.Equal(t, []uint32{5}, activeNodeIDs(d.balancer))
 	periodic.reply <- discoveryReply{hash: "D", node: 6}
 	pollD := d.next("D")
 	require.Equal(t, []uint32{6}, activeNodeIDs(d.balancer))
-	d.balancer.forceDiscovery()
-	d.waitCanceled(pollD)
-	d.next("").reply <- discoveryReply{hash: "E", node: 7}
-	d.advance(250 * time.Millisecond)
-	pollE := d.next("E")
-	require.Equal(t, []uint32{7}, activeNodeIDs(d.balancer))
 	d.close()
-	d.waitCanceled(pollE)
+	d.waitCanceled(pollD)
 }
 
 func TestDiscoveryAlternatingHashes(t *testing.T) {
@@ -104,92 +98,18 @@ func TestDiscoveryAlternatingHashes(t *testing.T) {
 	d := newDiscoveryTest(t, interval, "A")
 	d.next("A").reply <- discoveryReply{hash: "B", node: 1}
 	d.advance(250 * time.Millisecond)
-	d.next("B").reply <- discoveryReply{hash: "A", node: 1}
+	poll := d.next("B")
+	d.clock.Advance(50 * time.Millisecond)
+	poll.reply <- discoveryReply{hash: "A", node: 1}
 
-	d.advance(interval - 250*time.Millisecond)
-	d.next("").reply <- discoveryReply{hash: "C", node: 2}
-	d.advance(250 * time.Millisecond)
-	d.next("C")
-	require.Equal(t, []uint32{2}, activeNodeIDs(d.balancer))
+	d.advance(interval)
+	d.next("A")
 }
 
-func TestDiscoveryPollErrorRecovery(t *testing.T) {
-	const interval = 10 * time.Second
-	d := newDiscoveryTest(t, interval, "A")
-	unavailable := status.Error(codes.Unavailable, "discovery unavailable")
-	d.next("A").reply <- discoveryReply{err: status.Error(codes.DeadlineExceeded, "server deadline")}
-
-	d.advance(time.Second)
-	full := d.next("")
-	require.Equal(t, []uint32{1}, activeNodeIDs(d.balancer))
-	full.reply <- discoveryReply{hash: "B", node: 2}
-	d.next("B").reply <- discoveryReply{err: unavailable}
-
-	d.advance(time.Second)
-	d.next("").reply <- discoveryReply{hash: "C", node: 3}
-	d.advance(interval - 2*time.Second)
-	d.next("").reply <- discoveryReply{hash: "C", node: 3}
-	d.advance(time.Second)
-	d.next("C").reply <- discoveryReply{hash: "D", node: 4}
-	d.advance(250 * time.Millisecond)
-	d.next("D").reply <- discoveryReply{err: unavailable}
-
-	d.advance(time.Second)
-	d.next("").reply <- discoveryReply{hash: "E", node: 5}
-	d.next("E")
-	require.Equal(t, []uint32{5}, activeNodeIDs(d.balancer))
-}
-
-func TestDiscoveryTrace(t *testing.T) {
-	var starts, finishes, wakeups []string
-	var failure error
-	starting := make(chan struct{})
-	d := newDiscoveryTest(t, time.Minute, "A", config.WithTrace(trace.Driver{
-		OnBalancerClusterDiscoveryAttempt: func(info trace.DriverBalancerClusterDiscoveryAttemptStartInfo) func(
-			trace.DriverBalancerClusterDiscoveryAttemptDoneInfo,
-		) {
-			event := discovery.EventType(*info.Context)
-			starts = append(starts, event)
-
-			return func(done trace.DriverBalancerClusterDiscoveryAttemptDoneInfo) {
-				finishes = append(finishes, event)
-				failure = errors.Join(failure, done.Error)
-			}
-		},
-		OnRepeaterWakeUp: func(info trace.DriverRepeaterWakeUpStartInfo) func(trace.DriverRepeaterWakeUpDoneInfo) {
-			wakeups = append(wakeups, info.Event)
-			if info.Event == discovery.EventTick {
-				close(starting)
-				<-(*info.Context).Done()
-			}
-
-			return func(done trace.DriverRepeaterWakeUpDoneInfo) {
-				failure = errors.Join(failure, done.Error)
-			}
-		},
-	}))
-	select {
-	case <-starting:
-	case <-d.timedOut:
-		t.Fatal("poll did not start")
-	}
-	d.balancer.forceDiscovery()
-	full := d.next("")
-	d.close()
-	d.waitCanceled(full)
-
-	require.NoError(t, failure)
-	require.Equal(t, []string{"tick", "force"}, wakeups)
-	require.Equal(t, []string{"init", "tick", "force"}, starts)
-	require.Equal(t, starts, finishes)
-}
-
-func TestDiscoveryForceCoalesces(t *testing.T) {
-	const interval = 2 * time.Second
-	// Simulate a slow setup before the first RPC starts.
+func TestDiscoveryPollIntervalStartsWithRequest(t *testing.T) {
 	clock := make(chan *discoveryTestClock, 1)
 	var once sync.Once
-	d := newDiscoveryTest(t, interval, "A", config.WithTrace(trace.Driver{
+	d := newDiscoveryTest(t, time.Minute, "A", config.WithTrace(trace.Driver{
 		OnRepeaterWakeUp: func(info trace.DriverRepeaterWakeUpStartInfo) func(trace.DriverRepeaterWakeUpDoneInfo) {
 			once.Do(func() {
 				select {
@@ -204,94 +124,165 @@ func TestDiscoveryForceCoalesces(t *testing.T) {
 	}))
 	clock <- d.clock
 	d.next("A").reply <- discoveryReply{hash: "B", node: 2}
-	d.wait(250 * time.Millisecond)
-	d.clock.Advance(250*time.Millisecond - time.Nanosecond)
-	d.balancer.forceDiscovery()
-	full := d.next("")
-
-	d.forceConcurrently()
-	d.clock.Advance(time.Nanosecond)
-	full.reply <- discoveryReply{hash: "C", node: 3}
-	d.next("C")
-	require.Equal(t, []uint32{3}, activeNodeIDs(d.balancer))
+	d.advance(250 * time.Millisecond)
+	d.next("B")
 }
 
-func TestDiscoveryForceAfterPublication(t *testing.T) {
-	force := make(chan func(), 1)
+func TestDiscoveryPollErrorRecovery(t *testing.T) {
+	const interval = 10 * time.Second
+	d := newDiscoveryTest(t, interval, "A")
+	unavailable := status.Error(codes.Unavailable, "discovery unavailable")
+	first := d.next("A")
+	banned := connByNodeID(d.balancer, 1)
+	d.balancer.ban(t.Context(), banned, unavailable)
+	first.reply <- discoveryReply{err: status.Error(codes.DeadlineExceeded, "server deadline")}
+
+	d.advance(time.Second)
+	full := d.next("")
+	require.True(t, banned.banned.Load())
+	require.Equal(t, []uint32{1}, activeNodeIDs(d.balancer))
+	full.reply <- discoveryReply{hash: "B", node: 2}
+	poll := d.next("B")
+	d.clock.Advance(500 * time.Millisecond)
+	poll.reply <- discoveryReply{err: unavailable}
+
+	d.advance(time.Second)
+	d.next("").reply <- discoveryReply{hash: "C", node: 3}
+	d.advance(interval - time.Second)
+	poll = d.next("C")
+	require.Equal(t, []uint32{3}, activeNodeIDs(d.balancer))
+	d.clock.Advance(500 * time.Millisecond)
+	poll.reply <- discoveryReply{hash: "D", node: 4}
+	d.next("D").reply <- discoveryReply{err: unavailable}
+
+	d.advance(time.Second)
+	d.next("").reply <- discoveryReply{hash: "E", node: 5}
+	d.next("E")
+	require.Equal(t, []uint32{5}, activeNodeIDs(d.balancer))
+}
+
+func TestDiscoveryPollRetryBackoff(t *testing.T) {
+	for _, tt := range []struct {
+		interval time.Duration
+		delays   []int
+	}{
+		{3 * time.Second, []int{1, 2, 3, 3}},
+		{2 * time.Minute, []int{1, 2, 4, 8, 16, 32, 32, 25}},
+	} {
+		t.Run(tt.interval.String(), func(t *testing.T) {
+			d := newDiscoveryTest(t, tt.interval, "A")
+			unavailable := status.Error(codes.Unavailable, "discovery unavailable")
+			request := d.next("A")
+			for _, delay := range tt.delays {
+				request.reply <- discoveryReply{err: unavailable}
+				d.advance(time.Duration(delay) * time.Second)
+				request = d.next("")
+			}
+			require.Equal(t, []uint32{1}, activeNodeIDs(d.balancer))
+			request.reply <- discoveryReply{hash: "B", node: 2}
+			d.next("B")
+			require.Equal(t, []uint32{2}, activeNodeIDs(d.balancer))
+		})
+	}
+}
+
+func TestDiscoveryTrace(t *testing.T) {
+	var starts, finishes, wakeups []string
+	var failure error
 	d := newDiscoveryTest(t, time.Minute, "", config.WithTrace(trace.Driver{
-		OnBalancerUpdate: func(trace.DriverBalancerUpdateStartInfo) func(trace.DriverBalancerUpdateDoneInfo) {
-			return func(trace.DriverBalancerUpdateDoneInfo) {
-				select {
-				case f := <-force:
-					f()
-				default:
-				}
+		OnBalancerClusterDiscoveryAttempt: func(info trace.DriverBalancerClusterDiscoveryAttemptStartInfo) func(
+			trace.DriverBalancerClusterDiscoveryAttemptDoneInfo,
+		) {
+			event := discovery.EventType(*info.Context)
+			starts = append(starts, event)
+
+			return func(done trace.DriverBalancerClusterDiscoveryAttemptDoneInfo) {
+				finishes = append(finishes, event)
+				failure = errors.Join(failure, done.Error)
+			}
+		},
+		OnRepeaterWakeUp: func(info trace.DriverRepeaterWakeUpStartInfo) func(trace.DriverRepeaterWakeUpDoneInfo) {
+			wakeups = append(wakeups, info.Event)
+
+			return func(done trace.DriverRepeaterWakeUpDoneInfo) {
+				failure = errors.Join(failure, done.Error)
 			}
 		},
 	}))
-	force <- d.balancer.forceDiscovery
-	d.balancer.forceDiscovery()
+	d.advance(time.Minute)
 	d.next("").reply <- discoveryReply{hash: "A", node: 2}
-	d.next("")
-	require.Equal(t, []uint32{2}, activeNodeIDs(d.balancer))
-}
+	poll := d.next("A")
+	d.close()
+	d.waitCanceled(poll)
 
-func TestDiscoveryForcePreservesBackoff(t *testing.T) {
-	const interval = 10 * time.Second
-	d := newDiscoveryTest(t, interval, "")
-	unavailable := status.Error(codes.Unavailable, "discovery unavailable")
-
-	d.wait(interval)
-	d.balancer.forceDiscovery()
-	full := d.next("")
-	d.forceConcurrently()
-	full.reply <- discoveryReply{err: unavailable}
-
-	d.wait(time.Second)
-	d.forceConcurrently()
-	d.clock.Advance(time.Second)
-	d.next("").reply <- discoveryReply{err: unavailable}
-	d.wait(2 * time.Second)
-	d.forceConcurrently()
-	d.clock.Advance(2 * time.Second)
-	recovery := d.next("")
-	require.Equal(t, []uint32{1}, activeNodeIDs(d.balancer))
-	recovery.reply <- discoveryReply{node: 2}
-
-	d.advance(interval - 3*time.Second)
-	d.next("").reply <- discoveryReply{err: unavailable}
-	d.advance(time.Second)
-	d.next("")
-	require.Equal(t, []uint32{2}, activeNodeIDs(d.balancer))
+	require.NoError(t, failure)
+	require.Equal(t, []string{"tick", "tick"}, wakeups)
+	require.Equal(t, []string{"init", "tick", "tick"}, starts)
+	require.Equal(t, starts, finishes)
 }
 
 func TestDiscoveryPollDeadlineKeepsSnapshot(t *testing.T) {
-	const interval = 2*time.Minute + 10*time.Second
+	const interval = 10 * time.Second
 	deadlines, opt := discoveryDeadlines()
-	d := newDiscoveryTest(t, interval, "A", opt)
-	unavailable := status.Error(codes.Unavailable, "discovery unavailable")
+	var updates int
+	var allows []trace.DriverConnAllowStartInfo
+	var allowStates []trace.ConnState
+	var failure error
+	d := newDiscoveryTestWithNodes(t, interval, "A", []uint32{1, 2}, opt,
+		config.WithBalancer(userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 2)),
+		config.WithTrace(trace.Driver{
+			OnBalancerUpdate: func(trace.DriverBalancerUpdateStartInfo) func(trace.DriverBalancerUpdateDoneInfo) {
+				updates++
 
-	d.next("A").reply <- discoveryReply{err: unavailable}
-	d.advance(time.Second)
-	d.next("").reply <- discoveryReply{hash: "B", node: 2}
+				return nil
+			},
+			OnConnAllow: func(info trace.DriverConnAllowStartInfo) func(trace.DriverConnAllowDoneInfo) {
+				allows = append(allows, info)
 
-	poll := d.next("B")
-	state := d.balancer.connections()
+				return func(done trace.DriverConnAllowDoneInfo) {
+					allowStates = append(allowStates, done.State)
+				}
+			},
+			OnRepeaterWakeUp: func(trace.DriverRepeaterWakeUpStartInfo) func(trace.DriverRepeaterWakeUpDoneInfo) {
+				return func(done trace.DriverRepeaterWakeUpDoneInfo) {
+					failure = errors.Join(failure, done.Error)
+				}
+			},
+		}),
+	)
+	poll := d.next("A")
+	connections := d.balancer.connections()
+	first := connByNodeID(d.balancer, 1)
+	second := connByNodeID(d.balancer, 2)
+	require.NotNil(t, first)
+	require.NotNil(t, second)
+	first.inFlight.Store(3)
+	second.inFlight.Store(4)
+	previousState := first.State()
+
+	d.balancer.ban(t.Context(), first, errors.New("temporary failure"))
+	require.True(t, first.banned.Load())
+	require.Same(t, second, connections.Next())
+
 	for range 2 {
 		d.expire(poll, deadlines, time.Minute)
-		poll = d.next("B")
-		require.Same(t, state, d.balancer.connections())
+		poll = d.next("A")
+		require.Same(t, connections, d.balancer.connections())
+		require.Same(t, first, connByNodeID(d.balancer, 1))
+		require.Same(t, first, connections.Next())
+		require.False(t, first.banned.Load())
+		require.Equal(t, previousState, first.State())
+		require.EqualValues(t, 3, first.inFlight.Load())
 	}
-	d.expire(poll, deadlines, 9*time.Second)
-	full := d.next("")
-	require.Same(t, state, d.balancer.connections())
-	full.reply <- discoveryReply{hash: "C", node: 3}
+	d.close()
+	d.waitCanceled(poll)
 
-	d.next("C").reply <- discoveryReply{err: unavailable}
-	d.advance(time.Second)
-	d.next("").reply <- discoveryReply{hash: "D", node: 4}
-	d.next("D")
-	require.Equal(t, []uint32{4}, activeNodeIDs(d.balancer))
+	require.NoError(t, failure)
+	require.Equal(t, 1, updates, "only bootstrap publishes endpoints")
+	require.Len(t, allows, 1)
+	require.EqualValues(t, 1, allows[0].Endpoint.NodeID())
+	require.Equal(t, state.Banned, allows[0].State)
+	require.Equal(t, []trace.ConnState{previousState}, allowStates)
 }
 
 func TestDiscoveryPollClosesDroppedConnections(t *testing.T) {
@@ -332,17 +323,7 @@ func TestDiscoveryCloseWhileWaiting(t *testing.T) {
 	t.Run("periodic", func(t *testing.T) {
 		d := newDiscoveryTest(t, interval, "")
 		d.wait(interval)
-		forceDone := make(chan struct{})
-		go func() {
-			defer close(forceDone)
-			d.forceConcurrently()
-		}()
 		d.close()
-		select {
-		case <-forceDone:
-		case <-d.timedOut:
-			t.Fatal("concurrent Force calls did not finish")
-		}
 	})
 	t.Run("backoff", func(t *testing.T) {
 		d := newDiscoveryTest(t, interval, "")
@@ -415,12 +396,20 @@ type discoveryTest struct {
 
 func newDiscoveryTest(t *testing.T, interval time.Duration, initialHash string, opts ...config.Option) *discoveryTest {
 	t.Helper()
+
+	return newDiscoveryTestWithNodes(t, interval, initialHash, nil, opts...)
+}
+
+func newDiscoveryTestWithNodes(
+	t *testing.T, interval time.Duration, initialHash string, nodes []uint32, opts ...config.Option,
+) *discoveryTest {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	t.Cleanup(cancel)
 	clock := &discoveryTestClock{FakeClock: clockwork.NewFakeClock(), waits: make(chan time.Duration, 16)}
 	requests := make(chan discoveryRequest, 1)
 	var calls atomic.Uint32
-	server := mock.Server(t, mock.WithListEndpoints(func(
+	server := mock.Server(t, mock.WithClusterNodes(nodes...), mock.WithListEndpoints(func(
 		ctx context.Context, req *Ydb_Discovery.ListEndpointsRequest, res *Ydb_Discovery.ListEndpointsResult,
 	) error {
 		deadline, _ := ctx.Deadline()
@@ -539,18 +528,6 @@ func (d *discoveryTest) close() {
 	case <-d.timedOut:
 		d.t.Fatal("balancer did not close")
 	}
-}
-
-func (d *discoveryTest) forceConcurrently() {
-	var wg sync.WaitGroup
-	for range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			d.balancer.forceDiscovery()
-		}()
-	}
-	wg.Wait()
 }
 
 // Keep the real deadline visible to gRPC, and let the test expire it in flight.

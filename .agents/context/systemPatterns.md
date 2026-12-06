@@ -53,7 +53,7 @@ Balanced service clients receive the same `*balancerWithMeta` (implements `grpc.
 
 - `Invoke()` / `NewStream()` inject `meta.Meta` into context, then delegate to `internal/balancer.Balancer`.
 - `Balancer.acquireConn` selects an endpoint from the current discovery snapshot. Its `conn.Conn` executes the RPC.
-- On stream/call errors that indicate a bad connection, the endpoint may be **banned** (pessimization) and rediscovered.
+- On stream/call errors that indicate a bad connection, the endpoint may be **banned** (pessimization) until the next successful discovery update or local long poll deadline.
 
 Route service RPCs through the balancer. Discovery uses the bootstrap paths described below.
 
@@ -96,13 +96,16 @@ Query additionally has **implicit** session pool for server-side session managem
 
 ## Balancer and discovery (`internal/balancer/`)
 
-The balancer uses a separate bootstrap channel for initial and periodic `ListEndpoints` calls.
+The balancer uses a separate bootstrap channel for initial and background `ListEndpoints` calls.
 It applies the policy to fresh metadata, acquires pooled channels, publishes the new snapshot, then releases the previous references.
 If channel creation fails for one candidate, discovery tries the next. If all eligible candidates fail, the update returns an error and preserves the previous snapshot.
 Removed nodes leave routing on the first successful update, without quarantine.
 Removing a node can interrupt an RPC that already selected it.
 
-A nonempty snapshot hash enables long polling. Scheduled and forced refreshes still request a full snapshot.
+A nonempty snapshot hash switches the worker from periodic discovery to consecutive long polls.
+On a local one-minute poll deadline the worker reuses the hash and clears bans in the current snapshot.
+It preserves channels, load and endpoint metadata. Only a new response runs address mapping and local DC detection.
+An empty response hash restores periodic discovery. After a discovery error the worker retries without a hash using backoff.
 Different bootstrap replicas can return alternating hashes for a stable cluster. After two consecutive polls
 finish within the 250 ms rate limit, the worker pauses polling for one discovery interval, just as it does
 after two consecutive poll errors. This also limits polling during bursts of real topology changes.
@@ -134,7 +137,7 @@ composed pipeline wins immediately. `balancers.WithNodeID` still bypasses these 
 1. `balancers.WithNodeID` tries the requested unbanned node first, bypassing policy and P2C. If unavailable, it falls back to normal selection. Internal callers can request a strict pin with `endpoint.WithFallback(false)`, which propagates errors when acquiring an extra channel and returns `ErrNoEndpoints` when the node is missing or banned.
 2. `connectionsState.Refresh` selects the best priority group with unbanned candidates. If all eligible nodes are banned, it uses all eligible banned nodes. An empty set returns `ErrNoEndpoints`.
 3. With multiple candidates, power of two choices (P2C) samples two distinct nodes at random and picks the one with fewer in-flight RPCs. A stream counts until it finishes.
-4. Each balancer tracks its own load and bans. A successful refresh clears bans and preserves load counters for retained endpoints. A ban triggers discovery when the banned share crosses above half of eligible nodes, or on every new ban with a connection limit. `SingleConn` skips bans and periodic discovery.
+4. Each balancer tracks its own load and bans. A successful refresh clears bans and preserves load counters for retained endpoints. Bans change local selection without interrupting discovery. With a connection limit, replacement from the advertised endpoints waits for the next snapshot. `SingleConn` skips bans and periodic discovery.
 
 A strict preference or `WithMaxConnections` can exclude a node from normal selection. The balancer creates its channel only if a caller pins to it.
 With either policy, selection and the in-flight increment share the discovery update lock. The RPC runs outside the lock.

@@ -28,12 +28,12 @@ import (
 
 func TestDiscoveryEventScope(t *testing.T) {
 	ctx := t.Context()
-	tick := WithEvent(ctx, EventTick)
-	forced := WithEvent(tick, EventForce)
+	init := WithEvent(ctx, EventInit)
+	tick := WithEvent(init, EventTick)
 
 	require.Empty(t, EventType(ctx))
+	require.Equal(t, EventInit, EventType(init))
 	require.Equal(t, EventTick, EventType(tick))
-	require.Equal(t, EventForce, EventType(forced))
 }
 
 func TestDiscover(t *testing.T) {

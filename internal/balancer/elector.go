@@ -3,8 +3,7 @@ package balancer
 import "math"
 
 type electionSnapshot struct {
-	connections  []*balancerConn
-	mostlyBanned bool
+	connections []*balancerConn
 }
 
 func (s *connectionsState) Next() *balancerConn {
@@ -31,18 +30,13 @@ func (s *connectionsState) Next() *balancerConn {
 }
 
 // Refresh publishes the best unbanned priority group, or the banned group
-// when all candidates are banned. It reports when most candidates become banned.
-func (s *connectionsState) Refresh() (forceDiscovery bool) {
-	if s == nil {
-		return false
-	}
-
+// when all candidates are banned.
+func (s *connectionsState) Refresh() {
 	snapshot := &electionSnapshot{
 		connections: make([]*balancerConn, 0, len(s.connections)),
 	}
 	banned := make([]*balancerConn, 0, len(s.connections))
 	minimumHealthyPriority := uint64(math.MaxUint64)
-	var eligibleCount int
 	for _, candidate := range s.connections {
 		priority := candidate.priority
 		if priority.Excluded {
@@ -50,7 +44,6 @@ func (s *connectionsState) Refresh() (forceDiscovery bool) {
 		}
 		// Duplicate discovery entries share the same wrapper for election and bans.
 		connection := s.connByKey[priority.Key]
-		eligibleCount++
 		if connection.banned.Load() {
 			banned = append(banned, connection)
 
@@ -68,9 +61,5 @@ func (s *connectionsState) Refresh() (forceDiscovery bool) {
 	if len(snapshot.connections) == 0 {
 		snapshot.connections = banned
 	}
-	snapshot.mostlyBanned = len(banned) > eligibleCount/2
-
-	previous := s.snapshot.Swap(snapshot)
-
-	return snapshot.mostlyBanned && (previous == nil || !previous.mostlyBanned)
+	s.snapshot.Store(snapshot)
 }

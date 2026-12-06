@@ -37,11 +37,6 @@ func TestDriverInitializeSpan(t *testing.T) {
 			event:     internalDiscovery.EventTick,
 			wantSpans: 0,
 		},
-		{
-			name:      "force refresh",
-			event:     internalDiscovery.EventForce,
-			wantSpans: 0,
-		},
 	}
 
 	for _, tc := range cases {

@@ -76,12 +76,12 @@ func TestEndpointElectorPessimizeAndLastResort(t *testing.T) {
 	elector := makeConnectionsState([]*balancerConn{first, second}, &electorRand{})
 
 	first.banned.Store(true)
-	require.False(t, elector.Refresh(), "exactly 50% banned must not force discovery")
+	elector.Refresh()
 	selected := elector.Next()
 	require.Same(t, second, selected)
 
 	second.banned.Store(true)
-	require.True(t, elector.Refresh())
+	elector.Refresh()
 	selected = elector.Next()
 	require.Same(t, first, selected)
 }
@@ -112,7 +112,7 @@ func TestEndpointElectorUsesOneWrapperForDuplicateKeys(t *testing.T) {
 	require.Same(t, last, elector.Next())
 
 	last.banned.Store(true)
-	require.True(t, elector.Refresh())
+	elector.Refresh()
 	require.Same(t, fallback, elector.Next())
 }
 
@@ -120,8 +120,6 @@ func TestEndpointElectorEmpty(t *testing.T) {
 	var zero connectionsState
 	selected := zero.Next()
 	require.Nil(t, selected)
-	var nilElector *connectionsState
-	require.False(t, nilElector.Refresh())
 
 	empty := makeConnectionsState(nil, nil)
 	selected = empty.Next()
@@ -142,46 +140,6 @@ func TestEndpointElectorBannedPriorityDoesNotCollideWithHealthyMaxPriority(t *te
 	elector.Refresh()
 	selected = elector.Next()
 	require.True(t, selected == healthy || selected == banned)
-}
-
-func TestEndpointElectorForcesDiscoveryOnceAfterMostRecordsAreBanned(t *testing.T) {
-	first := electorConnection(t, "first", 1, false)
-	second := electorConnection(t, "second", 2, false)
-	third := electorConnection(t, "third", 3, false)
-	fallback := electorConnection(t, "fallback", 4, false)
-	second.priority.Priority = 1
-	third.priority.Priority = 1
-	fallback.priority.Priority = 1
-	elector := makeConnectionsState([]*balancerConn{first, second, third, fallback}, &electorRand{})
-
-	first.banned.Store(true)
-	require.False(t, elector.Refresh(), "one unavailable best-bucket endpoint is only 25% of all records")
-	second.banned.Store(true)
-	require.False(t, elector.Refresh(), "exactly 50% banned must not force discovery")
-	third.banned.Store(true)
-	require.True(t, elector.Refresh(), "more than 50% banned must force discovery")
-	require.False(t, elector.Refresh(), "remaining above the threshold must not force discovery repeatedly")
-
-	first.banned.Store(false)
-	second.banned.Store(false)
-	elector.Refresh()
-	first.banned.Store(true)
-	require.False(t, elector.Refresh())
-	second.banned.Store(true)
-	require.True(t, elector.Refresh(), "crossing the threshold again must force a new discovery")
-}
-
-func TestEndpointElectorPessimizationThresholdIgnoresExcludedEndpoints(t *testing.T) {
-	first := electorConnection(t, "first", 1, false)
-	second := electorConnection(t, "second", 2, false)
-	excluded := electorConnection(t, "excluded", 3, true)
-	excluded.priority.Excluded = true
-	elector := makeConnectionsState([]*balancerConn{first, second, excluded}, &electorRand{})
-
-	first.banned.Store(true)
-	require.False(t, elector.Refresh(), "exactly half of eligible endpoints are banned")
-	second.banned.Store(true)
-	require.True(t, elector.Refresh(), "all eligible endpoints are banned")
 }
 
 func TestEndpointElectorChoosesLessBusyConnection(t *testing.T) {

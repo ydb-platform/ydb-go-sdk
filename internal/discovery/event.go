@@ -3,9 +3,8 @@ package discovery
 import "context"
 
 const (
-	EventInit  = "init"
-	EventTick  = "tick"
-	EventForce = "force"
+	EventInit = "init"
+	EventTick = "tick"
 )
 
 type eventKey struct{}
