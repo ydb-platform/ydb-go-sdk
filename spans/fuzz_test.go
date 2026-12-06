@@ -59,6 +59,15 @@ func FuzzTraceHandlers(f *testing.F) {
 	})
 }
 
+// Any attempt to start or look up a span through the nil Adapter panics.
+type disabledDriverAdapter struct{ Adapter }
+
+func (disabledDriverAdapter) Details() trace.Details { return 0 }
+
+func TestDisabledDriverTracingSkipsSpanAccess(t *testing.T) {
+	tracefuzz.InvokeAll(reflect.ValueOf(driver(disabledDriverAdapter{})), tracefuzz.New([]byte("disabled")))
+}
+
 func TestFuzzTraceHandlersSeed(t *testing.T) {
 	fz := tracefuzz.New([]byte("spans-trace-fuzz-seed"))
 	for _, tr := range fuzzTraces() {
