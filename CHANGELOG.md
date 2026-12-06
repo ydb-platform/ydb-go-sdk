@@ -1,3 +1,5 @@
+* Fixed nil pointer dereference panic in `ydb.WithCertificate`, `ydb.WithCertificatesFromFile` and `ydb.WithCertificatesFromPem` when they are applied after `ydb.WithTLSConfig` and the TLS config passed to `ydb.WithTLSConfig` has no `RootCAs`
+
 ## v3.158.13
 * Fixed `topic.Client.Create` not sending operation params (sync operation mode, `ydb.WithOperationTimeout` and `ydb.WithOperationCancelAfter` values) in the create topic request
 * Fixed `sugar.Result`, which dropped non-EOF errors of `NextResultSet` and `NextRow` and always returned `nil` from `Err()`, so a failed read looked like a normal end of rows

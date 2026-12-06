@@ -154,6 +154,10 @@ func WithDatabase(database string) Option {
 // WithCertificate appends certificate to TLS config root certificates
 func WithCertificate(certificate *x509.Certificate) Option {
 	return func(c *Config) {
+		if c.tlsConfig.RootCAs == nil {
+			// nil RootCAs means the host's root CA set, keep it when adding a certificate
+			c.tlsConfig.RootCAs = certPool()
+		}
 		c.tlsConfig.RootCAs.AddCert(certificate)
 	}
 }
