@@ -651,10 +651,12 @@ func TestWriterImpl_Reconnect(t *testing.T) {
 			})
 
 			strm.EXPECT().Recv().DoAndReturn(func() (rawtopicwriter.ServerMessage, error) {
-				xtest.WaitChannelClosed(t, streamClosed)
-				t.Logf("channel closed: %v", name)
-
-				return nil, errors.New("test stream closed")
+				select {
+				case <-streamClosed:
+					return nil, errors.New("test stream closed")
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
 			}).MaxTimes(1)
 
 			return strm

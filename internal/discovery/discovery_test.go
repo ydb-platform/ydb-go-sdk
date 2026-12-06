@@ -130,6 +130,15 @@ func TestDiscover(t *testing.T) {
 		require.True(t, xerrors.IsTransportError(err, grpcCodes.Unavailable))
 		require.True(t, retry.Check(err).MustRetry(true), "must retry")
 	})
+	t.Run("CanceledByInterceptor", func(t *testing.T) {
+		client := NewMockDiscoveryServiceClient(gomock.NewController(t))
+		client.EXPECT().ListEndpoints(gomock.Any(), gomock.Any()).Return(nil, context.Canceled)
+		endpoints, location, err := Discover(xtest.Context(t), client, config.New())
+		require.ErrorIs(t, err, context.Canceled)
+		require.False(t, xerrors.IsTransportError(err))
+		require.Empty(t, endpoints)
+		require.Empty(t, location)
+	})
 	t.Run("OperationError", func(t *testing.T) {
 		ctx := xtest.Context(t)
 		ctrl := gomock.NewController(t)

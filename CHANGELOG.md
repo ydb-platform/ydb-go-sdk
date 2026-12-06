@@ -1,4 +1,6 @@
 * Fixed stream context cleanup when reading the first scripting, table read or scan query response fails
+* Fixed lost operation and context errors in Discovery().Discover
+* Fixed duplicate `OnBalancerClusterDiscoveryAttempt` events. `driver.balancer.discoveries` now counts each attempt once, including dial failures
 
 ## v3.158.13
 * Fixed `topic.Client.Create` not sending operation params (sync operation mode, `ydb.WithOperationTimeout` and `ydb.WithOperationCancelAfter` values) in the create topic request
