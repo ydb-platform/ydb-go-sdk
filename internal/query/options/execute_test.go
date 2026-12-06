@@ -163,6 +163,14 @@ func TestExecuteSettings(t *testing.T) {
 	}
 }
 
+func TestWithCommitWithoutTxControl(t *testing.T) {
+	var settings *executeSettings
+	require.NotPanics(t, func() {
+		settings = ExecuteSettings(WithCommit())
+	})
+	require.Nil(t, settings.TxControl().ToYdbQueryTransactionControl())
+}
+
 func must[T any](v T, err error) T {
 	if err != nil {
 		panic(err)

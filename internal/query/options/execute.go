@@ -105,6 +105,10 @@ func (s *executeSettings) StatsCallback() func(stats.QueryStats) {
 }
 
 func (t txCommitOption) applyExecuteOption(s *executeSettings) {
+	if s.txControl == nil {
+		// query without tx control is executed in implicit transaction, nothing to commit
+		return
+	}
 	s.txControl = tx.WithCommit(s.txControl)
 }
 
