@@ -12,6 +12,14 @@ Integration tests in `tests/integration/` are excluded automatically (`//go:buil
 
 > Note: `CONTRIBUTING.md` documents `-tags fast` for unit-only runs, but that build tag does not exist. Default `go test ./...` is correct.
 
+## Test placement for Arcadia
+
+When adding tests or examples, check both the existing internal tests (`package p`) and external tests (`package p_test`). Arcadia cannot link the test variant of `p` if an external test imports another package that depends on `p`, even indirectly. Adding the first internal test can break an existing external example.
+
+- If all tests can use the public API, keep them in `p_test`.
+- If tests need private state, keep those in `p` and put scenarios that import higher-level clients in a separate directory. For example, topic scenarios using the SDK driver and mock server live in `internal/topic/topicmock`.
+- Check that shared helpers and mocks are built wherever their callers are built. Arcadia can exclude individual test files even when local Go tests pass. Keep shared fixtures separate from selectively built suites.
+
 ## Integration tests
 
 ```bash
