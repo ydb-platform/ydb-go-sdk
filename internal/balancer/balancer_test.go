@@ -894,7 +894,17 @@ func TestNew(t *testing.T) {
 	t.Run("default policy", func(t *testing.T) {
 		ctx := t.Context()
 		srv := startDynamicDiscoveryServer(t, []uint32{1})
+		var attempts atomic.Int32
 		cfg := config.New(
+			config.WithTrace(trace.Driver{
+				OnBalancerClusterDiscoveryAttempt: func(
+					trace.DriverBalancerClusterDiscoveryAttemptStartInfo,
+				) func(trace.DriverBalancerClusterDiscoveryAttemptDoneInfo) {
+					attempts.Add(1)
+
+					return nil
+				},
+			}),
 			config.WithEndpoint(srv.endpoint()),
 			config.WithDatabase("/local"),
 			config.WithGrpcOptions(grpc.WithTransportCredentials(insecure.NewCredentials())),
@@ -908,6 +918,7 @@ func TestNew(t *testing.T) {
 		require.Empty(t, b.lastDiscovered)
 		require.Nil(t, b.random)
 		require.NoError(t, b.Close(ctx))
+		require.EqualValues(t, 1, attempts.Load())
 	})
 	t.Run("max connections policy", func(t *testing.T) {
 		ctx := t.Context()
