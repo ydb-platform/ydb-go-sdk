@@ -1,3 +1,5 @@
+* Fixed topic writer ignoring `ydb.WithGrpcMaxMessageSize`, so a batch of messages larger than the limit was sent as one gRPC message and failed with `ResourceExhausted` instead of being split into several write requests
+
 ## v3.158.13
 * Fixed `topic.Client.Create` not sending operation params (sync operation mode, `ydb.WithOperationTimeout` and `ydb.WithOperationCancelAfter` values) in the create topic request
 * Fixed `sugar.Result`, which dropped non-EOF errors of `NextResultSet` and `NextRow` and always returned `nil` from `Err()`, so a failed read looked like a normal end of rows
