@@ -1,3 +1,4 @@
+* Fixed lost operation and context errors in Discovery().Discover
 * Fixed duplicate `OnBalancerClusterDiscoveryAttempt` events. `driver.balancer.discoveries` now counts each attempt once, including dial failures
 
 ## v3.158.13
