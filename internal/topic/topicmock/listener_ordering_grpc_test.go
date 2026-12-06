@@ -1,4 +1,4 @@
-package topiclistenerinternal_test
+package topicmock_test
 
 import (
 	"context"

@@ -1,4 +1,4 @@
-package topicwriterinternal_test
+package topicmock_test
 
 import (
 	"context"

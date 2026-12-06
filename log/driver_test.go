@@ -3,6 +3,7 @@ package log
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -53,6 +54,49 @@ func TestDriverLogsYQLIssueWithChildren(t *testing.T) {
 		}]
 	}`, string(issueJSON))
 	require.Len(t, records[0].fields, 3)
+}
+
+func TestDriverSkipsDisabledEvents(t *testing.T) {
+	logger := new(recordingLogger)
+	driverTrace := Driver(logger, trace.DriverBalancerEvents)
+
+	require.Nil(t, driverTrace.OnConnBan(trace.DriverConnBanStartInfo{}))
+	require.Nil(t, driverTrace.OnConnAllow(trace.DriverConnAllowStartInfo{}))
+	require.Nil(t, driverTrace.OnConnStreamCloseSend(trace.DriverConnStreamCloseSendStartInfo{}))
+	require.Nil(t, driverTrace.OnRepeaterWakeUp(trace.DriverRepeaterWakeUpStartInfo{}))
+	require.Empty(t, logger.records)
+}
+
+func TestDriverLogsRepeaterWakeUpResult(t *testing.T) {
+	logger := new(recordingLogger)
+	driverTrace := Driver(logger, trace.DriverRepeaterEvents)
+	start := trace.DriverRepeaterWakeUpStartInfo{Name: "discovery", Event: "tick"}
+
+	driverTrace.OnRepeaterWakeUp(start)(trace.DriverRepeaterWakeUpDoneInfo{})
+	require.Len(t, logger.recordsWithMessage("driver repeater wakeup done"), 1)
+
+	err := errors.New("discovery failed")
+	driverTrace.OnRepeaterWakeUp(start)(trace.DriverRepeaterWakeUpDoneInfo{Error: err})
+	records := logger.recordsWithMessage("driver repeater wakeup failed")
+	require.Len(t, records, 1)
+	require.Equal(t, err, fieldValue(records[0].fields, "error"))
+	require.Equal(t, start.Name, fieldValue(records[0].fields, "name"))
+	require.Equal(t, start.Event, fieldValue(records[0].fields, "event"))
+}
+
+func TestDriverLogsBalancerCloseResult(t *testing.T) {
+	logger := new(recordingLogger)
+	driverTrace := Driver(logger, trace.DriverBalancerEvents)
+	start := trace.DriverBalancerCloseStartInfo{}
+
+	driverTrace.OnBalancerClose(start)(trace.DriverBalancerCloseDoneInfo{})
+	require.Len(t, logger.recordsWithMessage("driver balancer close done"), 1)
+
+	err := errors.New("balancer close failed")
+	driverTrace.OnBalancerClose(start)(trace.DriverBalancerCloseDoneInfo{Error: err})
+	records := logger.recordsWithMessage("driver balancer close failed")
+	require.Len(t, records, 1)
+	require.Equal(t, err, fieldValue(records[0].fields, "error"))
 }
 
 func TestMakeIssueLogLimit(t *testing.T) {

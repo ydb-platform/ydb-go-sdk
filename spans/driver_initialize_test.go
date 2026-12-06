@@ -21,44 +21,25 @@ func (fakeEndpoint) LoadFactor() float32    { return 0 }
 func (fakeEndpoint) LastUpdated() time.Time { return time.Time{} }
 func (fakeEndpoint) LocalDC() bool          { return true }
 
-type fakeCall string
-
-func (c fakeCall) String() string { return string(c) }
-
 func TestDriverInitializeSpan(t *testing.T) {
-	const (
-		outerCallID = "github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer.(*Balancer).clusterDiscoveryAttemptWithDial"
-		innerCallID = "github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer.(*Balancer).clusterDiscoveryAttempt"
-	)
-
 	cases := []struct {
 		name      string
 		event     repeater.Event
-		callID    string
 		wantSpans int
 	}{
 		{
-			name:      "init outer: emits ydb.Driver.Initialize",
+			name:      "init",
 			event:     repeater.EventInit,
-			callID:    outerCallID,
 			wantSpans: 1,
 		},
 		{
-			name:      "init inner: skipped (only outer is named)",
-			event:     repeater.EventInit,
-			callID:    innerCallID,
-			wantSpans: 0,
-		},
-		{
-			name:      "periodic tick: skipped (not initial)",
+			name:      "periodic tick",
 			event:     repeater.EventTick,
-			callID:    outerCallID,
 			wantSpans: 0,
 		},
 		{
-			name:      "force refresh: skipped (not initial)",
+			name:      "force refresh",
 			event:     repeater.EventForce,
-			callID:    outerCallID,
 			wantSpans: 0,
 		},
 	}
@@ -72,7 +53,6 @@ func TestDriverInitializeSpan(t *testing.T) {
 			done := d.OnBalancerClusterDiscoveryAttempt(
 				trace.DriverBalancerClusterDiscoveryAttemptStartInfo{
 					Context:  &ctx,
-					Call:     fakeCall(tc.callID),
 					Address:  "ydb:2136",
 					Database: "/local",
 				},

@@ -230,8 +230,10 @@ func (c *Client) streamExecute(ctx context.Context, sql string, parameters *para
 			),
 		}
 	)
+	ctx, cancel := xcontext.WithCancel(ctx)
 	defer func() {
 		if err != nil {
+			cancel()
 			onIntermediate(err)(err)
 		}
 	}()
@@ -243,12 +245,8 @@ func (c *Client) streamExecute(ctx context.Context, sql string, parameters *para
 
 	request.Parameters = params
 
-	ctx, cancel := xcontext.WithCancel(ctx)
-
 	stream, err := c.service.StreamExecuteYql(ctx, request)
 	if err != nil {
-		cancel()
-
 		return nil, xerrors.WithStackTrace(err)
 	}
 

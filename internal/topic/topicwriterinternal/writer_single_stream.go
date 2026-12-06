@@ -322,7 +322,7 @@ func (w *SingleStreamWriter) sendUpdateToken(ctx context.Context) (err error) {
 	return stream.Send(req)
 }
 
-//go:generate mockgen -destination raw_topic_writer_stream_mock_test.go --typed -package topicwriterinternal -write_package_comment=false github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicwriterinternal RawTopicWriterStream
+//go:generate mockgen -destination writer_raw_stream_mock_test.go --typed -package topicwriterinternal -write_package_comment=false github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicwriterinternal RawTopicWriterStream
 
 type RawTopicWriterStream interface {
 	Recv() (rawtopicwriter.ServerMessage, error)
