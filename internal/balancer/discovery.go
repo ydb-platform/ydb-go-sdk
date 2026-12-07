@@ -72,7 +72,7 @@ func waitDiscovery(ctx context.Context, clock clockwork.Clock, delay time.Durati
 
 type discoverySchedule struct {
 	interval           time.Duration
-	hash               []byte
+	hash               discovery.Hash
 	nextTick           time.Time
 	nextPoll           time.Time
 	failures           int
@@ -81,7 +81,7 @@ type discoverySchedule struct {
 }
 
 func (s *discoverySchedule) delay(now time.Time) time.Duration {
-	if discovery.SupportsLongPolling(s.hash) {
+	if s.hash.SupportsLongPolling() {
 		return s.nextPoll.Sub(now)
 	}
 	delay := s.nextTick.Sub(now)
@@ -92,8 +92,8 @@ func (s *discoverySchedule) delay(now time.Time) time.Duration {
 	return delay
 }
 
-func (s *discoverySchedule) record(start, now time.Time, hash []byte, err error) {
-	poll := discovery.SupportsLongPolling(s.hash)
+func (s *discoverySchedule) record(start, now time.Time, hash discovery.Hash, err error) {
+	poll := s.hash.SupportsLongPolling()
 	s.hash = hash
 	if err != nil {
 		s.failures++
@@ -111,7 +111,7 @@ func (s *discoverySchedule) record(start, now time.Time, hash []byte, err error)
 	}
 
 	s.nextTick = now.Add(s.interval)
-	fast := discovery.SupportsLongPolling(hash) && now.Before(s.nextPoll)
+	fast := hash.SupportsLongPolling() && now.Before(s.nextPoll)
 	// Replicas can alternate hashes even when the endpoint list is stable.
 	pause := (err != nil && s.previousPollFailed) || (fast && s.previousPollFast)
 	if pause && s.nextTick.After(s.nextPoll) {
@@ -120,7 +120,7 @@ func (s *discoverySchedule) record(start, now time.Time, hash []byte, err error)
 	s.previousPollFailed, s.previousPollFast = err != nil, fast
 }
 
-func (b *Balancer) refreshDiscovery(ctx context.Context, hash []byte) ([]byte, error) {
+func (b *Balancer) refreshDiscovery(ctx context.Context, hash discovery.Hash) (discovery.Hash, error) {
 	ctx, cancel := context.WithTimeout(discovery.WithEvent(ctx, discovery.EventTick), pollTimeout)
 	defer cancel()
 

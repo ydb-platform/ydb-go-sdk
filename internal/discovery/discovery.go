@@ -40,14 +40,17 @@ type Client struct {
 }
 
 type Snapshot struct {
+	Hash
+
 	Endpoints []endpoint.Endpoint
 	Location  string
-	Hash      []byte
 }
+
+type Hash []byte
 
 // SupportsLongPolling reports whether the server advertised long polling.
 // Sending its nonempty snapshot hash enables long polling on the next request.
-func SupportsLongPolling(hash []byte) bool {
+func (hash Hash) SupportsLongPolling() bool {
 	return len(hash) > 0
 }
 
@@ -55,7 +58,7 @@ func Discover(
 	ctx context.Context,
 	client Ydb_Discovery_V1.DiscoveryServiceClient,
 	config *config.Config,
-	hash []byte,
+	hash Hash,
 ) (Snapshot, error) {
 	var (
 		request = Ydb_Discovery.ListEndpointsRequest{

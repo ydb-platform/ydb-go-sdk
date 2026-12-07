@@ -152,7 +152,7 @@ func TestLocalDCDiscovery(t *testing.T) {
 		driverConfig: cfg,
 		policy:       cfg.Balancer(),
 		pool:         conn.NewPool(context.Background(), cfg),
-		discover: func(context.Context, *grpc.ClientConn, []byte) (discovery.Snapshot, error) {
+		discover: func(context.Context, *grpc.ClientConn, discovery.Hash) (discovery.Snapshot, error) {
 			return discovery.Snapshot{Endpoints: []endpoint.Endpoint{
 				&mock.Endpoint{AddrField: "a:123", LocationField: "a"},
 				&mock.Endpoint{AddrField: "b:234", LocationField: "b"},

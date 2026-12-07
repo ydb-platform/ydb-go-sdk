@@ -102,7 +102,8 @@ func TestDiscover(t *testing.T) {
 			config.WithClock(clock),
 		), []byte("previous hash"))
 		require.NoError(t, err)
-		require.Equal(t, []byte("current hash"), snapshot.Hash)
+		require.Equal(t, Hash("current hash"), snapshot.Hash)
+		require.True(t, snapshot.SupportsLongPolling())
 		require.EqualValues(t, "AZ0", snapshot.Location)
 		require.EqualValues(t, []endpoint.Endpoint{
 			endpoint.New("node3:3",

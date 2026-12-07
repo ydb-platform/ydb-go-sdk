@@ -40,7 +40,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer/policy"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/state"
-	internalDiscovery "github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery"
 	discoveryConfig "github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/mock"
@@ -574,8 +574,8 @@ func TestFailedDiscoveryUpdateKeepsPreviousChannels(t *testing.T) {
 	require.NoError(t, err)
 	previous := b.connections()
 
-	b.discover = func(context.Context, *grpc.ClientConn, []byte) (internalDiscovery.Snapshot, error) {
-		return internalDiscovery.Snapshot{Endpoints: []endpoint.Endpoint{invalid, filtered}, Hash: []byte("rejected")}, nil
+	b.discover = func(context.Context, *grpc.ClientConn, discovery.Hash) (discovery.Snapshot, error) {
+		return discovery.Snapshot{Endpoints: []endpoint.Endpoint{invalid, filtered}, Hash: []byte("rejected")}, nil
 	}
 	hash, err := b.clusterDiscoveryAttempt(ctx, nil, nil)
 	require.Empty(t, hash)
@@ -1242,10 +1242,10 @@ func TestDiscoveryCredentialsReturnTokenAfterDeadline(t *testing.T) {
 	ctx := discoveryDeadlineContext{Context: t.Context(), canceled: canceled}
 	b := &Balancer{
 		driverConfig: config.New(config.WithCredentials(lateCredentials{expire: cancel})),
-		discover: func(ctx context.Context, _ *grpc.ClientConn, _ []byte) (internalDiscovery.Snapshot, error) {
+		discover: func(ctx context.Context, _ *grpc.ClientConn, _ discovery.Hash) (discovery.Snapshot, error) {
 			t.Error("discovery RPC started after credential lookup expired")
 
-			return internalDiscovery.Snapshot{}, ctx.Err()
+			return discovery.Snapshot{}, ctx.Err()
 		},
 	}
 
@@ -1263,8 +1263,8 @@ func TestClusterDiscoveryAttemptReturnsLocalDCDetectorError(t *testing.T) {
 	balancer := &Balancer{
 		driverConfig: config.New(),
 		policy:       p,
-		discover: func(context.Context, *grpc.ClientConn, []byte) (internalDiscovery.Snapshot, error) {
-			return internalDiscovery.Snapshot{Endpoints: []endpoint.Endpoint{endpoint.New("node:2135")}}, nil
+		discover: func(context.Context, *grpc.ClientConn, discovery.Hash) (discovery.Snapshot, error) {
+			return discovery.Snapshot{Endpoints: []endpoint.Endpoint{endpoint.New("node:2135")}}, nil
 		},
 		localDCDetector: func(context.Context, []endpoint.Endpoint) (string, error) {
 			return "", expectedErr
@@ -1322,10 +1322,10 @@ func TestDiscoveryReuseIPAndHostName(t *testing.T) {
 		driverConfig: cfg,
 		policy:       cfg.Balancer(),
 		pool:         conn.NewPool(ctx, cfg),
-		discover: func(context.Context, *grpc.ClientConn, []byte) (internalDiscovery.Snapshot, error) {
+		discover: func(context.Context, *grpc.ClientConn, discovery.Hash) (discovery.Snapshot, error) {
 			copy := discovered
 
-			return internalDiscovery.Snapshot{Endpoints: []endpoint.Endpoint{&copy}}, nil
+			return discovery.Snapshot{Endpoints: []endpoint.Endpoint{&copy}}, nil
 		},
 	}
 	t.Cleanup(func() { require.NoError(t, balancer.pool.RemoveRef(ctx)) })

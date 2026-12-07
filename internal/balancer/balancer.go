@@ -21,7 +21,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/state"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/credentials"
-	internalDiscovery "github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery"
 	discoveryConfig "github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/meta"
@@ -73,7 +73,7 @@ type Balancer struct {
 	address string
 	cc      *grpc.ClientConn
 
-	discover        func(context.Context, *grpc.ClientConn, []byte) (internalDiscovery.Snapshot, error)
+	discover        func(context.Context, *grpc.ClientConn, discovery.Hash) (discovery.Snapshot, error)
 	localDCDetector func(ctx context.Context, endpoints []endpoint.Endpoint) (string, error)
 
 	connectionsState atomic.Pointer[connectionsState]
@@ -87,16 +87,16 @@ type Balancer struct {
 
 func (b *Balancer) clusterDiscovery(ctx context.Context, cfg *discoveryConfig.Config) error {
 	schedule := &discoverySchedule{interval: cfg.Interval()}
-	b.discover = func(ctx context.Context, cc *grpc.ClientConn, hash []byte) (internalDiscovery.Snapshot, error) {
-		if internalDiscovery.SupportsLongPolling(hash) {
+	b.discover = func(ctx context.Context, cc *grpc.ClientConn, hash discovery.Hash) (discovery.Snapshot, error) {
+		if hash.SupportsLongPolling() {
 			schedule.nextPoll = cfg.Clock().Now().Add(minPollInterval)
 		}
 
-		return internalDiscovery.Discover(ctx, Ydb_Discovery_V1.NewDiscoveryServiceClient(cc), cfg, hash)
+		return discovery.Discover(ctx, Ydb_Discovery_V1.NewDiscoveryServiceClient(cc), cfg, hash)
 	}
 
 	err := retry.Retry(
-		internalDiscovery.WithEvent(ctx, internalDiscovery.EventInit),
+		discovery.WithEvent(ctx, discovery.EventInit),
 		func(childCtx context.Context) (err error) {
 			if schedule.hash, err = b.clusterDiscoveryAttemptWithDial(childCtx, nil); err != nil {
 				if credentials.IsAccessError(err) {
@@ -167,8 +167,8 @@ func (b *Balancer) discoveryConn(ctx context.Context) (*grpc.ClientConn, error) 
 }
 
 func (b *Balancer) clusterDiscoveryAttemptWithDial(
-	ctx context.Context, hash []byte,
-) (_ []byte, finalErr error) {
+	ctx context.Context, hash discovery.Hash,
+) (_ discovery.Hash, finalErr error) {
 	onDone := gtrace.DriverOnBalancerClusterDiscoveryAttempt(
 		b.driverConfig.Trace(), &ctx,
 		stack.FunctionID(
@@ -190,8 +190,8 @@ func (b *Balancer) clusterDiscoveryAttemptWithDial(
 }
 
 func (b *Balancer) clusterDiscoveryAttempt(
-	ctx context.Context, cc *grpc.ClientConn, hash []byte,
-) ([]byte, error) {
+	ctx context.Context, cc *grpc.ClientConn, hash discovery.Hash,
+) (discovery.Hash, error) {
 	ctx, traceID, err := meta.TraceID(ctx)
 	if err == nil {
 		ctx, err = b.driverConfig.Meta().DiscoveryContext(ctx)
@@ -208,7 +208,7 @@ func (b *Balancer) clusterDiscoveryAttempt(
 
 	snapshot, err := b.discover(ctx, cc, hash)
 	if err != nil {
-		if internalDiscovery.SupportsLongPolling(hash) && errors.Is(ctx.Err(), context.DeadlineExceeded) &&
+		if hash.SupportsLongPolling() && errors.Is(ctx.Err(), context.DeadlineExceeded) &&
 			(errors.Is(err, context.DeadlineExceeded) || xerrors.IsTransportError(err, codes.DeadlineExceeded)) {
 			b.clearBans(ctx)
 
