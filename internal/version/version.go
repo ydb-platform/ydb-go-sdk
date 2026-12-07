@@ -2,8 +2,8 @@ package version
 
 const (
 	Major = "3"
-	Minor = "158"
-	Patch = "15"
+	Minor = "159"
+	Patch = "0"
 
 	Package = "ydb-go-sdk"
 )
