@@ -32,10 +32,14 @@ func (b *Balancer) acquireDiscoveredConnections(
 		capacity = min(limit, capacity)
 	}
 	connections := make([]*balancerConn, 0, capacity)
+	seen := make(map[endpoint.Key]bool)
 	var activeCount int
 	var activeErr error
 	for _, candidate := range candidates {
 		priority := candidate.priority
+		if limit > 0 && seen[priority.Key] {
+			continue
+		}
 		if limit > 0 && activeCount == limit {
 			if !candidate.inFlight {
 				continue
@@ -54,6 +58,9 @@ func (b *Balancer) acquireDiscoveredConnections(
 
 			continue
 		}
+		if limit > 0 {
+			seen[priority.Key] = true
+		}
 		connections = append(connections, newBalancerConn(cc, priority, candidate.previous))
 		if !priority.Excluded {
 			activeCount++
@@ -64,6 +71,32 @@ func (b *Balancer) acquireDiscoveredConnections(
 	}
 
 	return connections, nil
+}
+
+// replaceBanned runs under closeMu, which protects priority changes and election refreshes.
+// Keep the displaced channel for outstanding RPCs and its ban until discovery clears it.
+func (b *Balancer) replaceBanned(current *connectionsState, banned *balancerConn) {
+	candidates := rankActiveEndpoints(current, b.lastDiscovered, b.lastPriorities, b.policy.MaxConnections(), b.random)
+	for _, candidate := range candidates {
+		if candidate.priority.Excluded || !candidate.usable || candidate.sticky {
+			continue
+		}
+		connections := current.All()
+		if spare := candidate.previous; spare != nil {
+			spare.priority = candidate.priority
+		} else {
+			cc, err := b.pool.Get(candidate.endpoint)
+			if err != nil {
+				continue
+			}
+			connections = append(connections, newBalancerConn(cc, candidate.priority, nil))
+		}
+		banned.priority.Excluded = true
+		b.connectionsState.Store(makeConnectionsState(connections, current.rand))
+
+		return
+	}
+	current.Refresh()
 }
 
 func rankActiveEndpoints(

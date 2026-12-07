@@ -81,6 +81,7 @@ type Balancer struct {
 	connectionsState atomic.Pointer[connectionsState]
 	random           xrand.Rand
 	lastDiscovered   []endpoint.Endpoint
+	lastPriorities   []policy.EndpointPriority
 
 	closeMu sync.Mutex
 	closed  bool
@@ -327,6 +328,7 @@ func (b *Balancer) publishDiscoveredEndpoints(
 
 	if policy.LimitsActiveSet(b.policy) {
 		b.lastDiscovered = append(b.lastDiscovered[:0], endpoints...)
+		b.lastPriorities = priorities
 	}
 	b.connectionsState.Store(makeConnectionsState(next, nil))
 
@@ -343,6 +345,7 @@ func (b *Balancer) Close(ctx context.Context) (err error) {
 
 	b.closed = true
 	b.lastDiscovered = nil
+	b.lastPriorities = nil
 
 	oldState := b.connectionsState.Swap(nil)
 
@@ -592,7 +595,11 @@ func (b *Balancer) markBanned(connection *balancerConn) bool {
 	if active == nil || active.inFlight != connection.inFlight || active.banned.Swap(true) {
 		return false
 	}
-	current.Refresh()
+	if b.policy.MaxConnections() > 0 && !active.priority.Excluded {
+		b.replaceBanned(current, active)
+	} else {
+		current.Refresh()
+	}
 
 	return true
 }

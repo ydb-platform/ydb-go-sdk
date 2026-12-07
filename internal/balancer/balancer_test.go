@@ -194,7 +194,8 @@ func TestApplyDiscoveredEndpointsMaxConnections(t *testing.T) {
 		endpoint.New("node-2", endpoint.WithID(2)),
 		endpoint.New("node-3", endpoint.WithID(3)),
 	}
-	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
+	duplicate := append([]endpoint.Endpoint{endpoints[0]}, endpoints...)
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, duplicate, ""))
 	require.Equal(t, []uint32{1, 2}, activeNodeIDs(b))
 
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{endpoints[2], endpoints[1], endpoints[0]}, ""))
@@ -202,13 +203,51 @@ func TestApplyDiscoveredEndpointsMaxConnections(t *testing.T) {
 
 	banned := connByNodeID(b, 1)
 	b.ban(ctx, banned, errors.New("overloaded"))
-	selected, err := b.nextConn(ctx)
-	require.NoError(t, err)
-	require.EqualValues(t, 2, selected.NodeID())
-	require.ElementsMatch(t, []uint32{1, 2}, activeNodeIDs(b))
+	require.ElementsMatch(t, []uint32{2, 3}, activeNodeIDs(b))
 
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
 	require.Equal(t, []uint32{2, 3}, activeNodeIDs(b), "a banned connection must free its active-set slot")
+}
+
+func TestBanReplacesActiveNode(t *testing.T) {
+	ctx := t.Context()
+	cfg := config.New()
+	nearest := userBalancers.PreferNearestDC(userBalancers.RandomChoice())
+	b := &Balancer{
+		driverConfig: cfg,
+		pool:         conn.NewPool(ctx, cfg),
+		policy:       userBalancers.WithMaxConnections(nearest, 1),
+		random:       noShuffleRand{},
+	}
+	t.Cleanup(func() {
+		require.NoError(t, b.Close(ctx))
+		require.NoError(t, b.pool.RemoveRef(ctx))
+	})
+	endpoints := activeSetEndpoints(1, 2, 3, 4)
+	endpoints[3] = endpoints[3].Copy(endpoint.WithLocation("remote"))
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, endpoints[0].Location()))
+
+	pinned, err := b.acquireConn(endpoint.WithNodeID(ctx, 2, endpoint.WithFallback(false)))
+	require.NoError(t, err)
+	defer pinned.inFlight.Add(-1)
+
+	first := b.connections().Next()
+	b.ban(ctx, first, errors.New("overloaded"))
+	require.Same(t, pinned, b.connections().Next())
+	require.Equal(t, []uint32{2}, activeNodeIDs(b))
+
+	b.ban(ctx, pinned, errors.New("overloaded"))
+	third := b.connections().Next()
+	require.EqualValues(t, 3, third.NodeID())
+	_, err = b.nextConn(endpoint.WithNodeID(ctx, 1, endpoint.WithFallback(false)))
+	require.ErrorIs(t, err, ErrNoEndpoints)
+
+	b.ban(ctx, third, errors.New("overloaded"))
+	require.Same(t, third, b.connections().Next(), "keep the last candidate when all eligible nodes are banned")
+	b.clearBans(ctx)
+	require.Equal(t, []uint32{3}, activeNodeIDs(b))
+	b.ban(ctx, third, errors.New("overloaded"))
+	require.Same(t, first, b.connections().Next())
 }
 
 func TestDiscoveryKeepsConnectionSelectedForRPC(t *testing.T) {
@@ -504,6 +543,10 @@ func TestApplyDiscoveredEndpointsSkipsFailedChannels(t *testing.T) {
 			selected, err := b.nextConn(ctx)
 			require.NoError(t, err)
 			require.EqualValues(t, 2, selected.NodeID())
+			if test.limit > 0 {
+				b.ban(ctx, selected, errors.New("overloaded"))
+				require.ElementsMatch(t, []uint32{3, 4}, activeNodeIDs(b))
+			}
 		})
 	}
 }
@@ -1965,10 +2008,15 @@ func (b *Balancer) nextConn(ctx context.Context) (*balancerConn, error) {
 }
 
 func activeNodeIDs(balancer *Balancer) []uint32 {
+	balancer.closeMu.Lock()
+	defer balancer.closeMu.Unlock()
+
 	connections := balancer.connections().All()
-	ids := make([]uint32, len(connections))
-	for i, connection := range connections {
-		ids[i] = connection.Endpoint().NodeID()
+	ids := make([]uint32, 0, len(connections))
+	for _, connection := range connections {
+		if !connection.priority.Excluded {
+			ids = append(ids, connection.Endpoint().NodeID())
+		}
 	}
 
 	return ids
