@@ -1,3 +1,5 @@
+* Added `query.WithStrictSerializableReadWrite` and `query.StrictSerializableReadWriteTxControl`, exposed optional commit timestamps from Query Service transactions and execute results, and added `VirtualTimestamp.Compare` for values from the same Query client
+
 ## v3.158.15
 * Fixed nil pointer dereference panic in `ydb.WithCertificate`, `ydb.WithCertificatesFromFile` and `ydb.WithCertificatesFromPem` when they are applied after `ydb.WithTLSConfig` and the TLS config passed to `ydb.WithTLSConfig` has no `RootCAs`
 * Fixed `ydb.WithConnectionString` with a connection string without user info, which dropped static credentials set earlier by `ydb.WithStaticCredentials`, `ydb.WithStaticCredentialsLogin` or `ydb.WithStaticCredentialsPassword`
