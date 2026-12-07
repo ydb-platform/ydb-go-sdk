@@ -11,6 +11,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/balancers"
 	"github.com/ydb-platform/ydb-go-sdk/v3/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/mock"
 	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
@@ -119,6 +120,19 @@ func TestDetectLocalDC(t *testing.T) {
 		require.Equal(t, "", res)
 		require.Error(t, err)
 	})
+	for _, addr := range []string{"127.0.0.1:0", "localhost:0"} {
+		t.Run("Canceled/"+addr, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(ctx)
+			cancel()
+
+			dc, err := detectLocalDC(ctx, []endpoint.Endpoint{
+				&mock.Endpoint{LocationField: "a", AddrField: addr},
+				&mock.Endpoint{LocationField: "b", AddrField: addr},
+			})
+			require.Empty(t, dc)
+			require.ErrorIs(t, err, context.Canceled)
+		})
+	}
 	t.Run("OneDC", func(t *testing.T) {
 		res, err := detectLocalDC(ctx, []endpoint.Endpoint{
 			&mock.Endpoint{LocationField: "a"},
@@ -138,19 +152,19 @@ func TestLocalDCDiscovery(t *testing.T) {
 		driverConfig: cfg,
 		policy:       cfg.Balancer(),
 		pool:         conn.NewPool(context.Background(), cfg),
-		discover: func(ctx context.Context, _ *grpc.ClientConn) ([]endpoint.Endpoint, string, error) {
-			return []endpoint.Endpoint{
+		discover: func(context.Context, *grpc.ClientConn, discovery.Hash) (discovery.Snapshot, error) {
+			return discovery.Snapshot{Endpoints: []endpoint.Endpoint{
 				&mock.Endpoint{AddrField: "a:123", LocationField: "a"},
 				&mock.Endpoint{AddrField: "b:234", LocationField: "b"},
 				&mock.Endpoint{AddrField: "c:456", LocationField: "c"},
-			}, "", nil
+			}}, nil
 		},
 		localDCDetector: func(ctx context.Context, endpoints []endpoint.Endpoint) (string, error) {
 			return "b", nil
 		},
 	}
 
-	err := r.clusterDiscoveryAttempt(ctx, nil)
+	_, err := r.clusterDiscoveryAttempt(ctx, nil, nil)
 	require.NoError(t, err)
 
 	for range 100 {

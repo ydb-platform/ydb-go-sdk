@@ -1,3 +1,12 @@
+* Added automatic long polling for endpoint discovery when supported by the server. A local poll deadline clears bans and keeps the current snapshot
+* Changed `OnBalancerUpdate` to start after the balancer publishes a snapshot. Rejected updates no longer change `driver.balancer.endpoints` or increment `driver.balancer.updates`
+* Removed the extra discovery cycle before closing unused endpoint channels. Removing the last reference now interrupts active RPCs immediately
+* Deferred channel creation for endpoints excluded by a strict balancing policy until a caller requests the node by ID
+* Changed pooled channels to use `grpc.NewClient`. Pooled channels, including those used by `Driver.Discovery()`, ignore blocking dial options such as `grpc.WithBlock`. Initial and background discovery by the balancer and username/password login still use `grpc.DialContext`
+* Changed endpoint bans to be local to each balancer. When `WithMaxConnections` limits the active set, the balancer tries to replace a banned node using the last discovery response. Bans no longer trigger discovery. Drivers created with `Driver.With` still share gRPC channels and their load counters
+* Changed `OnConnStateChange` and `driver.conns` to track open gRPC transports. Endpoint bans are reported separately through `OnConnBan` and `driver.conn.banned`
+* Deprecated `trace.Driver.OnConnDial` and `trace.Driver.OnConnPark`. The driver no longer emits these events
+* Changed `WithConnectionTTL` to use gRPC idle mode so active streams keep their transport open even between messages. An unset or zero TTL previously disabled SDK idle parking and now uses the gRPC idle timeout (30 minutes by default). To keep idle transports open, leave the TTL unset and pass `ydb.With(config.WithGrpcOptions(grpc.WithIdleTimeout(0)))`
 * Added `query.WithStrictSerializableReadWrite` and `query.StrictSerializableReadWriteTxControl`, exposed optional commit timestamps from Query Service transactions and execute results, and added `VirtualTimestamp.Compare` for values from the same Query client
 
 ## v3.158.15

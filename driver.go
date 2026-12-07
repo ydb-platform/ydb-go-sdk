@@ -121,7 +121,7 @@ type (
 		*internalDiscovery.Client
 
 		pool *conn.Pool
-		conn conn.Conn
+		conn *conn.Conn
 	}
 )
 
@@ -573,10 +573,10 @@ func (d *Driver) connect(ctx context.Context) error {
 	})
 
 	d.discovery = xsync.OnceValue(func() (*driverDiscoveryClient, error) {
-		bootstrap := d.pool.Get(endpoint.New(d.config.Endpoint()))
-		if bootstrap == nil {
+		bootstrap, err := d.pool.Get(endpoint.New(d.config.Endpoint()))
+		if err != nil {
 			return nil, xerrors.WithStackTrace(
-				fmt.Errorf("discovery bootstrap connection: %w", conn.ErrClosedPool),
+				fmt.Errorf("discovery bootstrap connection: %w", err),
 			)
 		}
 

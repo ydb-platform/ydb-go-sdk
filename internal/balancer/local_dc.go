@@ -133,6 +133,10 @@ func detectLocalDC(ctx context.Context, endpoints []endpoint.Endpoint) (string, 
 		return fastest.Location(), nil
 	}
 
+	if ctx.Err() != nil {
+		return "", xerrors.WithStackTrace(ctx.Err())
+	}
+
 	return "", err
 }
 

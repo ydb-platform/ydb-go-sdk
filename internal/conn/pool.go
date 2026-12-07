@@ -3,19 +3,17 @@ package conn
 import (
 	"context"
 	"fmt"
-	"net"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
-	"github.com/jonboulle/clockwork"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/resolver"
 
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/closer"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/stack"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xcontext"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xresolver"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
@@ -23,134 +21,114 @@ import (
 
 type (
 	connValue struct {
-		cc       *conn
-		useCount int64
+		cc       *grpc.ClientConn
+		endpoint endpoint.Endpoint
+		useCount int
+		inFlight atomic.Int64
 	}
 	Pool struct {
-		config      Config
+		trace       *trace.Driver
 		dialOptions []grpc.DialOption
-		clock       clockwork.Clock
-		done        chan struct{}
 
 		mu     sync.Mutex
-		usages int64
+		usages int
 		conns  map[endpoint.Key]*connValue
-		closed atomic.Bool
 	}
 )
 
 var ErrClosedPool = xerrors.Wrap(fmt.Errorf("pool closed early"))
 
-func (p *Pool) DialTimeout() time.Duration {
-	return p.config.DialTimeout()
-}
-
-func (p *Pool) Trace() *trace.Driver {
-	return p.config.Trace()
-}
-
-func (p *Pool) GrpcDialOptions() []grpc.DialOption {
-	return p.dialOptions
-}
-
-// Get returns a pooled connection wrapper for the endpoint and increments its use
-// count. The gRPC connection is established lazily on the first Invoke or
-// NewStream. Call [Pool.Put] when the endpoint is no longer needed.
-func (p *Pool) Get(e endpoint.Endpoint) Conn {
+// Get returns a wrapper for the endpoint snapshot and takes a reference to its
+// gRPC channel. The channel connects on the first Invoke or NewStream. Call
+// [Pool.Put] when the wrapper is no longer needed.
+//
+// Creating the channel here starts gRPC goroutines before the first RPC.
+// This lets discovery reject invalid configurations and avoids coordinating
+// first use with channel shutdown.
+func (p *Pool) Get(e endpoint.Endpoint) (*Conn, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if p.closed.Load() || p.conns == nil {
-		return nil
-	}
-
-	cv := p.get(e)
-	cv.useCount++
-
-	return cv.cc
-}
-
-func (p *Pool) get(e endpoint.Endpoint) *connValue {
 	if p.conns == nil {
-		return nil
+		return nil, xerrors.WithStackTrace(ErrClosedPool)
 	}
 
 	key := e.Key()
+	value, ok := p.conns[key]
+	if !ok {
+		cc, err := p.newChannel(e)
+		if err != nil {
+			return nil, err
+		}
 
-	if value, ok := p.conns[key]; ok {
-		value.cc.lastClusterAnnouncement.Store(time.Now().Unix())
-
-		return value
+		value = &connValue{cc: cc, endpoint: e}
+		p.conns[key] = value
 	}
+	value.useCount++
 
-	value := &connValue{
-		cc: newConn(e, p, withUsageTracker(p.clock, p.config.ConnectionTTL() > 0)),
-	}
-
-	p.conns[key] = value
-
-	return value
+	return &Conn{cc: value.cc, endpoint: e, trace: p.trace, InFlight: &value.inFlight}, nil
 }
 
-// Put decrements the connection use count. When the count reaches zero, the gRPC
-// connection is closed and the entry is removed from the pool.
-func (p *Pool) Put(ctx context.Context, c Conn) {
-	cc, ok := c.(*conn)
-	if !ok || cc == nil {
-		return
+func (p *Pool) newChannel(e endpoint.Endpoint) (*grpc.ClientConn, error) {
+	options := slices.Concat(p.dialOptions, []grpc.DialOption{
+		grpc.WithStatsHandler(statsHandler{endpoint: e, trace: p.trace}),
+		grpc.WithChainStreamInterceptor(FallbackCodecStreamInterceptor),
+	})
+	if overrideHost := e.OverrideHost(); overrideHost != "" {
+		options = append(options, grpc.WithAuthority(overrideHost))
 	}
 
-	if !p.tryPut(cc) {
-		_ = cc.Close(ctx)
+	cc, err := grpc.NewClient(channelTarget(e.Address()), options...)
+	if err != nil {
+		return nil, xerrors.WithStackTrace(fmt.Errorf("could not create gRPC channel for %q: %w", e.Address(), err))
+	}
+
+	return cc, nil
+}
+
+func channelTarget(address string) string {
+	scheme, target, hasColon := strings.Cut(address, ":")
+	if !hasColon || strings.HasPrefix(target, "//") || resolver.Get(strings.ToLower(scheme)) != nil {
+		return address
+	}
+
+	// Retain the resolver default used by grpc.Dial for bare addresses.
+	return resolver.GetDefaultScheme() + ":///" + address
+}
+
+// Put releases a reference to the channel. The last reference removes and
+// closes the channel.
+func (p *Pool) Put(ctx context.Context, c *Conn) {
+	if c != nil && p.drop(c) {
+		_ = p.closeChannel(ctx, c.cc, c.endpoint)
 	}
 }
 
-func (p *Pool) tryPut(c *conn) bool {
+func (p *Pool) drop(c *Conn) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if p.closed.Load() || p.conns == nil {
-		return false
-	}
-
 	key := c.endpoint.Key()
-
 	value, ok := p.conns[key]
-	if !ok || value == nil || value.cc != c {
+	if !ok || value.cc != c.cc {
 		return false
 	}
 
 	value.useCount--
-	if value.useCount <= 0 {
-		delete(p.conns, key)
-
+	if value.useCount != 0 {
 		return false
 	}
 
+	delete(p.conns, key)
+
 	return true
-}
-
-func (p *Pool) Ban(ctx context.Context, cc Conn, cause error) {
-	if p.closed.Load() {
-		return
-	}
-
-	onDone := gtrace.DriverOnConnBan(
-		p.config.Trace(), &ctx,
-		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*Pool).Ban"),
-		cc.Endpoint(), cc.State(), cause,
-	)
-
-	cc.Ban(ctx)
-
-	onDone(cc.State())
 }
 
 func (p *Pool) AddRef(context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if p.closed.Load() {
+	if p.conns == nil {
 		return xerrors.WithStackTrace(ErrClosedPool)
 	}
 
@@ -160,35 +138,19 @@ func (p *Pool) AddRef(context.Context) error {
 }
 
 func (p *Pool) RemoveRef(ctx context.Context) (finalErr error) {
-	onDone := gtrace.DriverOnPoolRelease(p.config.Trace(), &ctx,
+	onDone := gtrace.DriverOnPoolRelease(p.trace, &ctx,
 		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*Pool).RemoveRef"),
 	)
 	defer func() {
 		onDone(finalErr)
 	}()
 
-	toClose := p.release()
-	if len(toClose) == 0 {
-		return nil
+	var issues []error
+	for _, value := range p.release() {
+		if err := p.closeChannel(ctx, value.cc, value.endpoint); err != nil && !xerrors.IsContextError(err) {
+			issues = append(issues, err)
+		}
 	}
-
-	var (
-		issues   []error
-		issuesMu sync.Mutex
-		wg       sync.WaitGroup
-	)
-	wg.Add(len(toClose))
-	for _, c := range toClose {
-		go func(c closer.Closer) {
-			defer wg.Done()
-			if err := c.Close(ctx); err != nil && !xerrors.IsContextError(err) {
-				issuesMu.Lock()
-				issues = append(issues, err)
-				issuesMu.Unlock()
-			}
-		}(c)
-	}
-	wg.Wait()
 
 	if len(issues) > 0 {
 		return xerrors.WithStackTrace(xerrors.NewWithIssues("connection pool close failed", issues...))
@@ -197,11 +159,11 @@ func (p *Pool) RemoveRef(ctx context.Context) (finalErr error) {
 	return nil
 }
 
-func (p *Pool) release() []closer.Closer {
+func (p *Pool) release() map[endpoint.Key]*connValue {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if p.closed.Load() {
+	if p.conns == nil {
 		return nil
 	}
 
@@ -210,165 +172,50 @@ func (p *Pool) release() []closer.Closer {
 		return nil
 	}
 
-	p.closed.Store(true)
-	close(p.done)
-
-	toClose := make([]closer.Closer, 0, len(p.conns))
-	for _, value := range p.conns {
-		toClose = append(toClose, value.cc)
-	}
-
+	toClose := p.conns
 	p.conns = nil
 
 	return toClose
 }
 
-func matchesResolveTarget(address, target string) bool {
-	if address == target {
-		return true
+func (p *Pool) closeChannel(ctx context.Context, cc *grpc.ClientConn, e endpoint.Endpoint) (err error) {
+	onDone := gtrace.DriverOnConnClose(
+		p.trace, &ctx,
+		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*Pool).closeChannel"),
+		e,
+	)
+	defer func() { onDone(err) }()
+
+	err = cc.Close()
+	if err == nil || !UseWrapping(ctx) {
+		return err
 	}
 
-	host, _, err := net.SplitHostPort(address)
-	if err == nil && host == target {
-		return true
-	}
-
-	return false
+	return xerrors.WithStackTrace(xerrors.Transport(err,
+		xerrors.WithAddress(e.Address()),
+		xerrors.WithNodeID(e.NodeID()),
+	))
 }
 
-func (p *Pool) connsMatchingResolveTarget(target string) []*conn {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if p.conns == nil {
-		return nil
-	}
-
-	result := make([]*conn, 0, len(p.conns))
-	for key, value := range p.conns {
-		if matchesResolveTarget(key.Address, target) {
-			result = append(result, value.cc)
-		}
-	}
-
-	return result
-}
-
-func (p *Pool) closeConnsForFailedResolve(ctx context.Context, target string) {
-	toClose := p.connsMatchingResolveTarget(target)
-
-	closeCtx := xcontext.ValueOnly(ctx)
-	for _, cc := range toClose {
-		cc.mtx.Lock()
-		if !cc.closed {
-			cc.close(closeCtx)
-		}
-		cc.mtx.Unlock()
-	}
-}
-
-func (p *Pool) onResolveCallback(
-	ctx context.Context,
-	start trace.DriverResolveStartInfo,
-) func(trace.DriverResolveDoneInfo) {
-	target := start.Target
-	resolved := start.Resolved
-
-	return func(info trace.DriverResolveDoneInfo) {
-		p.onResolveDone(ctx, target, resolved, info)
-	}
-}
-
-func (p *Pool) onResolveDriverTrace(ctx context.Context, base *trace.Driver) *trace.Driver {
-	return gtrace.Compose(base, &trace.Driver{
-		OnResolve: func(info trace.DriverResolveStartInfo) func(trace.DriverResolveDoneInfo) {
-			return p.onResolveCallback(ctx, info)
-		},
-	})
-}
-
-func (p *Pool) onResolveDone(ctx context.Context, target string, resolved []string, info trace.DriverResolveDoneInfo) {
-	if info.Error != nil || len(resolved) == 0 {
-		// Reset gRPC transport only; keep map entries and useCount unchanged.
-		// The balancer still holds pool refs from discovery Get/Put; deleting
-		// here would desync ref-counting and leak or double-close wrappers.
-		// Stale entries are removed when discovery Put drops useCount to zero.
-		p.closeConnsForFailedResolve(ctx, target)
-	}
-}
-
-func (p *Pool) connsForParking() []*conn {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if p.conns == nil {
-		return nil
-	}
-
-	conns := make([]*conn, 0, len(p.conns))
-	for _, value := range p.conns {
-		conns = append(conns, value.cc)
-	}
-
-	return conns
-}
-
-func (p *Pool) parkIdleConnections(ctx context.Context, ttl time.Duration) {
-	for _, cc := range p.connsForParking() {
-		cc.parkIfIdle(ctx, ttl)
-	}
-}
-
-func (p *Pool) connParker(ctx context.Context, ttl time.Duration) {
-	// Check twice per TTL to park within about 1.5×TTL after last use without excessive polling.
-	interval := ttl / 2 //nolint:mnd
-	if interval <= 0 {
-		interval = ttl
-	}
-
-	ticker := p.clock.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-p.done:
-			return
-		case <-ticker.Chan():
-			p.parkIdleConnections(ctx, ttl)
-		}
-	}
-}
-
-type poolOption func(*Pool)
-
-func NewPool(ctx context.Context, config Config, opts ...poolOption) *Pool {
-	onDone := gtrace.DriverOnPoolNew(config.Trace(), &ctx,
+func NewPool(ctx context.Context, config Config) *Pool {
+	driverTrace := config.Trace()
+	onDone := gtrace.DriverOnPoolNew(driverTrace, &ctx,
 		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.NewPool"),
 	)
 	defer onDone()
 
-	p := &Pool{
+	dialOptions := slices.Concat([]grpc.DialOption{
+		grpc.WithLocalDNSResolution(),
+		grpc.WithResolvers(xresolver.New("", driverTrace)),
+	}, config.GrpcDialOptions())
+	if ttl := config.ConnectionTTL(); ttl > 0 {
+		dialOptions = append(dialOptions, grpc.WithIdleTimeout(ttl))
+	}
+
+	return &Pool{
 		usages:      1,
-		config:      config,
-		dialOptions: config.GrpcDialOptions(),
-		clock:       clockwork.NewRealClock(),
-		done:        make(chan struct{}),
+		trace:       driverTrace,
+		dialOptions: dialOptions,
 		conns:       make(map[endpoint.Key]*connValue),
 	}
-
-	for _, opt := range opts {
-		opt(p)
-	}
-
-	p.dialOptions = append(p.dialOptions,
-		grpc.WithResolvers(
-			xresolver.New("", p.onResolveDriverTrace(ctx, config.Trace())),
-		),
-	)
-
-	if ttl := config.ConnectionTTL(); ttl > 0 {
-		go p.connParker(xcontext.ValueOnly(ctx), ttl)
-	}
-
-	return p
 }

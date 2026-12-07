@@ -17,10 +17,9 @@ import (
 )
 
 type grpcClientStream struct {
-	parentConn *conn
+	parentConn *Conn
 	stream     grpc.ClientStream
 	requestCtx context.Context //nolint:containedctx
-	grpcCancel context.CancelFunc
 	wrapping   bool
 	traceID    string
 	sentMark   *modificationMark
@@ -45,12 +44,9 @@ func (s *grpcClientStream) Endpoint() endpoint.Endpoint {
 }
 
 func (s *grpcClientStream) CloseSend() (err error) {
-	stopUsage := s.parentConn.startUsage()
-	defer stopUsage()
-
 	var (
 		ctx    = s.requestCtx
-		onDone = gtrace.DriverOnConnStreamCloseSend(s.parentConn.config.Trace(), &ctx,
+		onDone = gtrace.DriverOnConnStreamCloseSend(s.parentConn.trace, &ctx,
 			stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*grpcClientStream).CloseSend"),
 		)
 	)
@@ -78,12 +74,9 @@ func (s *grpcClientStream) CloseSend() (err error) {
 }
 
 func (s *grpcClientStream) SendMsg(m any) (err error) {
-	stopUsage := s.parentConn.startUsage()
-	defer stopUsage()
-
 	var (
 		ctx    = s.requestCtx
-		onDone = gtrace.DriverOnConnStreamSendMsg(s.parentConn.config.Trace(), &ctx,
+		onDone = gtrace.DriverOnConnStreamSendMsg(s.parentConn.trace, &ctx,
 			stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*grpcClientStream).SendMsg"),
 		)
 	)
@@ -121,19 +114,15 @@ func (s *grpcClientStream) SendMsg(m any) (err error) {
 }
 
 func (s *grpcClientStream) finish(err error) {
-	gtrace.DriverOnConnStreamFinish(s.parentConn.config.Trace(), s.requestCtx,
+	gtrace.DriverOnConnStreamFinish(s.parentConn.trace, s.requestCtx,
 		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*grpcClientStream).finish"), err,
 	)
-	s.grpcCancel()
 }
 
 func (s *grpcClientStream) RecvMsg(m any) (err error) {
-	stopUsage := s.parentConn.startUsage()
-	defer stopUsage()
-
 	var (
 		ctx    = s.requestCtx
-		onDone = gtrace.DriverOnConnStreamRecvMsg(s.parentConn.config.Trace(), &ctx,
+		onDone = gtrace.DriverOnConnStreamRecvMsg(s.parentConn.trace, &ctx,
 			stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*grpcClientStream).RecvMsg"),
 		)
 	)

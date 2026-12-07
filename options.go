@@ -75,7 +75,9 @@ func WithStaticCredentialsPassword(password string) Option {
 	}
 }
 
-// WithNodeAddressMutator applies mutator for node addresses from discovery.ListEndpoints response
+// WithNodeAddressMutator applies mutator to each host returned by discovery.ListEndpoints.
+// The SDK appends the advertised port, so the mutator must return a host name or IP address.
+// It cannot supply a gRPC resolver URI.
 //
 // Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
 func WithNodeAddressMutator(mutator func(address string) string) Option {
@@ -218,7 +220,9 @@ func WithConnectionString(connectionString string) Option {
 	}
 }
 
-// WithConnectionTTL configures the idle interval after which gRPC connections are parked.
+// WithConnectionTTL sets the idle timeout for pooled gRPC channels.
+// Active RPCs, including streams between messages, keep the channel active.
+// A non-positive value leaves the gRPC setting unchanged (30 minutes by default).
 func WithConnectionTTL(ttl time.Duration) Option {
 	return func(_ context.Context, d *Driver) error {
 		d.options = append(d.options, config.WithConnectionTTL(ttl))
@@ -410,9 +414,11 @@ func MergeOptions(opts ...Option) Option {
 	}
 }
 
-// WithDiscoveryInterval sets interval between cluster discovery calls.
+// WithDiscoveryInterval sets the discovery interval when the server returns no snapshot hash.
+// With a hash, the driver long polls continuously and uses this interval to slow down
+// repeated fast responses or failed polls.
 // A negative interval is supported only with balancers.SingleConn; other policies
-// require periodic discovery and make driver initialization return an error.
+// require background discovery and make driver initialization return an error.
 func WithDiscoveryInterval(discoveryInterval time.Duration) Option {
 	return func(ctx context.Context, d *Driver) error {
 		d.discoveryOptions = append(d.discoveryOptions, discoveryConfig.WithInterval(discoveryInterval))

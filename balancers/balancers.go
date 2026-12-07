@@ -27,10 +27,11 @@ func SingleConn() policy.Policy {
 
 // WithMaxConnections limits the number of discovered endpoints kept in the
 // balancer's active connection set. The limit is sticky across discovery
-// updates: healthy active endpoints are retained when possible.
+// updates: healthy active endpoints are retained when possible. If an active
+// endpoint is banned, the balancer tries to replace it from the last discovery response.
 //
-// [WithNodeID] may create an additional connection outside the active set to
-// preserve node-affinity contracts, so the limit is intentionally soft.
+// Replaced endpoints and endpoints selected by [WithNodeID] can retain channels
+// outside the active set until a later discovery update. The limit is intentionally soft.
 // Zero disables the limit. Negative values are treated as zero.
 func WithMaxConnections(p policy.Policy, maxConnections int) policy.Policy {
 	return policy.WithMaxConnections(p, maxConnections)

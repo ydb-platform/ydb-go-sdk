@@ -74,9 +74,8 @@ func (c *Config) Meta() *meta.Meta {
 	return c.meta
 }
 
-// ConnectionTTL defines the idle interval after which a gRPC connection is parked.
-//
-// If ConnectionTTL is zero, connections are not parked.
+// ConnectionTTL returns the idle timeout override for pooled gRPC channels.
+// A non-positive value leaves the gRPC setting unchanged.
 func (c *Config) ConnectionTTL() time.Duration {
 	return c.connectionTTL
 }
@@ -96,8 +95,7 @@ func (c *Config) TLSConfig() *tls.Config {
 	return c.tlsConfig
 }
 
-// DialTimeout is the maximum amount of time a dial will wait for a connect to
-// complete.
+// DialTimeout limits the blocking dial used for endpoint discovery.
 //
 // If DialTimeout is zero then no timeout is used.
 func (c *Config) DialTimeout() time.Duration {
@@ -225,7 +223,9 @@ func WithUserAgent(userAgent string) Option {
 	}
 }
 
-// WithConnectionTTL configures the idle interval after which gRPC connections are parked.
+// WithConnectionTTL sets the idle timeout for pooled gRPC channels.
+// Active RPCs, including streams between messages, keep the channel active.
+// A non-positive value leaves the gRPC setting unchanged (30 minutes by default).
 func WithConnectionTTL(ttl time.Duration) Option {
 	return func(c *Config) {
 		c.connectionTTL = ttl
@@ -321,7 +321,18 @@ func WithTLSSInsecureSkipVerify() Option {
 	}
 }
 
-// WithGrpcOptions appends custom grpc dial options to defaults
+// WithGrpcOptions appends custom gRPC dial options to the defaults.
+// Pooled channels use grpc.NewClient, which ignores blocking dial options such as grpc.WithBlock.
+// To wait for a ready transport, use grpc.WaitForReady(true) with an RPC deadline.
+//
+// For resolvers registered only via grpc.WithResolvers, use a URI such as custom:///node.
+// The SDK treats opaque targets such as custom:123 as host:port.
+// Handle transient failures inside the resolver. If Build returns an error,
+// subsequent RPCs on the pooled channel may keep failing until it goes idle.
+//
+// Closing a pooled channel cancels its gRPC streams. Stream interceptors must
+// arrange cancellation for work that waits before calling the streamer or
+// runs on a different channel.
 func WithGrpcOptions(option ...grpc.DialOption) Option {
 	return func(c *Config) {
 		c.grpcOptions = append(c.grpcOptions, option...)
