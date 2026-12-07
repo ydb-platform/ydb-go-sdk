@@ -77,7 +77,6 @@ type discoverySchedule struct {
 	nextPoll           time.Time
 	failures           int
 	previousPollFailed bool
-	previousPollFast   bool
 }
 
 func (s *discoverySchedule) delay(now time.Time) time.Duration {
@@ -111,13 +110,10 @@ func (s *discoverySchedule) record(start, now time.Time, hash discovery.Hash, er
 	}
 
 	s.nextTick = now.Add(s.interval)
-	fast := hash.SupportsLongPolling() && now.Before(s.nextPoll)
-	// Replicas can alternate hashes even when the endpoint list is stable.
-	pause := (err != nil && s.previousPollFailed) || (fast && s.previousPollFast)
-	if pause && s.nextTick.After(s.nextPoll) {
+	if err != nil && s.previousPollFailed && s.nextTick.After(s.nextPoll) {
 		s.nextPoll = s.nextTick
 	}
-	s.previousPollFailed, s.previousPollFast = err != nil, fast
+	s.previousPollFailed = err != nil
 }
 
 func (b *Balancer) refreshDiscovery(ctx context.Context, hash discovery.Hash) (discovery.Hash, error) {

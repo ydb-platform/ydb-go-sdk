@@ -250,6 +250,57 @@ func TestBanReplacesActiveNode(t *testing.T) {
 	require.Same(t, first, b.connections().Next())
 }
 
+func TestDiscoveryRestoresPreferredActiveNode(t *testing.T) {
+	for _, refresh := range []struct {
+		name string
+		full bool
+	}{
+		{name: "long poll deadline"},
+		{name: "full discovery", full: true},
+	} {
+		t.Run(refresh.name, func(t *testing.T) {
+			ctx := context.WithoutCancel(t.Context())
+			p := userBalancers.WithMaxConnections(
+				userBalancers.PreferLocationsWithFallback(userBalancers.RandomChoice(), "local"), 1,
+			)
+			cfg := config.New(config.WithBalancer(p))
+			b := &Balancer{driverConfig: cfg, policy: p, pool: conn.NewPool(ctx, cfg), random: noShuffleRand{}}
+			t.Cleanup(func() {
+				require.NoError(t, b.Close(ctx))
+				require.NoError(t, b.pool.RemoveRef(ctx))
+			})
+			endpoints := locationEndpoints("local", "remote")
+			require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
+			preferred, err := b.nextConn(ctx)
+			require.NoError(t, err)
+			require.Equal(t, endpoints[0].Key(), preferred.Endpoint().Key())
+			b.ban(ctx, preferred, errors.New("temporary failure"))
+
+			fallback, err := b.acquireConn(ctx)
+			require.NoError(t, err)
+			defer fallback.InFlight.Add(-1)
+			require.Equal(t, endpoints[1].Key(), fallback.Endpoint().Key())
+
+			if refresh.full {
+				require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
+			} else {
+				b.clearBans(ctx)
+			}
+
+			selected, err := b.nextConn(ctx)
+			require.NoError(t, err)
+			require.Equal(t, endpoints[0].Key(), selected.Endpoint().Key())
+			require.Equal(t, []uint32{preferred.NodeID()}, activeNodeIDs(b))
+
+			retained := connByNodeID(b, fallback.NodeID())
+			require.NotNil(t, retained)
+			require.Same(t, fallback.InFlight, retained.InFlight)
+			require.EqualValues(t, 1, retained.InFlight.Load())
+			require.NotEqual(t, state.Destroyed, fallback.State())
+		})
+	}
+}
+
 func TestDiscoveryKeepsConnectionSelectedForRPC(t *testing.T) {
 	server := startDynamicDiscoveryServer(t, []uint32{1, 2})
 	first := endpoint.New(server.endpoint(), endpoint.WithID(1), endpoint.WithLocation("local"))

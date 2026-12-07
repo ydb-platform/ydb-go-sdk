@@ -106,9 +106,8 @@ A nonempty snapshot hash switches the worker from periodic discovery to consecut
 On a local one-minute poll deadline the worker reuses the hash and clears bans in the current snapshot.
 It preserves channels, load and endpoint metadata. Only a new response runs address mapping and local DC detection.
 An empty response hash restores periodic discovery. After a discovery error the worker retries without a hash using backoff.
-Different bootstrap replicas can return alternating hashes for a stable cluster. After two consecutive polls
-finish within the 250 ms rate limit, the worker pauses polling for one discovery interval, just as it does
-after two consecutive poll errors. This also limits polling during bursts of real topology changes.
+The worker applies every successful response and passes its opaque hash back to the server.
+Long polls start at least 250 ms apart. Two consecutive poll errors postpone polling for one discovery interval.
 
 User-facing presets: `balancers/RandomChoice`, `SingleConn`, `PreferNearestDC`, `PreferNearestDCWithFallBack`.
 
@@ -137,7 +136,7 @@ composed pipeline wins immediately. `balancers.WithNodeID` still bypasses these 
 1. `balancers.WithNodeID` tries the requested unbanned node first, bypassing policy and P2C. If unavailable, it falls back to normal selection. Internal callers can request a strict pin with `endpoint.WithFallback(false)`, which propagates errors when acquiring an extra channel and returns `ErrNoEndpoints` when the node is missing or banned.
 2. `connectionsState.Refresh` selects the best priority group with unbanned candidates. If all eligible nodes are banned, it uses all eligible banned nodes. An empty set returns `ErrNoEndpoints`.
 3. With multiple candidates, power of two choices (P2C) samples two distinct nodes at random and picks the one with fewer in-flight RPCs. A stream counts until it finishes.
-4. Balancers sharing a pooled gRPC channel share its load counter. Each balancer tracks its own bans. A successful refresh clears bans and preserves load counters for retained endpoints. Bans change local selection without interrupting discovery. With a connection limit, the balancer immediately tries to replace a banned active node using the priorities from the last successful discovery. If no eligible spare is available, the active set stays unchanged. `SingleConn` skips bans and periodic discovery.
+4. Balancers sharing a pooled gRPC channel share its load counter. Each balancer tracks its own bans. A successful refresh clears bans and preserves load counters for retained endpoints. Bans change local selection without interrupting discovery. With a connection limit, the balancer immediately tries to replace a banned active node using the priorities from the last successful discovery. If no eligible spare is available, the active set stays unchanged. Clearing bans restores higher-priority nodes and keeps active nodes among equal candidates. `SingleConn` skips bans and periodic discovery.
 
 A strict preference or `WithMaxConnections` can exclude a node from normal selection. A pin can open its channel outside the active set.
 With either policy, selection and the in-flight increment share the discovery update lock. The RPC runs outside the lock.

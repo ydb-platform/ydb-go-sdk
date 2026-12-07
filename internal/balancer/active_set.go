@@ -73,6 +73,26 @@ func (b *Balancer) acquireDiscoveredConnections(
 	return connections, nil
 }
 
+// Clearing bans can promote a displaced channel without opening or closing any channels.
+func (b *Balancer) restoreActiveSet(current *connectionsState) {
+	limit := b.policy.MaxConnections()
+	candidates := rankActiveEndpoints(current, b.lastDiscovered, b.lastPriorities, limit, b.random)
+	for _, cc := range current.All() {
+		cc.priority.Excluded = true
+	}
+	for _, candidate := range candidates {
+		cc := candidate.previous
+		if cc == nil || candidate.priority.Excluded || !cc.priority.Excluded {
+			continue
+		}
+		cc.priority = candidate.priority
+		limit--
+		if limit == 0 {
+			return
+		}
+	}
+}
+
 // replaceBanned runs under closeMu, which protects priority changes and election refreshes.
 // Keep the displaced channel for outstanding RPCs and its ban until discovery clears it.
 func (b *Balancer) replaceBanned(current *connectionsState, banned *balancerConn) {
@@ -141,15 +161,16 @@ func compareActiveEndpointCandidates(lhs, rhs activeEndpointCandidate) int {
 
 		return -1
 	}
+	// Discovery clears bans, so a past failure only breaks ties within a priority.
+	if priorityComparison := cmp.Compare(lhs.priority.Priority, rhs.priority.Priority); priorityComparison != 0 {
+		return priorityComparison
+	}
 	if lhs.usable != rhs.usable {
 		if lhs.usable {
 			return -1
 		}
 
 		return 1
-	}
-	if priorityComparison := cmp.Compare(lhs.priority.Priority, rhs.priority.Priority); priorityComparison != 0 {
-		return priorityComparison
 	}
 	if lhs.sticky != rhs.sticky {
 		if lhs.sticky {

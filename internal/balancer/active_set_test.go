@@ -81,7 +81,7 @@ func TestSelectActiveEndpointsReplacesBannedConnections(t *testing.T) {
 	require.Equal(t, []endpoint.Endpoint{endpoints[1], endpoints[2]}, selected)
 }
 
-func TestSelectActiveEndpointsUsesBannedConnectionsAsLastResort(t *testing.T) {
+func TestSelectActiveEndpointsUsesPriorityBeforePreviousBans(t *testing.T) {
 	endpoints := activeSetEndpoints(1, 2, 3)
 	priorities := []policy.EndpointPriority{
 		{Key: endpoints[0].Key()},
@@ -99,7 +99,7 @@ func TestSelectActiveEndpointsUsesBannedConnectionsAsLastResort(t *testing.T) {
 		endpoints, priorities, 3, noShuffleRand{},
 	)
 
-	require.Equal(t, []endpoint.Endpoint{endpoints[1], endpoints[2], endpoints[0]}, selected)
+	require.Equal(t, []endpoint.Endpoint{endpoints[1], endpoints[0], endpoints[2]}, selected)
 }
 
 func TestSelectActiveEndpointsExcludesIneligibleEndpoints(t *testing.T) {

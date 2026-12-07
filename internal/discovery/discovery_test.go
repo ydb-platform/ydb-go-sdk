@@ -233,6 +233,42 @@ func TestDiscover(t *testing.T) {
 			),
 		}, snapshot.Endpoints)
 	})
+	t.Run("FiltersTLSBeforeAddressMutation", func(t *testing.T) {
+		const nodeID uint32 = 42
+		result := xtest.Must(anypb.New(&Ydb_Discovery.ListEndpointsResult{
+			Endpoints: []*Ydb_Discovery.EndpointInfo{
+				{NodeId: nodeID, Address: "secure", Port: 2135, Ssl: true},
+				{NodeId: nodeID, Address: "insecure", Port: 2136},
+			},
+		}))
+		for _, tt := range []struct {
+			host    string
+			secure  bool
+			address string
+		}{
+			{host: "secure", secure: true, address: "mapped:2135"},
+			{host: "insecure", address: "mapped:2136"},
+		} {
+			t.Run(tt.host, func(t *testing.T) {
+				client := NewMockDiscoveryServiceClient(gomock.NewController(t))
+				client.EXPECT().ListEndpoints(gomock.Any(), gomock.Any()).Return(&Ydb_Discovery.ListEndpointsResponse{
+					Operation: &Ydb_Operations.Operation{Ready: true, Status: Ydb.StatusIds_SUCCESS, Result: result},
+				}, nil)
+				snapshot, err := Discover(t.Context(), client, config.New(
+					config.WithSecure(tt.secure),
+					config.WithAddressMutator(func(host string) string {
+						require.Equal(t, tt.host, host)
+
+						return "mapped"
+					}),
+				), nil)
+				require.NoError(t, err)
+				require.Len(t, snapshot.Endpoints, 1)
+				require.Equal(t, nodeID, snapshot.Endpoints[0].NodeID())
+				require.Equal(t, tt.address, snapshot.Endpoints[0].Address())
+			})
+		}
+	})
 }
 
 func TestClientDiscover(t *testing.T) {

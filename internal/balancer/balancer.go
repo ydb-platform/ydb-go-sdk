@@ -293,6 +293,9 @@ func (b *Balancer) clearBans(ctx context.Context) {
 		}
 	}
 	if len(allowed) > 0 {
+		if b.policy.MaxConnections() > 0 {
+			b.restoreActiveSet(current)
+		}
 		current.Refresh()
 	}
 	b.closeMu.Unlock()
