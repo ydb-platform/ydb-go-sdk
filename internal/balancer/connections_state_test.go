@@ -3,7 +3,10 @@ package balancer
 import (
 	"context"
 	"errors"
+	"math"
 	"net"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +20,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer/policy"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/state"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xrand"
 )
@@ -53,25 +57,6 @@ func TestConnectionsStatePolicyGroups(t *testing.T) {
 	}, connectionPriorities(s.All()))
 }
 
-func TestConnectionsStateLastResort(t *testing.T) {
-	connections := []*balancerConn{
-		testBalancerConn(t, endpoint.New("1", endpoint.WithID(1)), true),
-		testBalancerConn(t, endpoint.New("2", endpoint.WithID(2)), true),
-	}
-	s := newConnectionsStateWithPolicyAndRand(
-		connections, policy.Policy{}, policy.Info{}, deterministicRand{},
-	)
-
-	selected := s.Next()
-	require.Same(t, connections[0], selected)
-}
-
-func TestConnectionsStateEmpty(t *testing.T) {
-	s := newConnectionsState(nil, nil, policy.Info{})
-	connection := s.Next()
-	require.Nil(t, connection)
-}
-
 func TestConnectionsStateKeepsActiveDuplicate(t *testing.T) {
 	e := endpoint.New("node", endpoint.WithID(1))
 	active := testBalancerConn(t, e, false)
@@ -91,6 +76,60 @@ func TestConnectionsStateByNodeID(t *testing.T) {
 	}
 	s := makeConnectionsState(connections, nil)
 	require.Equal(t, map[uint32]*balancerConn{0: connections[0], 10: connections[1]}, s.connByNodeID)
+}
+
+func TestConnectionsStateAcrossDiscoveryUpdates(t *testing.T) {
+	ctx := context.WithoutCancel(t.Context())
+	cfg := config.New(config.WithSecure(false))
+	pool := conn.NewPool(ctx, cfg)
+	balancer := &Balancer{driverConfig: cfg, pool: pool}
+	t.Cleanup(func() {
+		require.NoError(t, balancer.Close(ctx))
+		require.NoError(t, pool.RemoveRef(ctx))
+	})
+
+	a := endpoint.New("node-a:2135", endpoint.WithID(1))
+	b := endpoint.New("node-b:2135", endpoint.WithID(2))
+	c := endpoint.New("node-c:2135", endpoint.WithID(3))
+	pinC := endpoint.WithNodeID(ctx, c.NodeID(), endpoint.WithFallback(false))
+	update := func(endpoints ...endpoint.Endpoint) {
+		t.Helper()
+		require.NoError(t, balancer.applyDiscoveredEndpoints(ctx, endpoints, ""))
+		require.Len(t, balancer.connections().All(), len(endpoints))
+		selected, err := balancer.nextConn(ctx)
+		if len(endpoints) == 0 {
+			require.ErrorIs(t, err, ErrNoEndpoints)
+			require.Nil(t, selected)
+
+			return
+		}
+		require.NoError(t, err)
+		require.Contains(t, endpoints, selected.Endpoint())
+	}
+
+	update(a, b, c)
+	original, err := balancer.nextConn(pinC)
+	require.NoError(t, err)
+	require.Equal(t, c.Key(), original.Endpoint().Key())
+
+	update(a, b, c)
+	require.NotEqual(t, state.Destroyed, original.State())
+
+	update(a, b)
+	require.Equal(t, state.Destroyed, original.State())
+	_, err = balancer.nextConn(pinC)
+	require.ErrorIs(t, err, ErrNoEndpoints)
+
+	update(a, b)
+	update(a, b, c)
+	returned, err := balancer.nextConn(pinC)
+	require.NoError(t, err)
+	require.Equal(t, c.Key(), returned.Endpoint().Key())
+	require.NotEqual(t, state.Destroyed, returned.State())
+
+	update()
+	require.Equal(t, state.Destroyed, returned.State())
+	update()
 }
 
 func TestDiscoveryRetainsActivePinnedStream(t *testing.T) {
@@ -134,7 +173,7 @@ func TestDiscoveryRetainsActivePinnedStream(t *testing.T) {
 	require.Equal(t, healthpb.HealthCheckResponse_SERVING, status.GetStatus())
 
 	original := b.connections().connByNodeID[2]
-	require.EqualValues(t, 1, original.inFlight.Load())
+	require.EqualValues(t, 1, original.InFlight.Load())
 
 	updatedAt := node2.LastUpdated().Add(time.Minute)
 	refreshed := []endpoint.Endpoint{node1, node2.Copy(endpoint.WithLastUpdated(updatedAt), endpoint.WithLoadFactor(0.5))}
@@ -143,11 +182,11 @@ func TestDiscoveryRetainsActivePinnedStream(t *testing.T) {
 	next := b.connections().connByNodeID[2]
 	require.NotNil(t, next)
 	require.NotSame(t, original.Conn, next.Conn)
-	require.Same(t, original.inFlight, next.inFlight)
+	require.Same(t, original.InFlight, next.InFlight)
 	require.Equal(t, updatedAt, next.Endpoint().LastUpdated())
 	require.Equal(t, float32(0.5), next.Endpoint().LoadFactor())
 	require.Zero(t, original.Endpoint().LoadFactor())
-	require.EqualValues(t, 1, next.inFlight.Load())
+	require.EqualValues(t, 1, next.InFlight.Load())
 	require.EqualValues(t, 1, b.connections().Next().Endpoint().NodeID())
 
 	healthServer.SetServingStatus("", healthpb.HealthCheckResponse_NOT_SERVING)
@@ -157,13 +196,13 @@ func TestDiscoveryRetainsActivePinnedStream(t *testing.T) {
 
 	stopStream()
 	require.Eventually(t, func() bool {
-		return next.inFlight.Load() == 0
+		return next.InFlight.Load() == 0
 	}, time.Second, time.Millisecond)
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, refreshed, ""))
 	require.Nil(t, b.connections().connByNodeID[2])
 }
 
-func TestDiscoveryBansAreLocalAndSharedAcrossSnapshots(t *testing.T) {
+func TestBalancersShareConnectionLoadAndKeepBansLocal(t *testing.T) {
 	ctx := context.WithoutCancel(t.Context())
 	cfg := config.New(config.WithSecure(false))
 	pool := conn.NewPool(ctx, cfg)
@@ -175,21 +214,349 @@ func TestDiscoveryBansAreLocalAndSharedAcrossSnapshots(t *testing.T) {
 		require.NoError(t, pool.RemoveRef(ctx))
 	})
 
-	endpoints := []endpoint.Endpoint{endpoint.New("node:2135", endpoint.WithID(1))}
+	busy := endpoint.New("busy:2135", endpoint.WithID(1))
+	idle := endpoint.New("idle:2135", endpoint.WithID(2))
+	endpoints := []endpoint.Endpoint{busy, idle}
 	require.NoError(t, first.applyDiscoveredEndpoints(ctx, endpoints, ""))
 	require.NoError(t, second.applyDiscoveredEndpoints(ctx, endpoints, ""))
-	old := first.connections().connByNodeID[1]
-	other := second.connections().connByNodeID[1]
+	second.connections().rand = &electorRand{}
+	other := second.connections().connByNodeID[busy.NodeID()]
+	selected, err := second.nextConn(ctx)
+	require.NoError(t, err)
+	require.Same(t, other, selected)
+
+	pinned := endpoint.WithNodeID(ctx, busy.NodeID(), endpoint.WithFallback(false))
+	old, err := first.acquireConn(pinned)
+	require.NoError(t, err)
+	defer old.InFlight.Add(-1)
+	selected, err = second.nextConn(ctx)
+	require.NoError(t, err)
+	require.Equal(t, idle.Key(), selected.Endpoint().Key())
+
 	first.ban(ctx, old, errors.New("RPC failed"))
 	require.True(t, old.banned.Load())
 	require.False(t, other.banned.Load())
 
 	require.NoError(t, first.applyDiscoveredEndpoints(ctx, endpoints, ""))
-	current := first.connections().connByNodeID[1]
+	current := first.connections().connByNodeID[busy.NodeID()]
 	require.False(t, current.banned.Load())
 	first.ban(ctx, old, errors.New("old RPC failed after discovery"))
 	require.True(t, current.banned.Load())
 	require.False(t, other.banned.Load())
+
+	require.NoError(t, first.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{idle}, ""))
+	require.Nil(t, first.connections().connByNodeID[busy.NodeID()])
+	require.NotEqual(t, state.Destroyed, old.State())
+	require.NoError(t, first.applyDiscoveredEndpoints(ctx, endpoints, ""))
+	rejoined := first.connections().connByNodeID[busy.NodeID()]
+	require.EqualValues(t, 1, rejoined.InFlight.Load())
+	first.ban(ctx, old, errors.New("old RPC failed after endpoint rejoined"))
+	require.False(t, rejoined.banned.Load())
+	require.False(t, other.banned.Load())
+}
+
+func TestConnectionsStateSelectsRandomEndpointFromBestPriority(t *testing.T) {
+	first := electorConnection(t, "first", 1, false)
+	second := electorConnection(t, "second", 2, false)
+	rand := &electorRand{intValue: 1}
+	s := makeConnectionsState([]*balancerConn{first, second}, rand)
+
+	selected := s.Next()
+	require.Same(t, second, selected)
+}
+
+func TestConnectionsStateUsesBestHealthyPriority(t *testing.T) {
+	first := electorConnection(t, "first", 1, false)
+	second := electorConnection(t, "second", 2, false)
+	second.InFlight.Store(100)
+	first.priority.Priority = 2
+	second.priority.Priority = 1
+	s := makeConnectionsState([]*balancerConn{first, second}, &electorRand{})
+
+	selected := s.Next()
+	require.Same(t, second, selected)
+}
+
+func TestConnectionsStatePessimizationPromotesNextPriority(t *testing.T) {
+	local := electorConnection(t, "local", 1, false)
+	remote := electorConnection(t, "remote", 2, false)
+	local.InFlight.Store(100)
+	remote.priority.Priority = 1
+	s := makeConnectionsState([]*balancerConn{local, remote}, &electorRand{})
+	selected := s.Next()
+	require.Same(t, local, selected)
+
+	local.banned.Store(true)
+	s.Refresh()
+	selected = s.Next()
+
+	require.Same(t, remote, selected)
+}
+
+func TestConnectionsStateNeverSelectsExcludedEndpoint(t *testing.T) {
+	preferred := electorConnection(t, "preferred", 1, true)
+	excluded := electorConnection(t, "excluded", 2, false)
+	preferred.InFlight.Store(100)
+	excluded.priority.Excluded = true
+	s := makeConnectionsState([]*balancerConn{preferred, excluded}, &electorRand{})
+
+	selected := s.Next()
+	require.Same(t, preferred, selected)
+}
+
+func TestConnectionsStateReturnsEmptyWhenEveryEndpointIsExcluded(t *testing.T) {
+	excluded := electorConnection(t, "excluded", 1, false)
+	excluded.priority.Excluded = true
+	s := makeConnectionsState([]*balancerConn{excluded}, &electorRand{})
+
+	selected := s.Next()
+	require.Nil(t, selected)
+}
+
+func TestConnectionsStatePessimizeAndLastResort(t *testing.T) {
+	first := electorConnection(t, "first", 1, false)
+	second := electorConnection(t, "second", 2, false)
+	s := makeConnectionsState([]*balancerConn{first, second}, &electorRand{})
+
+	first.banned.Store(true)
+	s.Refresh()
+	selected := s.Next()
+	require.Same(t, second, selected)
+
+	second.banned.Store(true)
+	s.Refresh()
+	selected = s.Next()
+	require.Same(t, first, selected)
+}
+
+func TestConnectionsStateRefreshRestoresUnbannedConnection(t *testing.T) {
+	preferred := electorConnection(t, "preferred", 1, true)
+	fallback := electorConnection(t, "fallback", 2, false)
+	fallback.priority.Priority = 1
+	s := makeConnectionsState([]*balancerConn{preferred, fallback}, &electorRand{})
+
+	selected := s.Next()
+	require.Same(t, fallback, selected)
+
+	preferred.banned.Store(false)
+	s.Refresh()
+	selected = s.Next()
+	require.Same(t, preferred, selected)
+}
+
+func TestConnectionsStateUsesOneWrapperForDuplicateKeys(t *testing.T) {
+	first := electorConnection(t, "duplicate", 1, false)
+	last := electorConnection(t, "duplicate", 1, false)
+	last.priority.Priority = 2
+	fallback := electorConnection(t, "fallback", 2, false)
+	fallback.priority.Priority = 1
+	s := makeConnectionsState([]*balancerConn{first, last, fallback}, &electorRand{})
+
+	require.Same(t, last, s.Next())
+
+	last.banned.Store(true)
+	s.Refresh()
+	require.Same(t, fallback, s.Next())
+}
+
+func TestConnectionsStateEmpty(t *testing.T) {
+	var zero connectionsState
+	selected := zero.Next()
+	require.Nil(t, selected)
+
+	empty := makeConnectionsState(nil, nil)
+	selected = empty.Next()
+	require.Nil(t, selected)
+	require.NotNil(t, empty.snapshot.Load())
+}
+
+func TestConnectionsStateBannedPriorityDoesNotCollideWithHealthyMaxPriority(t *testing.T) {
+	healthy := electorConnection(t, "healthy", 1, false)
+	banned := electorConnection(t, "banned", 2, true)
+	healthy.priority.Priority = math.MaxUint64
+	s := makeConnectionsState([]*balancerConn{healthy, banned}, &electorRand{})
+
+	selected := s.Next()
+	require.Same(t, healthy, selected)
+
+	healthy.banned.Store(true)
+	s.Refresh()
+	selected = s.Next()
+	require.True(t, selected == healthy || selected == banned)
+}
+
+func TestConnectionsStateChoosesLessBusyConnection(t *testing.T) {
+	tests := []struct {
+		name   string
+		first  int
+		second int
+		loads  [3]int64
+		want   int
+	}{
+		{"second wins", 0, 0, [3]int64{10, 2, 5}, 1},
+		{"first wins", 1, 0, [3]int64{10, 2, 5}, 1},
+		{"skip first index", 0, 1, [3]int64{10, 20, 1}, 2},
+		{"last first index", 2, 1, [3]int64{10, 1, 5}, 1},
+		{"tie keeps first zero", 0, 0, [3]int64{5, 5, 5}, 0},
+		{"tie keeps first middle", 1, 0, [3]int64{5, 5, 5}, 1},
+		{"tie keeps first last", 2, 0, [3]int64{5, 5, 5}, 2},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			connections := make([]*balancerConn, 3)
+			for i := range connections {
+				c := electorConnection(t, "node", uint32(i+1), false)
+				c.InFlight.Store(test.loads[i])
+				connections[i] = c
+			}
+			rand := &electorDrawsRand{t: t, draws: []int{test.first, test.second}, limits: []int{3, 2}}
+			s := makeConnectionsState(connections, rand)
+			selected := s.Next()
+			require.Same(t, connections[test.want], selected)
+			require.Equal(t, 2, rand.calls)
+		})
+	}
+}
+
+func TestConnectionsStateReadsCurrentLoadWithoutRefresh(t *testing.T) {
+	first := electorConnection(t, "first", 1, false)
+	second := electorConnection(t, "second", 2, false)
+	first.InFlight.Store(10)
+	s := makeConnectionsState([]*balancerConn{first, second}, &electorRand{})
+	selected := s.Next()
+	require.Same(t, second, selected)
+	first.InFlight.Store(0)
+	second.InFlight.Store(10)
+	selected = s.Next()
+	require.Same(t, first, selected)
+}
+
+func TestConnectionsStateConcurrentSelectionsAvoidBusyConnection(t *testing.T) {
+	const workers = 16
+	connections := []*balancerConn{
+		electorConnection(t, "first", 1, false),
+		electorConnection(t, "second", 2, false),
+	}
+	s := makeConnectionsState(connections, nil)
+	for busy := range connections {
+		t.Run(strconv.Itoa(busy), func(t *testing.T) {
+			idle := 1 - busy
+			connections[busy].InFlight.Store(2 * workers)
+			connections[idle].InFlight.Store(0)
+			results := make(chan *balancerConn, workers)
+			release := make(chan struct{})
+			var wg sync.WaitGroup
+			for range workers {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					connection := s.Next()
+					c := connection
+					if c != nil {
+						c.InFlight.Add(1)
+					}
+					results <- connection
+					<-release
+					if c != nil {
+						c.InFlight.Add(-1)
+					}
+				}()
+			}
+			selected := make([]*balancerConn, workers)
+			for i := range selected {
+				selected[i] = <-results
+			}
+			heldBusy, heldIdle := connections[busy].InFlight.Load(), connections[idle].InFlight.Load()
+			close(release)
+			wg.Wait()
+
+			for _, result := range selected {
+				require.Same(t, connections[idle], result)
+			}
+			require.EqualValues(t, 2*workers, heldBusy)
+			require.EqualValues(t, workers, heldIdle)
+			require.EqualValues(t, 2*workers, connections[busy].InFlight.Load())
+			require.Zero(t, connections[idle].InFlight.Load())
+		})
+	}
+}
+
+func TestConnectionsStateSingleCandidateNeedsNoRandomDraw(t *testing.T) {
+	connection := electorConnection(t, "single", 1, false)
+	rand := &electorDrawsRand{t: t}
+	s := makeConnectionsState([]*balancerConn{connection}, rand)
+	selected := s.Next()
+	require.Same(t, connection, selected)
+}
+
+// cpu: Apple M3 Pro; go1.27.0 darwin/arm64; GOMAXPROCS=4.
+// Measured with P2C on master 6b54e06b2, before rebase onto 800f7098.
+// Median of five runs, one second per case.
+//
+//	GOTOOLCHAIN=go1.27.0 go test -run '^$' -bench '^BenchmarkEndpointElector$' \
+//	  -benchmem -benchtime=1s -count=5 -cpu=4 ./internal/balancer
+//
+// BenchmarkEndpointElector/Equal/1/Serial-4              1.138 ns/op     0 B/op   0 allocs/op
+// BenchmarkEndpointElector/Equal/1/Parallel-4            0.498 ns/op     0 B/op   0 allocs/op
+// BenchmarkEndpointElector/Skewed/1/Serial-4             1.142 ns/op     0 B/op   0 allocs/op
+// BenchmarkEndpointElector/Skewed/1/Parallel-4           0.506 ns/op     0 B/op   0 allocs/op
+// BenchmarkEndpointElector/Equal/2/Serial-4             19.150 ns/op     0 B/op   0 allocs/op
+// BenchmarkEndpointElector/Equal/2/Parallel-4          240.300 ns/op     0 B/op   0 allocs/op
+// BenchmarkEndpointElector/Skewed/2/Serial-4            19.180 ns/op     0 B/op   0 allocs/op
+// BenchmarkEndpointElector/Skewed/2/Parallel-4         245.100 ns/op     0 B/op   0 allocs/op
+// BenchmarkEndpointElector/Equal/9/Serial-4             20.650 ns/op     0 B/op   0 allocs/op
+// BenchmarkEndpointElector/Equal/9/Parallel-4          247.700 ns/op     0 B/op   0 allocs/op
+// BenchmarkEndpointElector/Skewed/9/Serial-4            20.690 ns/op     0 B/op   0 allocs/op
+// BenchmarkEndpointElector/Skewed/9/Parallel-4         242.900 ns/op     0 B/op   0 allocs/op
+// BenchmarkEndpointElector/Equal/1000/Serial-4          22.120 ns/op     0 B/op   0 allocs/op
+// BenchmarkEndpointElector/Equal/1000/Parallel-4       250.000 ns/op     0 B/op   0 allocs/op
+// BenchmarkEndpointElector/Skewed/1000/Serial-4         22.060 ns/op     0 B/op   0 allocs/op
+// BenchmarkEndpointElector/Skewed/1000/Parallel-4      250.900 ns/op     0 B/op   0 allocs/op
+//
+// Fixed loads measure selection cost, not RPC latency.
+func BenchmarkEndpointElector(b *testing.B) {
+	for _, size := range []int{1, 2, 9, 1000} {
+		for _, skewed := range []bool{false, true} {
+			name := "Equal"
+			if skewed {
+				name = "Skewed"
+			}
+			for _, parallel := range []bool{false, true} {
+				mode := "Serial"
+				if parallel {
+					mode = "Parallel"
+				}
+				b.Run(name+"/"+strconv.Itoa(size)+"/"+mode, func(b *testing.B) {
+					connections := make([]*balancerConn, size)
+					for i := range connections {
+						c := electorConnection(b, "node", uint32(i+1), false)
+						if skewed {
+							c.InFlight.Store(int64(i % 8))
+						}
+						connections[i] = c
+					}
+					s := makeConnectionsState(connections, xrand.New(xrand.WithLock()))
+					b.ReportAllocs()
+					b.ResetTimer()
+					if parallel {
+						b.RunParallel(func(pb *testing.PB) {
+							for pb.Next() {
+								if s.Next() == nil {
+									b.Error("no candidate")
+								}
+							}
+						})
+					} else {
+						for range b.N {
+							if s.Next() == nil {
+								b.Fatal("no candidate")
+							}
+						}
+					}
+				})
+			}
+		}
+	}
 }
 
 func testBalancerConn(t testing.TB, e endpoint.Endpoint, banned bool) *balancerConn {
@@ -258,12 +625,36 @@ func connectionPriorities(connections []*balancerConn) []policy.EndpointPriority
 	return priorities
 }
 
-type deterministicRand struct{}
+type electorDrawsRand struct {
+	electorRand
 
-func (deterministicRand) Int64(int64) int64 { return 0 }
-func (deterministicRand) Int(int) int       { return 0 }
-func (deterministicRand) Shuffle(n int, swap func(i, j int)) {
-	if n > 1 {
-		swap(0, n-1)
-	}
+	t      *testing.T
+	draws  []int
+	limits []int
+	calls  int
 }
+
+func (r *electorDrawsRand) Int(maximum int) int {
+	require.Less(r.t, r.calls, len(r.draws), "unexpected random draw")
+	require.Equal(r.t, r.limits[r.calls], maximum)
+	result := r.draws[r.calls]
+	r.calls++
+
+	return result
+}
+
+func electorConnection(t testing.TB, address string, nodeID uint32, banned bool) *balancerConn {
+	return testBalancerConn(t, endpoint.New(address, endpoint.WithID(nodeID)), banned)
+}
+
+type electorRand struct {
+	intValue int
+}
+
+func (*electorRand) Int64(int64) int64 { return 0 }
+
+func (r *electorRand) Int(maximum int) int {
+	return r.intValue % maximum
+}
+
+func (*electorRand) Shuffle(int, func(i, j int)) {}

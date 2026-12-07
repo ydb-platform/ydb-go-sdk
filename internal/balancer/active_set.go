@@ -116,7 +116,7 @@ func rankActiveEndpoints(
 		if old := candidate.previous; old != nil {
 			candidate.usable = !old.banned.Load()
 			candidate.sticky = !old.priority.Excluded && candidate.usable
-			candidate.inFlight = old.inFlight.Load() > 0
+			candidate.inFlight = old.InFlight.Load() > 0
 		}
 		if candidate.priority.Excluded && !candidate.inFlight {
 			continue

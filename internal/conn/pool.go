@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/resolver"
@@ -23,6 +24,7 @@ type (
 		cc       *grpc.ClientConn
 		endpoint endpoint.Endpoint
 		useCount int
+		inFlight atomic.Int64
 	}
 	Pool struct {
 		trace       *trace.Driver
@@ -64,7 +66,7 @@ func (p *Pool) Get(e endpoint.Endpoint) (*Conn, error) {
 	}
 	value.useCount++
 
-	return &Conn{cc: value.cc, endpoint: e, trace: p.trace}, nil
+	return &Conn{cc: value.cc, endpoint: e, trace: p.trace, InFlight: &value.inFlight}, nil
 }
 
 func (p *Pool) newChannel(e endpoint.Endpoint) (*grpc.ClientConn, error) {

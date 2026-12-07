@@ -71,9 +71,7 @@ type Balancer struct {
 	stopDiscovery func()
 
 	address string
-	// Only the discovery loop uses these between bootstrap and shutdown.
-	cc       *grpc.ClientConn
-	nextPoll time.Time
+	cc      *grpc.ClientConn
 
 	discover        func(context.Context, *grpc.ClientConn, []byte) (internalDiscovery.Snapshot, error)
 	localDCDetector func(ctx context.Context, endpoints []endpoint.Endpoint) (string, error)
@@ -87,19 +85,20 @@ type Balancer struct {
 	closed  bool
 }
 
-func (b *Balancer) clusterDiscovery(ctx context.Context, cfg *discoveryConfig.Config) (hash []byte, err error) {
+func (b *Balancer) clusterDiscovery(ctx context.Context, cfg *discoveryConfig.Config) error {
+	schedule := &discoverySchedule{interval: cfg.Interval()}
 	b.discover = func(ctx context.Context, cc *grpc.ClientConn, hash []byte) (internalDiscovery.Snapshot, error) {
-		if len(hash) > 0 {
-			b.nextPoll = cfg.Clock().Now().Add(minPollInterval)
+		if internalDiscovery.SupportsLongPolling(hash) {
+			schedule.nextPoll = cfg.Clock().Now().Add(minPollInterval)
 		}
 
 		return internalDiscovery.Discover(ctx, Ydb_Discovery_V1.NewDiscoveryServiceClient(cc), cfg, hash)
 	}
 
-	err = retry.Retry(
+	err := retry.Retry(
 		internalDiscovery.WithEvent(ctx, internalDiscovery.EventInit),
 		func(childCtx context.Context) (err error) {
-			if hash, err = b.clusterDiscoveryAttemptWithDial(childCtx, nil); err != nil {
+			if schedule.hash, err = b.clusterDiscoveryAttemptWithDial(childCtx, nil); err != nil {
 				if credentials.IsAccessError(err) {
 					return credentials.AccessError("cluster discovery failed", err,
 						credentials.WithEndpoint(b.driverConfig.Endpoint()),
@@ -121,8 +120,12 @@ func (b *Balancer) clusterDiscovery(ctx context.Context, cfg *discoveryConfig.Co
 		retry.WithTrace(b.driverConfig.TraceRetry()),
 		retry.WithBudget(b.driverConfig.RetryBudget()),
 	)
+	if err != nil {
+		return err
+	}
+	b.startDiscovery(cfg.Clock(), schedule)
 
-	return hash, err
+	return nil
 }
 
 // discoveryConn returns connection to database endpoint for discovery call
@@ -205,7 +208,7 @@ func (b *Balancer) clusterDiscoveryAttempt(
 
 	snapshot, err := b.discover(ctx, cc, hash)
 	if err != nil {
-		if len(hash) > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) &&
+		if internalDiscovery.SupportsLongPolling(hash) && errors.Is(ctx.Err(), context.DeadlineExceeded) &&
 			(errors.Is(err, context.DeadlineExceeded) || xerrors.IsTransportError(err, codes.DeadlineExceeded)) {
 			b.clearBans(ctx)
 
@@ -422,12 +425,8 @@ func New(ctx context.Context, driverConfig *config.Config, pool *conn.Pool, opts
 		if err := b.applyDiscoveredEndpoints(ctx, endpoints, ""); err != nil {
 			return nil, err
 		}
-	} else {
-		hash, err := b.clusterDiscovery(ctx, cfg)
-		if err != nil {
-			return nil, xerrors.WithStackTrace(err)
-		}
-		b.startDiscovery(cfg, hash)
+	} else if err := b.clusterDiscovery(ctx, cfg); err != nil {
+		return nil, xerrors.WithStackTrace(err)
 	}
 
 	return b, nil
@@ -441,7 +440,7 @@ func (b *Balancer) Invoke(
 	opts ...grpc.CallOption,
 ) error {
 	return b.wrapCall(ctx, func(ctx context.Context, cc *balancerConn) error {
-		defer cc.inFlight.Add(-1)
+		defer cc.InFlight.Add(-1)
 
 		return cc.Invoke(ctx, method, args, reply, opts...)
 	})
@@ -455,7 +454,7 @@ func (b *Balancer) NewStream(
 ) (grpc.ClientStream, error) {
 	var stream grpc.ClientStream
 	if err := b.wrapCall(ctx, func(ctx context.Context, cc *balancerConn) error {
-		finish := sync.OnceFunc(func() { cc.inFlight.Add(-1) })
+		finish := sync.OnceFunc(func() { cc.InFlight.Add(-1) })
 		inner, err := cc.NewStream(ctx, desc, method, append(opts, grpc.OnFinish(func(error) {
 			finish()
 		}))...)
@@ -533,7 +532,7 @@ func (b *Balancer) acquireConn(ctx context.Context) (c *balancerConn, err error)
 	if err != nil {
 		return nil, err
 	}
-	c.inFlight.Add(1)
+	c.InFlight.Add(1)
 
 	return c, nil
 }
@@ -592,7 +591,7 @@ func (b *Balancer) markBanned(connection *balancerConn) bool {
 
 	current := b.connections()
 	active := current.byKey(connection.Endpoint().Key())
-	if active == nil || active.inFlight != connection.inFlight || active.banned.Swap(true) {
+	if active == nil || active.first != connection.first || active.banned.Swap(true) {
 		return false
 	}
 	if b.policy.MaxConnections() > 0 && !active.priority.Excluded {

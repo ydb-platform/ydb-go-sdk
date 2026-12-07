@@ -27,6 +27,9 @@ var errOperationNotReady = xerrors.Wrap(fmt.Errorf("operation is not ready yet")
 
 // Conn adapts a pooled gRPC channel for an endpoint's RPCs.
 type Conn struct {
+	// InFlight counts RPC reservations across all balancers sharing this channel.
+	InFlight *atomic.Int64
+
 	cc       *grpc.ClientConn
 	endpoint endpoint.Endpoint
 	trace    *trace.Driver

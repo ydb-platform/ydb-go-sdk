@@ -11,7 +11,6 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/backoff"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery"
-	discoveryConfig "github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/stack"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 )
@@ -27,7 +26,7 @@ var discoveryBackoff = backoff.New(
 	backoff.WithJitterLimit(1),
 )
 
-func (b *Balancer) startDiscovery(cfg *discoveryConfig.Config, hash []byte) {
+func (b *Balancer) startDiscovery(clock clockwork.Clock, schedule *discoverySchedule) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	b.stopDiscovery = func() {
@@ -36,7 +35,12 @@ func (b *Balancer) startDiscovery(cfg *discoveryConfig.Config, hash []byte) {
 	}
 	go func() {
 		defer close(done)
-		b.runDiscovery(ctx, cfg.Clock(), cfg.Interval(), hash)
+		schedule.nextTick = clock.Now().Add(schedule.interval)
+		for waitDiscovery(ctx, clock, schedule.delay(clock.Now())) {
+			start := clock.Now()
+			hash, err := b.refreshDiscovery(ctx, schedule.hash)
+			schedule.record(start, clock.Now(), hash, err)
+		}
 	}()
 }
 
@@ -53,55 +57,67 @@ func (b *Balancer) discoveryTraceError(ctx context.Context, err error) error {
 	return err
 }
 
-func (b *Balancer) runDiscovery(ctx context.Context, clock clockwork.Clock, interval time.Duration, hash []byte) {
-	nextTick := clock.Now().Add(interval)
-	var previousFailed, previousFast bool
-	failures := 0
-
-	for {
-		now := clock.Now()
-		delay := nextTick.Sub(now)
-		if len(hash) > 0 {
-			delay = b.nextPoll.Sub(now)
-		} else if failures > 0 {
-			delay = min(delay, discoveryBackoff.Delay(failures))
-		}
-		if delay > 0 {
-			timer := clock.NewTimer(delay)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-			case <-timer.Chan():
-			}
-		}
-
-		if ctx.Err() != nil {
-			return
-		}
-
-		now = clock.Now()
-		if len(hash) == 0 && !now.Before(nextTick) {
-			// Skip missed periodic ticks without shifting the schedule.
-			nextTick = now.Add(interval - now.Sub(nextTick)%interval)
-		}
-		nextHash, err := b.refreshDiscovery(ctx, hash)
-		if len(hash) > 0 {
-			now = clock.Now()
-			nextTick = now.Add(interval)
-			fast := len(nextHash) > 0 && now.Before(b.nextPoll)
-			// Replicas can alternate hashes even when the endpoint list is stable.
-			if nextTick.After(b.nextPoll) && ((err != nil && previousFailed) || (fast && previousFast)) {
-				b.nextPoll = nextTick
-			}
-			previousFailed, previousFast = err != nil, fast
-		}
-		hash = nextHash
-		if err != nil {
-			failures++
-		} else {
-			failures = 0
+func waitDiscovery(ctx context.Context, clock clockwork.Clock, delay time.Duration) bool {
+	if delay > 0 {
+		timer := clock.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+		case <-timer.Chan():
 		}
 	}
+
+	return ctx.Err() == nil
+}
+
+type discoverySchedule struct {
+	interval           time.Duration
+	hash               []byte
+	nextTick           time.Time
+	nextPoll           time.Time
+	failures           int
+	previousPollFailed bool
+	previousPollFast   bool
+}
+
+func (s *discoverySchedule) delay(now time.Time) time.Duration {
+	if discovery.SupportsLongPolling(s.hash) {
+		return s.nextPoll.Sub(now)
+	}
+	delay := s.nextTick.Sub(now)
+	if s.failures > 0 {
+		return min(delay, discoveryBackoff.Delay(s.failures))
+	}
+
+	return delay
+}
+
+func (s *discoverySchedule) record(start, now time.Time, hash []byte, err error) {
+	poll := discovery.SupportsLongPolling(s.hash)
+	s.hash = hash
+	if err != nil {
+		s.failures++
+	} else {
+		s.failures = 0
+	}
+
+	if !poll {
+		// Skip missed periodic ticks without shifting the schedule.
+		if !start.Before(s.nextTick) {
+			s.nextTick = start.Add(s.interval - start.Sub(s.nextTick)%s.interval)
+		}
+
+		return
+	}
+
+	s.nextTick = now.Add(s.interval)
+	fast := discovery.SupportsLongPolling(hash) && now.Before(s.nextPoll)
+	// Replicas can alternate hashes even when the endpoint list is stable.
+	pause := (err != nil && s.previousPollFailed) || (fast && s.previousPollFast)
+	if pause && s.nextTick.After(s.nextPoll) {
+		s.nextPoll = s.nextTick
+	}
+	s.previousPollFailed, s.previousPollFast = err != nil, fast
 }
 
 func (b *Balancer) refreshDiscovery(ctx context.Context, hash []byte) ([]byte, error) {

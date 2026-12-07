@@ -153,7 +153,7 @@ func TestApplyDiscoveredEndpoints(t *testing.T) {
 	pin := endpoint.WithNodeID(ctx, 1, endpoint.WithFallback(false))
 	old, err := b.acquireConn(pin)
 	require.NoError(t, err)
-	defer old.inFlight.Add(-1)
+	defer old.InFlight.Add(-1)
 
 	e3 := endpoint.New("e3.example:2135", endpoint.WithIPV6([]string{"2001:db8::3"}), endpoint.WithID(1))
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e2, e3}, ""))
@@ -229,7 +229,7 @@ func TestBanReplacesActiveNode(t *testing.T) {
 
 	pinned, err := b.acquireConn(endpoint.WithNodeID(ctx, 2, endpoint.WithFallback(false)))
 	require.NoError(t, err)
-	defer pinned.inFlight.Add(-1)
+	defer pinned.InFlight.Add(-1)
 
 	first := b.connections().Next()
 	b.ban(ctx, first, errors.New("overloaded"))
@@ -293,7 +293,7 @@ func TestDiscoveryKeepsConnectionSelectedForRPC(t *testing.T) {
 							retained := connByNodeID(b, tt.nodeID)
 							require.NotNil(t, retained)
 							require.True(t, retained.priority.Excluded)
-							require.Same(t, selected.inFlight, retained.inFlight)
+							require.Same(t, selected.InFlight, retained.InFlight)
 						}
 					},
 				}),
@@ -311,7 +311,7 @@ func TestDiscoveryKeepsConnectionSelectedForRPC(t *testing.T) {
 			if tt.nodeID == 1 {
 				_, err := client.Check(ctx, &healthpb.HealthCheckRequest{})
 				require.NoError(t, err)
-				require.Zero(t, selected.inFlight.Load())
+				require.Zero(t, selected.InFlight.Load())
 			} else {
 				streamCtx, stopStream := context.WithCancel(userBalancers.WithNodeID(ctx, tt.nodeID))
 				defer stopStream()
@@ -319,10 +319,10 @@ func TestDiscoveryKeepsConnectionSelectedForRPC(t *testing.T) {
 				require.NoError(t, err)
 				_, err = stream.Recv()
 				require.NoError(t, err)
-				require.EqualValues(t, 1, selected.inFlight.Load())
+				require.EqualValues(t, 1, selected.InFlight.Load())
 				stopStream()
 				require.Eventually(t, func() bool {
-					return selected.inFlight.Load() == 0
+					return selected.InFlight.Load() == 0
 				}, time.Second, time.Millisecond)
 			}
 			require.NoError(t, b.applyDiscoveredEndpoints(ctx, tt.afterChoose, ""))
@@ -458,7 +458,7 @@ func TestWithNodeIDCountsRPC(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("pinned RPC did not enter transport")
 	}
-	require.EqualValues(t, 1, target.inFlight.Load())
+	require.EqualValues(t, 1, target.InFlight.Load())
 	candidates := b.connections().snapshot.Load().connections
 	require.Len(t, candidates, 2)
 	for _, candidate := range candidates {
@@ -467,7 +467,7 @@ func TestWithNodeIDCountsRPC(t *testing.T) {
 	require.Len(t, b.connections().All(), 3)
 	close(release)
 	require.NoError(t, <-result)
-	require.Zero(t, target.inFlight.Load())
+	require.Zero(t, target.InFlight.Load())
 }
 
 func TestWithNodeIDUnavailable(t *testing.T) {
@@ -584,7 +584,7 @@ func TestFailedDiscoveryUpdateKeepsPreviousChannels(t *testing.T) {
 	require.Equal(t, 1, updates, "a rejected snapshot must not emit a balancer update")
 	require.NotEqual(t, state.Destroyed, previous.All()[0].State())
 	require.NotEqual(t, state.Destroyed, filteredConn.State())
-	filteredConn.inFlight.Add(-1)
+	filteredConn.InFlight.Add(-1)
 
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{
 		invalid.Copy(endpoint.WithLocation("remote")),
@@ -800,7 +800,7 @@ func TestBalancer_CloseWhileDiscoveryDialInFlight(t *testing.T) {
 	}
 	const interval = time.Minute
 	clock := clockwork.NewFakeClock()
-	b.startDiscovery(discoveryConfig.New(discoveryConfig.WithInterval(interval), discoveryConfig.WithClock(clock)), nil)
+	b.startDiscovery(clock, &discoverySchedule{interval: interval})
 	t.Cleanup(func() { _ = b.Close(context.WithoutCancel(ctx)) })
 	require.NoError(t, clock.BlockUntilContext(ctx, 1))
 	clock.Advance(interval)
@@ -1103,7 +1103,7 @@ func TestPessimizationOnOverloaded(t *testing.T) {
 				}
 				cc := connByNodeID(b, id)
 				require.Equal(t, tt.banned, cc.banned.Load())
-				require.Zero(t, cc.inFlight.Load())
+				require.Zero(t, cc.InFlight.Load())
 				selected, err := b.nextConn(t.Context())
 				require.NoError(t, err)
 				if tt.banned && id == 1 {
@@ -1199,7 +1199,7 @@ func TestStreamCreationErrorReleasesLoadOnce(t *testing.T) {
 			}))
 			_, err := b.NewStream(endpoint.WithNodeID(t.Context(), 1), &grpc.StreamDesc{}, "/test")
 			require.ErrorIs(t, err, context.Canceled)
-			require.Zero(t, connByNodeID(b, 1).inFlight.Load())
+			require.Zero(t, connByNodeID(b, 1).InFlight.Load())
 		})
 	}
 }
@@ -1307,7 +1307,7 @@ func TestPolicyUsesFreshDiscoveryEndpointBeforePoolGet(t *testing.T) {
 	selected, err := balancer.nextConn(ctx)
 	require.NoError(t, err)
 	require.Equal(t, uint32(2), selected.Endpoint().NodeID())
-	require.Same(t, reused.inFlight, selected.inFlight)
+	require.Same(t, reused.InFlight, selected.InFlight)
 	require.Equal(t, "preferred", selected.Endpoint().Location())
 	require.Equal(t, "fallback", reused.Endpoint().Location())
 }
@@ -2001,7 +2001,7 @@ func connByNodeID(balancer *Balancer, nodeID uint32) *balancerConn {
 func (b *Balancer) nextConn(ctx context.Context) (*balancerConn, error) {
 	c, err := b.acquireConn(ctx)
 	if err == nil {
-		c.inFlight.Add(-1)
+		c.InFlight.Add(-1)
 	}
 
 	return c, err
@@ -2076,7 +2076,7 @@ func TestBalancerDiscoveryDropClosesGRPC(t *testing.T) {
 	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, nil)
 	require.NoError(t, err)
 	require.NotSame(t, previous, balancer.connections())
-	require.EqualValues(t, 1, connByNodeID(balancer, node2).inFlight.Load())
+	require.EqualValues(t, 1, connByNodeID(balancer, node2).InFlight.Load())
 	server.setNodeIDs([]uint32{node1})
 	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, nil)
 	require.NoError(t, err)

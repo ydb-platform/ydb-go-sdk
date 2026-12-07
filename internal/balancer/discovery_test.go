@@ -256,8 +256,8 @@ func TestDiscoveryPollDeadlineKeepsSnapshot(t *testing.T) {
 	second := connByNodeID(d.balancer, 2)
 	require.NotNil(t, first)
 	require.NotNil(t, second)
-	first.inFlight.Store(3)
-	second.inFlight.Store(4)
+	first.InFlight.Store(3)
+	second.InFlight.Store(4)
 	previousState := first.State()
 
 	d.balancer.ban(t.Context(), first, errors.New("temporary failure"))
@@ -272,7 +272,7 @@ func TestDiscoveryPollDeadlineKeepsSnapshot(t *testing.T) {
 		require.Same(t, first, connections.Next())
 		require.False(t, first.banned.Load())
 		require.Equal(t, previousState, first.State())
-		require.EqualValues(t, 3, first.inFlight.Load())
+		require.EqualValues(t, 3, first.InFlight.Load())
 	}
 	d.close()
 	d.waitCanceled(poll)

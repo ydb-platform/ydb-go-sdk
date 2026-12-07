@@ -135,7 +135,7 @@ func TestActiveExcludedPinDoesNotConsumeSelectionSlot(t *testing.T) {
 	priorities[1].Excluded = true
 	pinned := testBalancerConn(t, endpoints[1], false)
 	pinned.priority.Excluded = true
-	pinned.inFlight.Add(1)
+	pinned.InFlight.Add(1)
 	previous := makeConnectionsState([]*balancerConn{pinned}, nil)
 
 	for _, random := range []xrand.Rand{noShuffleRand{}, reverseRand{}} {
