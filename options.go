@@ -75,7 +75,9 @@ func WithStaticCredentialsPassword(password string) Option {
 	}
 }
 
-// WithNodeAddressMutator applies mutator for node addresses from discovery.ListEndpoints response
+// WithNodeAddressMutator applies mutator to each host returned by discovery.ListEndpoints.
+// The SDK appends the advertised port, so the mutator must return a host name or IP address.
+// It cannot supply a gRPC resolver URI.
 //
 // Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
 func WithNodeAddressMutator(mutator func(address string) string) Option {
