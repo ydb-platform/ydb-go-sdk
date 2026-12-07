@@ -205,8 +205,12 @@ func TestApplyDiscoveredEndpointsMaxConnections(t *testing.T) {
 	b.ban(ctx, banned, errors.New("overloaded"))
 	require.ElementsMatch(t, []uint32{2, 3}, activeNodeIDs(b))
 
-	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, duplicate, ""))
 	require.Equal(t, []uint32{2, 3}, activeNodeIDs(b), "a banned connection must free its active-set slot")
+
+	b.ban(ctx, connByNodeID(b, 3), errors.New("overloaded"))
+	b.clearBans(ctx)
+	require.ElementsMatch(t, []uint32{1, 2}, activeNodeIDs(b), "a duplicate must not take two slots when bans clear")
 }
 
 func TestBanReplacesActiveNode(t *testing.T) {
