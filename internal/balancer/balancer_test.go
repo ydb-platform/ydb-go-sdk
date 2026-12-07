@@ -150,7 +150,11 @@ func TestApplyDiscoveredEndpoints(t *testing.T) {
 	require.Equal(t, e2.Address(), all[1].Endpoint().Address())
 	require.Equal(t, e2.NodeID(), all[1].Endpoint().NodeID())
 
-	// partially replace endpoints
+	pin := endpoint.WithNodeID(ctx, 1, endpoint.WithFallback(false))
+	old, err := b.acquireConn(pin)
+	require.NoError(t, err)
+	defer old.inFlight.Add(-1)
+
 	e3 := endpoint.New("e3.example:2135", endpoint.WithIPV6([]string{"2001:db8::3"}), endpoint.WithID(1))
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e2, e3}, ""))
 	// connectionsState should be updated and reflect the endpoints
@@ -162,6 +166,11 @@ func TestApplyDiscoveredEndpoints(t *testing.T) {
 	require.Equal(t, e2.NodeID(), all[0].Endpoint().NodeID())
 	require.Equal(t, e3.Address(), all[1].Endpoint().Address())
 	require.Equal(t, e3.NodeID(), all[1].Endpoint().NodeID())
+
+	b.ban(ctx, old, errors.New("old address failed"))
+	current, err := b.nextConn(pin)
+	require.NoError(t, err)
+	require.Equal(t, e3.Key(), current.Endpoint().Key())
 }
 
 func TestApplyDiscoveredEndpointsMaxConnections(t *testing.T) {

@@ -46,7 +46,8 @@ func makeConnectionsState(connections []*balancerConn, rand xrand.Rand) *connect
 	}
 	for _, connection := range connections {
 		key := connection.priority.Key
-		// An excluded duplicate retained for an active RPC must not hide an eligible entry.
+		// We expect one endpoint key per node ID in a discovery snapshot.
+		// If that key repeats, prefer the eligible entry over an excluded one.
 		if old := s.connByKey[key]; old != nil && !old.priority.Excluded && connection.priority.Excluded {
 			connection = old
 		}
