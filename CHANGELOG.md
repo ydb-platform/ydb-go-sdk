@@ -1,3 +1,4 @@
+## v3.159.1
 * Fixed redundant compression of topic writer messages by reusing the cached encoded payload
 
 ## v3.159.0
