@@ -51,6 +51,7 @@ func TestMessageWithDataContent_GetEncodedBytesCachesEncodedRawContent(t *testin
 
 type countingMessageEncoder struct {
 	io.WriteCloser
+
 	writes *int
 }
 
