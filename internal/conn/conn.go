@@ -74,34 +74,34 @@ func (c *Conn) State() state.State {
 	}
 }
 
-func (c *Conn) channel(ctx context.Context) (*grpc.ClientConn, error) {
+func (c *Conn) channel(ctx context.Context, opts ...grpc.CallOption) (*grpc.ClientConn, error) {
 	cc, err := c.value.channel(true)
 	if err == nil {
 		return cc, nil
 	}
-	if !xerrors.Is(err, errChannelClosed) {
+	closed := xerrors.Is(err, errChannelClosed)
+	if !closed {
 		Ban(ctx, err)
-
-		return nil, err
-	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return nil, xerrors.WithStackTrace(ctxErr)
-	}
-	if !UseWrapping(ctx) {
-		return nil, err
+	} else if ctxErr := ctx.Err(); ctxErr != nil {
+		err = status.FromContextError(ctxErr).Err()
 	}
 
-	return nil, xerrors.Retryable(xerrors.Transport(err,
-		xerrors.WithAddress(c.Address()), xerrors.WithNodeID(c.NodeID())))
-}
-
-// gRPC only runs these callbacks once the call reaches the channel.
-func finishBeforeRPC(opts []grpc.CallOption, err error) {
+	// The call never reaches gRPC, so run its per-call callbacks here.
 	for _, opt := range opts {
 		if finish, ok := opt.(grpc.OnFinishCallOption); ok {
 			finish.OnFinish(err)
 		}
 	}
+
+	if !closed || !UseWrapping(ctx) {
+		return nil, err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, xerrors.WithStackTrace(ctxErr)
+	}
+
+	return nil, xerrors.Retryable(xerrors.Transport(err,
+		xerrors.WithAddress(c.Address()), xerrors.WithNodeID(c.NodeID())))
 }
 
 func replyWrapper(reply any) (opID string, issues []trace.Issue) {
@@ -241,9 +241,11 @@ func (c *Conn) Invoke(
 		onDone(err, issues, opID, c.State(), md)
 	}()
 
-	cc, err := c.channel(ctx)
+	cc, err := c.channel(ctx, opts...)
 	if err != nil {
-		finishBeforeRPC(opts, err)
+		if ctxErr := rpcContextError(ctx, err); ctxErr != nil {
+			return xerrors.WithStackTrace(ctxErr)
+		}
 
 		return err
 	}
@@ -275,13 +277,6 @@ func (c *Conn) NewStream(
 	)
 	defer func() { onDone(finalErr, c.State()) }()
 
-	cc, err := c.channel(ctx)
-	if err != nil {
-		finishBeforeRPC(opts, err)
-
-		return nil, err
-	}
-
 	ctx, traceID, err := meta.TraceID(ctx)
 	if err != nil {
 		return nil, xerrors.WithStackTrace(err)
@@ -297,7 +292,13 @@ func (c *Conn) NewStream(
 		sentMark:   sentMark,
 	}
 
-	s.stream, err = cc.NewStream(ctx, desc, method, append(opts, grpc.OnFinish(s.finish))...)
+	opts = append(opts, grpc.OnFinish(s.finish))
+	cc, err := c.channel(ctx, opts...)
+	if err != nil {
+		return nil, err
+	}
+
+	s.stream, err = cc.NewStream(ctx, desc, method, opts...)
 	if err != nil {
 		if !s.wrapping {
 			return nil, err

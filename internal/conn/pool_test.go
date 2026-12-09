@@ -176,25 +176,44 @@ func TestPool_DialsOnFirstRPC(t *testing.T) {
 	c = getTestConn(t, pool, endpoint.New(address))
 	_, err := stale.Check(ctx, &healthpb.HealthCheckRequest{})
 	require.True(t, xerrors.IsRetryableError(err))
-	var finished []error
-	onFinish := grpc.OnFinish(func(err error) { finished = append(finished, err) })
-	_, err = stale.Watch(WithoutWrapping(ctx), &healthpb.HealthCheckRequest{}, onFinish)
+	_, err = stale.Watch(WithoutWrapping(ctx), &healthpb.HealthCheckRequest{})
 	require.Equal(t, codes.Canceled, status.Code(err))
-	require.Equal(t, []error{err}, finished)
-	canceled, stop := context.WithCancel(ctx)
-	stop()
-	_, err = stale.Check(canceled, &healthpb.HealthCheckRequest{})
-	require.ErrorIs(t, err, context.Canceled)
-	expired, cancelDeadline := context.WithTimeout(WithoutWrapping(ctx), 0)
-	defer cancelDeadline()
-	_, err = stale.Check(expired, &healthpb.HealthCheckRequest{})
-	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Empty(t, dialed)
 
 	_, err = healthpb.NewHealthClient(c).Check(WithoutWrapping(ctx), &healthpb.HealthCheckRequest{})
 	require.ErrorContains(t, err, "test dial failure")
 	require.Equal(t, address, <-dialed)
 	require.NotNil(t, c.value.cc.Load())
+}
+
+func TestPool_ReleasedBeforeFirstRPC(t *testing.T) {
+	ctx := t.Context()
+	var streamFinishes []error
+	pool := newTestPool(t, &mockConfig{driverTrace: &trace.Driver{
+		OnConnStreamFinish: func(info trace.DriverConnStreamFinishInfo) {
+			streamFinishes = append(streamFinishes, info.Error)
+		},
+	}})
+	c := getTestConn(t, pool, endpoint.New("node:2135"))
+	pool.Put(ctx, c)
+	stale := healthpb.NewHealthClient(c)
+
+	var finished []error
+	onFinish := grpc.OnFinish(func(err error) { finished = append(finished, err) })
+	canceled, stop := context.WithCancel(ctx)
+	stop()
+	_, err := stale.Watch(WithoutWrapping(canceled), &healthpb.HealthCheckRequest{}, onFinish)
+	require.Equal(t, codes.Canceled, status.Code(err))
+	require.Equal(t, []error{err}, finished)
+	require.Equal(t, []error{err}, streamFinishes)
+	_, err = stale.Check(canceled, &healthpb.HealthCheckRequest{})
+	require.ErrorIs(t, err, context.Canceled)
+	expired, cancelDeadline := context.WithTimeout(WithoutWrapping(ctx), 0)
+	defer cancelDeadline()
+	_, err = stale.Check(expired, &healthpb.HealthCheckRequest{})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	_, err = stale.Watch(expired, &healthpb.HealthCheckRequest{})
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
 }
 
 func TestPool_ConcurrentFirstRPCsShareTransport(t *testing.T) {
