@@ -13,22 +13,10 @@ jobs:
     if: (!contains(github.event.pull_request.labels.*.name, 'no changelog'))
     runs-on: ubuntu-latest
     steps:
-      - name: Find CHANGELOG.md in changed files
-        id: find-changelog
-        shell: bash
+      - name: Changelog updated
+        uses: Zomzog/changelog-checker@v1.3.0
+        with:
+          fileName: CHANGELOG.md
+          checkNotification: Simple
         env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.number }}
-        run: |
-          changelog=$(gh api --paginate \
-            "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" \
-            --jq '.[] | select(.filename == "CHANGELOG.md" and .status != "removed") | .filename')
-          if [[ -n "$changelog" ]]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Require a CHANGELOG.md change
-        if: steps.find-changelog.outputs.changed != 'true'
-        run: |
-          echo "::error::Update CHANGELOG.md or add the no changelog label."
-          exit 1
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
