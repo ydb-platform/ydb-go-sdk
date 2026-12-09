@@ -30,7 +30,7 @@ type Conn struct {
 	// InFlight counts RPC reservations across all balancers sharing this channel.
 	InFlight *atomic.Int64
 
-	cc       *grpc.ClientConn
+	value    *connValue
 	endpoint endpoint.Endpoint
 	trace    *trace.Driver
 }
@@ -56,7 +56,15 @@ func (c *Conn) Endpoint() endpoint.Endpoint {
 }
 
 func (c *Conn) State() state.State {
-	switch c.cc.GetState() {
+	cc, err := c.value.channel(false)
+	if err != nil {
+		return state.Destroyed
+	}
+	if cc == nil {
+		return state.Offline
+	}
+
+	switch cc.GetState() {
 	case connectivity.Ready:
 		return state.Online
 	case connectivity.Shutdown:
@@ -64,6 +72,27 @@ func (c *Conn) State() state.State {
 	default:
 		return state.Offline
 	}
+}
+
+func (c *Conn) channel(ctx context.Context) (*grpc.ClientConn, error) {
+	cc, err := c.value.channel(true)
+	if err == nil {
+		return cc, nil
+	}
+	if !xerrors.Is(err, errChannelClosed) {
+		Ban(ctx, err)
+
+		return nil, err
+	}
+	if !UseWrapping(ctx) {
+		return nil, err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, xerrors.WithStackTrace(ctxErr)
+	}
+
+	return nil, xerrors.Retryable(xerrors.Transport(err,
+		xerrors.WithAddress(c.Address()), xerrors.WithNodeID(c.NodeID())))
 }
 
 func replyWrapper(reply any) (opID string, issues []trace.Issue) {
@@ -203,12 +232,17 @@ func (c *Conn) Invoke(
 		onDone(err, issues, opID, c.State(), md)
 	}()
 
+	cc, err := c.channel(ctx)
+	if err != nil {
+		return err
+	}
+
 	opID, issues, err = invoke(
 		ctx,
 		method,
 		req,
 		res,
-		c.cc,
+		cc,
 		c.Address(),
 		c.NodeID(),
 		append(opts, grpc.Trailer(&md))...,
@@ -223,18 +257,17 @@ func (c *Conn) NewStream(
 	method string,
 	opts ...grpc.CallOption,
 ) (_ grpc.ClientStream, finalErr error) {
-	var (
-		onDone = gtrace.DriverOnConnNewStream(
-			c.trace, &ctx,
-			stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*Conn).NewStream"),
-			c.Endpoint(), trace.Method(method),
-		)
-		useWrapping = UseWrapping(ctx)
+	onDone := gtrace.DriverOnConnNewStream(
+		c.trace, &ctx,
+		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*Conn).NewStream"),
+		c.Endpoint(), trace.Method(method),
 	)
+	defer func() { onDone(finalErr, c.State()) }()
 
-	defer func() {
-		onDone(finalErr, c.State())
-	}()
+	cc, err := c.channel(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	ctx, traceID, err := meta.TraceID(ctx)
 	if err != nil {
@@ -246,14 +279,14 @@ func (c *Conn) NewStream(
 	s := &grpcClientStream{
 		parentConn: c,
 		requestCtx: ctx,
-		wrapping:   useWrapping,
+		wrapping:   UseWrapping(ctx),
 		traceID:    traceID,
 		sentMark:   sentMark,
 	}
 
-	s.stream, err = c.cc.NewStream(ctx, desc, method, append(opts, grpc.OnFinish(s.finish))...)
+	s.stream, err = cc.NewStream(ctx, desc, method, append(opts, grpc.OnFinish(s.finish))...)
 	if err != nil {
-		if !useWrapping {
+		if !s.wrapping {
 			return nil, err
 		}
 

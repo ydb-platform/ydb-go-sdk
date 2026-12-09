@@ -19,7 +19,6 @@ import (
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
 	grpcCodes "google.golang.org/grpc/codes"
-	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 	grpc_testing "google.golang.org/grpc/interop/grpc_testing"
 	"google.golang.org/grpc/metadata"
@@ -550,7 +549,7 @@ func TestConnStreamFinish(t *testing.T) {
 			case "CancelContext":
 				stopStream()
 			case "CloseConnection":
-				require.NoError(t, c.cc.Close())
+				c.value.pool.Put(ctx, c)
 				require.Equal(t, state.Destroyed, c.State())
 				select {
 				case <-finished:
@@ -614,18 +613,12 @@ func BenchmarkConnInvoke(b *testing.B) {
 
 func newTestAdapter(t testing.TB, e endpoint.Endpoint, tr *trace.Driver, opts ...grpc.DialOption) *Conn {
 	t.Helper()
-	cc, err := grpc.NewClient(e.Address(), append(opts,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithStatsHandler(statsHandler{endpoint: e, trace: tr}),
-	)...)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		if cc.GetState() != connectivity.Shutdown {
-			require.NoError(t, cc.Close())
-		}
+	pool := newTestPool(t, &mockConfig{
+		driverTrace:  tr,
+		grpcDialOpts: append(opts, grpc.WithTransportCredentials(insecure.NewCredentials())),
 	})
 
-	return &Conn{cc: cc, endpoint: e, trace: tr}
+	return getTestConn(t, pool, e)
 }
 
 type inFlightTestService struct {
