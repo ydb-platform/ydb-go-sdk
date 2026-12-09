@@ -64,7 +64,7 @@ Route service RPCs through the balancer. Discovery uses the bootstrap paths desc
 - The pool shares one `*grpc.ClientConn` per `endpoint.Key` (address, node ID, host override). Drivers created with `Driver.With` can share a pool.
 - `Pool.Get` takes a reference and returns a fresh immutable `*conn.Conn` with the shared pool entry, discovery metadata and trace hooks. It handles SDK error conversion and RPC tracing.
 - `grpc.NewClient` creates the channel without network I/O. The first RPC starts dialing. gRPC handles reconnects and releases idle transports. A positive `WithConnectionTTL` overrides the default 30-minute idle timeout. Active streams prevent idle shutdown even between messages.
-- The first RPC creates the channel under the pool mutex, after checking that the entry is still in the pool. Unused endpoints start no gRPC goroutines. Later RPCs load the shared channel atomically.
+- The first RPC checks that the entry is still in the pool and creates the channel under the entry’s write lock. Other endpoints can initialize independently. Later RPCs read the shared channel under the entry’s read lock. Unused endpoints start no gRPC goroutines.
 - The DSN scheme controls transport security. Background discovery resolves `ydb:///host:port` through the SDK's DNS wrapper. Pooled endpoints normally use `host:port`. The SDK leaves transient DNS retries to gRPC. It does not probe channel-local resolvers for opaque targets or replace shared channels on resolver startup errors. See `config.WithGrpcOptions` for custom resolver limitations.
 - `Pool.Put` decrements the reference count under the same mutex that protects the map. The last release removes the entry under lock and closes the channel after unlocking. Closing interrupts outstanding RPCs.
 

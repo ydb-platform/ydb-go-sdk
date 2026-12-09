@@ -56,11 +56,12 @@ func (c *Conn) Endpoint() endpoint.Endpoint {
 }
 
 func (c *Conn) State() state.State {
-	cc, err := c.value.channel(false)
-	if err != nil {
-		return state.Destroyed
-	}
+	cc := c.value.current()
 	if cc == nil {
+		if !c.value.inPool() {
+			return state.Destroyed
+		}
+
 		return state.Offline
 	}
 
@@ -74,8 +75,8 @@ func (c *Conn) State() state.State {
 	}
 }
 
-func (c *Conn) channel(ctx context.Context, opts ...grpc.CallOption) (*grpc.ClientConn, error) {
-	cc, err := c.value.channel(true)
+func (c *Conn) channel(ctx context.Context, operationName string, opts ...grpc.CallOption) (*grpc.ClientConn, error) {
+	cc, err := c.value.channel()
 	if err == nil {
 		return cc, nil
 	}
@@ -100,8 +101,19 @@ func (c *Conn) channel(ctx context.Context, opts ...grpc.CallOption) (*grpc.Clie
 		return nil, xerrors.WithStackTrace(ctxErr)
 	}
 
-	return nil, xerrors.Retryable(xerrors.Transport(err,
-		xerrors.WithAddress(c.Address()), xerrors.WithNodeID(c.NodeID())))
+	_, traceID, traceErr := meta.TraceID(ctx)
+	if traceErr != nil {
+		return nil, xerrors.WithStackTrace(traceErr)
+	}
+
+	return nil, beforeSendError(err, traceID, operationName)
+}
+
+func beforeSendError(err error, traceID, operationName string) error {
+	return xerrors.WithStackTrace(xerrors.Retryable(
+		xerrors.Transport(err, xerrors.WithTraceID(traceID)),
+		xerrors.WithName(operationName),
+	))
 }
 
 func replyWrapper(reply any) (opID string, issues []trace.Issue) {
@@ -166,12 +178,7 @@ func invoke(
 		}
 
 		if sentMark.canRetry() {
-			return opID, issues, xerrors.WithStackTrace(xerrors.Retryable(
-				xerrors.Transport(err,
-					xerrors.WithTraceID(traceID),
-				),
-				xerrors.WithName("Invoke"),
-			))
+			return opID, issues, beforeSendError(err, traceID, "Invoke")
 		}
 
 		return opID, issues, xerrors.WithStackTrace(xerrors.Transport(err,
@@ -241,7 +248,7 @@ func (c *Conn) Invoke(
 		onDone(err, issues, opID, c.State(), md)
 	}()
 
-	cc, err := c.channel(ctx, opts...)
+	cc, err := c.channel(ctx, "Invoke", opts...)
 	if err != nil {
 		if ctxErr := rpcContextError(ctx, err); ctxErr != nil {
 			return xerrors.WithStackTrace(ctxErr)
@@ -293,7 +300,7 @@ func (c *Conn) NewStream(
 	}
 
 	opts = append(opts, grpc.OnFinish(s.finish))
-	cc, err := c.channel(ctx, opts...)
+	cc, err := c.channel(ctx, "NewStream", opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -309,12 +316,7 @@ func (c *Conn) NewStream(
 		}
 
 		if sentMark.canRetry() {
-			return nil, xerrors.WithStackTrace(xerrors.Retryable(
-				xerrors.Transport(err,
-					xerrors.WithTraceID(traceID),
-				),
-				xerrors.WithName("NewStream"),
-			))
+			return nil, beforeSendError(err, traceID, "NewStream")
 		}
 
 		return nil, xerrors.WithStackTrace(xerrors.Transport(err,

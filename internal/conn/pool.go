@@ -24,7 +24,8 @@ import (
 type (
 	connValue struct {
 		pool *Pool
-		cc   atomic.Pointer[grpc.ClientConn] // Published once under Pool.mu on the first RPC.
+		mu   sync.RWMutex
+		cc   *grpc.ClientConn
 
 		endpoint endpoint.Endpoint
 		useCount int
@@ -66,28 +67,40 @@ func (p *Pool) Get(e endpoint.Endpoint) (*Conn, error) {
 	return &Conn{value: value, endpoint: e, trace: p.trace, InFlight: &value.inFlight}, nil
 }
 
-// With create=false, an unused live entry returns a nil channel without an error.
-func (v *connValue) channel(create bool) (*grpc.ClientConn, error) {
-	if cc := v.cc.Load(); cc != nil {
+func (v *connValue) current() *grpc.ClientConn {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+
+	return v.cc
+}
+
+func (v *connValue) inPool() bool {
+	v.pool.mu.Lock()
+	defer v.pool.mu.Unlock()
+
+	return v.pool.conns[v.endpoint.Key()] == v
+}
+
+func (v *connValue) channel() (*grpc.ClientConn, error) {
+	if cc := v.current(); cc != nil {
 		return cc, nil
 	}
 
-	p := v.pool
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	v.mu.Lock()
+	defer v.mu.Unlock()
 
-	if p.conns[v.endpoint.Key()] != v {
+	if v.cc != nil {
+		return v.cc, nil
+	}
+	if !v.inPool() {
 		return nil, errChannelClosed
 	}
-	if cc := v.cc.Load(); cc != nil || !create {
-		return cc, nil
-	}
 
-	cc, err := p.newChannel(v.endpoint)
+	cc, err := v.pool.newChannel(v.endpoint)
 	if err != nil {
 		return nil, err
 	}
-	v.cc.Store(cc)
+	v.cc = cc
 
 	return cc, nil
 }
@@ -123,7 +136,7 @@ func channelTarget(address string) string {
 // closes the channel.
 func (p *Pool) Put(ctx context.Context, c *Conn) {
 	if c != nil && p.drop(c) {
-		_ = p.closeChannel(ctx, c.value.cc.Load(), c.endpoint)
+		_ = p.closeChannel(ctx, c.value.current(), c.endpoint)
 	}
 }
 
@@ -170,7 +183,7 @@ func (p *Pool) RemoveRef(ctx context.Context) (finalErr error) {
 
 	var issues []error
 	for _, value := range p.release() {
-		if err := p.closeChannel(ctx, value.cc.Load(), value.endpoint); err != nil && !xerrors.IsContextError(err) {
+		if err := p.closeChannel(ctx, value.current(), value.endpoint); err != nil && !xerrors.IsContextError(err) {
 			issues = append(issues, err)
 		}
 	}

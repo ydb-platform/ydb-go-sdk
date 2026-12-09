@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/state"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/meta"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
@@ -86,7 +88,7 @@ func TestPool_Get(t *testing.T) {
 			require.False(t, xerrors.IsRetryableError(err))
 			require.False(t, xerrors.IsTransportError(err))
 		}
-		require.Nil(t, c.value.cc.Load())
+		require.Nil(t, c.value.current())
 	})
 }
 
@@ -166,7 +168,7 @@ func TestPool_DialsOnFirstRPC(t *testing.T) {
 	})
 	c := getTestConn(t, pool, endpoint.New(address))
 	require.Equal(t, state.Offline, c.State())
-	require.Nil(t, c.value.cc.Load())
+	require.Nil(t, c.value.current())
 	require.Empty(t, dialed)
 	pool.Put(ctx, c)
 	require.Equal(t, state.Destroyed, c.State())
@@ -183,7 +185,7 @@ func TestPool_DialsOnFirstRPC(t *testing.T) {
 	_, err = healthpb.NewHealthClient(c).Check(WithoutWrapping(ctx), &healthpb.HealthCheckRequest{})
 	require.ErrorContains(t, err, "test dial failure")
 	require.Equal(t, address, <-dialed)
-	require.NotNil(t, c.value.cc.Load())
+	require.NotNil(t, c.value.current())
 }
 
 func TestPool_ReleasedBeforeFirstRPC(t *testing.T) {
@@ -214,6 +216,60 @@ func TestPool_ReleasedBeforeFirstRPC(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	_, err = stale.Watch(expired, &healthpb.HealthCheckRequest{})
 	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+
+	const traceID = "released-before-first-rpc"
+	traced := meta.WithTraceID(ctx, traceID)
+	_, err = stale.Check(traced, &healthpb.HealthCheckRequest{})
+	assert.ErrorContains(t, err, "retryable/Invoke")
+	assert.ErrorContains(t, err, traceID)
+	_, err = stale.Watch(traced, &healthpb.HealthCheckRequest{})
+	assert.ErrorContains(t, err, "retryable/NewStream")
+	assert.ErrorContains(t, err, traceID)
+}
+
+func TestPool_CanceledRPCDuringOtherChannelCreation(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+
+	creds := &blockingInfoCredentials{
+		TransportCredentials: insecure.NewCredentials(),
+		started:              make(chan struct{}),
+		resume:               make(chan struct{}),
+	}
+	pool := newTestPool(t, &mockConfig{grpcDialOpts: []grpc.DialOption{
+		grpc.WithTransportCredentials(creds),
+	}})
+	first := getTestConn(t, pool, endpoint.New("first:2135"))
+	second := healthpb.NewHealthClient(getTestConn(t, pool, endpoint.New("second:2135")))
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := first.value.channel()
+		firstDone <- err
+	}()
+	defer func() {
+		close(creds.resume)
+		require.NoError(t, <-firstDone)
+	}()
+
+	select {
+	case <-creds.started:
+	case <-ctx.Done():
+		t.Fatal("first channel creation did not start")
+	}
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	secondDone := make(chan error, 1)
+	go func() {
+		_, err := second.Check(canceled, &healthpb.HealthCheckRequest{})
+		secondDone <- err
+	}()
+	select {
+	case err := <-secondDone:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-ctx.Done():
+		t.Fatal("canceled RPC blocked during creation of another channel")
+	}
 }
 
 func TestPool_ConcurrentFirstRPCsShareTransport(t *testing.T) {
@@ -279,7 +335,7 @@ func TestPool_ConnectionTTL(t *testing.T) {
 		require.NoError(t, err)
 		_, err = stream.Recv()
 		require.NoError(t, err)
-		channel := c.value.cc.Load()
+		channel := c.value.current()
 		require.Never(t, func() bool {
 			return channel.GetState() != connectivity.Ready
 		}, 3*ttl, time.Millisecond)
@@ -292,7 +348,7 @@ func TestPool_ConnectionTTL(t *testing.T) {
 		other := getTestConn(t, pool, e)
 		_, err = healthpb.NewHealthClient(other).Check(ctx, &healthpb.HealthCheckRequest{})
 		require.NoError(t, err)
-		require.Same(t, channel, other.value.cc.Load())
+		require.Same(t, channel, other.value.current())
 
 		pool.Put(ctx, c)
 		pool.Put(ctx, other)
@@ -310,7 +366,7 @@ func TestPool_ConnectionTTL(t *testing.T) {
 		_, err := healthpb.NewHealthClient(c).Check(ctx, &healthpb.HealthCheckRequest{})
 		require.NoError(t, err)
 		require.Eventually(t, func() bool {
-			return c.value.cc.Load().GetState() == connectivity.Idle
+			return c.value.current().GetState() == connectivity.Idle
 		}, time.Second, time.Millisecond)
 	})
 }
@@ -338,7 +394,7 @@ func TestPool_PutClosesChannelAfterLastReference(t *testing.T) {
 	require.NoError(t, err)
 	_, err = stream.Recv()
 	require.NoError(t, err)
-	channel := first.value.cc.Load()
+	channel := first.value.current()
 
 	pool.Put(ctx, first)
 	require.Zero(t, closes.Load())
@@ -357,7 +413,7 @@ func TestPool_PutClosesChannelAfterLastReference(t *testing.T) {
 	_, err = healthpb.NewHealthClient(second).Check(ctx, &healthpb.HealthCheckRequest{})
 	require.Error(t, err)
 	pool.Put(ctx, second)
-	require.Nil(t, replacement.value.cc.Load())
+	require.Nil(t, replacement.value.current())
 	require.Equal(t, state.Offline, replacement.State())
 	require.EqualValues(t, 1, closes.Load())
 }
@@ -456,7 +512,7 @@ func TestPool_ConcurrentFirstUseAndPut(t *testing.T) {
 			pool.Put(ctx, c)
 			close(putDone)
 		}()
-		cc, err := c.channel(WithoutWrapping(ctx))
+		cc, err := c.value.channel()
 		<-putDone
 		if err != nil {
 			require.Equal(t, codes.Canceled, status.Code(err))
@@ -485,7 +541,7 @@ func TestPool_RemoveRef(t *testing.T) {
 	require.Equal(t, connectivity.Shutdown, firstChannel.GetState())
 	require.Equal(t, connectivity.Shutdown, secondChannel.GetState())
 	require.Equal(t, state.Destroyed, unused.State())
-	require.Nil(t, unused.value.cc.Load())
+	require.Nil(t, unused.value.current())
 	require.ErrorIs(t, pool.AddRef(ctx), ErrClosedPool)
 	c, err := pool.Get(first.Endpoint())
 	require.ErrorIs(t, err, ErrClosedPool)
@@ -537,6 +593,23 @@ func TestPool_ConcurrentGetAndRemoveRef(t *testing.T) {
 	require.Nil(t, c)
 }
 
+type blockingInfoCredentials struct {
+	credentials.TransportCredentials
+
+	called  atomic.Bool
+	started chan struct{}
+	resume  chan struct{}
+}
+
+func (c *blockingInfoCredentials) Info() credentials.ProtocolInfo {
+	if !c.called.Swap(true) {
+		close(c.started)
+		<-c.resume
+	}
+
+	return c.TransportCredentials.Info()
+}
+
 type mockConfig struct {
 	connectionTTL time.Duration
 	driverTrace   *trace.Driver
@@ -583,7 +656,7 @@ func getTestConn(t testing.TB, p *Pool, e endpoint.Endpoint) *Conn {
 func getTestChannel(t *testing.T, c *Conn) *grpc.ClientConn {
 	t.Helper()
 
-	cc, err := c.channel(t.Context())
+	cc, err := c.value.channel()
 	require.NoError(t, err)
 
 	return cc
