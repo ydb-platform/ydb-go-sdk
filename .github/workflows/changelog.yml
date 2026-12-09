@@ -1,12 +1,11 @@
 name: changelog
 on:
-  pull_request_target:
+  pull_request:
+    types: [opened, reopened, synchronize, labeled, unlabeled]
 jobs:
   changelog:
     name: changelog
     permissions:
-      checks: write
-      contents: read
       pull-requests: read
     concurrency:
       group: changelog-${{ github.ref }}
@@ -14,12 +13,15 @@ jobs:
     if: (!contains(github.event.pull_request.labels.*.name, 'no changelog'))
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout sources
-        uses: actions/checkout@v4
-
       - name: Changelog updated
-        uses: Zomzog/changelog-checker@v1.3.0
-        with:
-          fileName: CHANGELOG.md
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.number }}
+        run: |
+          changelog=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" \
+            --jq '.[] | select(.filename == "CHANGELOG.md" and .status != "removed") | .filename')
+          if [[ -z "$changelog" ]]; then
+            echo "::error::Update CHANGELOG.md or add the no changelog label."
+            exit 1
+          fi
