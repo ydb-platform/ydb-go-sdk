@@ -75,8 +75,11 @@ func TestPool_Get(t *testing.T) {
 
 		c := getTestConn(t, pool, endpoint.New("node.example:2135"))
 		client := healthpb.NewHealthClient(c)
-		_, unaryErr := client.Check(t.Context(), &healthpb.HealthCheckRequest{})
-		_, streamErr := client.Watch(t.Context(), &healthpb.HealthCheckRequest{})
+		var finished []error
+		onFinish := grpc.OnFinish(func(err error) { finished = append(finished, err) })
+		_, unaryErr := client.Check(t.Context(), &healthpb.HealthCheckRequest{}, onFinish)
+		_, streamErr := client.Watch(t.Context(), &healthpb.HealthCheckRequest{}, onFinish)
+		require.Equal(t, []error{unaryErr, streamErr}, finished)
 		for _, err := range []error{unaryErr, streamErr} {
 			require.ErrorContains(t, err, "the provided default service config is invalid")
 			require.ErrorContains(t, err, "node.example:2135")
@@ -173,12 +176,19 @@ func TestPool_DialsOnFirstRPC(t *testing.T) {
 	c = getTestConn(t, pool, endpoint.New(address))
 	_, err := stale.Check(ctx, &healthpb.HealthCheckRequest{})
 	require.True(t, xerrors.IsRetryableError(err))
-	_, err = stale.Watch(WithoutWrapping(ctx), &healthpb.HealthCheckRequest{})
+	var finished []error
+	onFinish := grpc.OnFinish(func(err error) { finished = append(finished, err) })
+	_, err = stale.Watch(WithoutWrapping(ctx), &healthpb.HealthCheckRequest{}, onFinish)
 	require.Equal(t, codes.Canceled, status.Code(err))
+	require.Equal(t, []error{err}, finished)
 	canceled, stop := context.WithCancel(ctx)
 	stop()
 	_, err = stale.Check(canceled, &healthpb.HealthCheckRequest{})
 	require.ErrorIs(t, err, context.Canceled)
+	expired, cancelDeadline := context.WithTimeout(WithoutWrapping(ctx), 0)
+	defer cancelDeadline()
+	_, err = stale.Check(expired, &healthpb.HealthCheckRequest{})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Empty(t, dialed)
 
 	_, err = healthpb.NewHealthClient(c).Check(WithoutWrapping(ctx), &healthpb.HealthCheckRequest{})

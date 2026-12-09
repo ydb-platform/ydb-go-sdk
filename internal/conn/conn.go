@@ -84,15 +84,24 @@ func (c *Conn) channel(ctx context.Context) (*grpc.ClientConn, error) {
 
 		return nil, err
 	}
-	if !UseWrapping(ctx) {
-		return nil, err
-	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, xerrors.WithStackTrace(ctxErr)
+	}
+	if !UseWrapping(ctx) {
+		return nil, err
 	}
 
 	return nil, xerrors.Retryable(xerrors.Transport(err,
 		xerrors.WithAddress(c.Address()), xerrors.WithNodeID(c.NodeID())))
+}
+
+// gRPC only runs these callbacks once the call reaches the channel.
+func finishBeforeRPC(opts []grpc.CallOption, err error) {
+	for _, opt := range opts {
+		if finish, ok := opt.(grpc.OnFinishCallOption); ok {
+			finish.OnFinish(err)
+		}
+	}
 }
 
 func replyWrapper(reply any) (opID string, issues []trace.Issue) {
@@ -234,6 +243,8 @@ func (c *Conn) Invoke(
 
 	cc, err := c.channel(ctx)
 	if err != nil {
+		finishBeforeRPC(opts, err)
+
 		return err
 	}
 
@@ -266,6 +277,8 @@ func (c *Conn) NewStream(
 
 	cc, err := c.channel(ctx)
 	if err != nil {
+		finishBeforeRPC(opts, err)
+
 		return nil, err
 	}
 
