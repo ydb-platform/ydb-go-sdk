@@ -39,9 +39,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			opt(&options)
 		}
 	}
-	{
-		h1 := lhs.OnReaderStart
-		h2 := rhs.OnReaderStart
+	if h1, h2 := lhs.OnReaderStart, rhs.OnReaderStart; h1 != nil || h2 != nil {
 		ret.OnReaderStart = func(info trace.TopicReaderStartInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -58,9 +56,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnReaderReconnect
-		h2 := rhs.OnReaderReconnect
+	if h1, h2 := lhs.OnReaderReconnect, rhs.OnReaderReconnect; h1 != nil || h2 != nil {
 		ret.OnReaderReconnect = func(t trace.TopicReaderReconnectStartInfo) func(trace.TopicReaderReconnectDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -93,9 +89,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnReaderReconnectRequest
-		h2 := rhs.OnReaderReconnectRequest
+	if h1, h2 := lhs.OnReaderReconnectRequest, rhs.OnReaderReconnectRequest; h1 != nil || h2 != nil {
 		ret.OnReaderReconnectRequest = func(t trace.TopicReaderReconnectRequestInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -112,9 +106,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnReaderPartitionReadStartResponse
-		h2 := rhs.OnReaderPartitionReadStartResponse
+	if h1, h2 := lhs.OnReaderPartitionReadStartResponse, rhs.OnReaderPartitionReadStartResponse; h1 != nil || h2 != nil {
 		ret.OnReaderPartitionReadStartResponse = func(t trace.TopicReaderPartitionReadStartResponseStartInfo) func(trace.TopicReaderPartitionReadStartResponseDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -147,9 +139,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnReaderPartitionReadStopResponse
-		h2 := rhs.OnReaderPartitionReadStopResponse
+	if h1, h2 := lhs.OnReaderPartitionReadStopResponse, rhs.OnReaderPartitionReadStopResponse; h1 != nil || h2 != nil {
 		ret.OnReaderPartitionReadStopResponse = func(t trace.TopicReaderPartitionReadStopResponseStartInfo) func(trace.TopicReaderPartitionReadStopResponseDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -182,9 +172,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnReaderEndPartitionSession
-		h2 := rhs.OnReaderEndPartitionSession
+	if h1, h2 := lhs.OnReaderEndPartitionSession, rhs.OnReaderEndPartitionSession; h1 != nil || h2 != nil {
 		ret.OnReaderEndPartitionSession = func(t trace.TopicReaderEndPartitionSessionInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -201,9 +189,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnReaderCommit
-		h2 := rhs.OnReaderCommit
+	if h1, h2 := lhs.OnReaderCommit, rhs.OnReaderCommit; h1 != nil || h2 != nil {
 		ret.OnReaderCommit = func(t trace.TopicReaderCommitStartInfo) func(trace.TopicReaderCommitDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -236,9 +222,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnReaderSendCommitMessage
-		h2 := rhs.OnReaderSendCommitMessage
+	if h1, h2 := lhs.OnReaderSendCommitMessage, rhs.OnReaderSendCommitMessage; h1 != nil || h2 != nil {
 		ret.OnReaderSendCommitMessage = func(t trace.TopicReaderSendCommitMessageStartInfo) func(trace.TopicReaderSendCommitMessageDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -271,9 +255,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnReaderCommittedNotify
-		h2 := rhs.OnReaderCommittedNotify
+	if h1, h2 := lhs.OnReaderCommittedNotify, rhs.OnReaderCommittedNotify; h1 != nil || h2 != nil {
 		ret.OnReaderCommittedNotify = func(t trace.TopicReaderCommittedNotifyInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -290,9 +272,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnReaderClose
-		h2 := rhs.OnReaderClose
+	if h1, h2 := lhs.OnReaderClose, rhs.OnReaderClose; h1 != nil || h2 != nil {
 		ret.OnReaderClose = func(t trace.TopicReaderCloseStartInfo) func(trace.TopicReaderCloseDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -325,9 +305,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnReaderInit
-		h2 := rhs.OnReaderInit
+	if h1, h2 := lhs.OnReaderInit, rhs.OnReaderInit; h1 != nil || h2 != nil {
 		ret.OnReaderInit = func(t trace.TopicReaderInitStartInfo) func(trace.TopicReaderInitDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -360,9 +338,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnReaderError
-		h2 := rhs.OnReaderError
+	if h1, h2 := lhs.OnReaderError, rhs.OnReaderError; h1 != nil || h2 != nil {
 		ret.OnReaderError = func(t trace.TopicReaderErrorInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -379,9 +355,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnReaderUpdateToken
-		h2 := rhs.OnReaderUpdateToken
+	if h1, h2 := lhs.OnReaderUpdateToken, rhs.OnReaderUpdateToken; h1 != nil || h2 != nil {
 		ret.OnReaderUpdateToken = func(o trace.OnReadUpdateTokenStartInfo) func(trace.OnReadUpdateTokenMiddleTokenReceivedInfo) func(trace.OnReadStreamUpdateTokenDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -430,9 +404,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnReaderPopBatchTx
-		h2 := rhs.OnReaderPopBatchTx
+	if h1, h2 := lhs.OnReaderPopBatchTx, rhs.OnReaderPopBatchTx; h1 != nil || h2 != nil {
 		ret.OnReaderPopBatchTx = func(t trace.TopicReaderPopBatchTxStartInfo) func(trace.TopicReaderPopBatchTxDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -465,9 +437,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnReaderStreamPopBatchTx
-		h2 := rhs.OnReaderStreamPopBatchTx
+	if h1, h2 := lhs.OnReaderStreamPopBatchTx, rhs.OnReaderStreamPopBatchTx; h1 != nil || h2 != nil {
 		ret.OnReaderStreamPopBatchTx = func(t trace.TopicReaderStreamPopBatchTxStartInfo) func(trace.TopicReaderStreamPopBatchTxDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -500,9 +470,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnReaderUpdateOffsetsInTransaction
-		h2 := rhs.OnReaderUpdateOffsetsInTransaction
+	if h1, h2 := lhs.OnReaderUpdateOffsetsInTransaction, rhs.OnReaderUpdateOffsetsInTransaction; h1 != nil || h2 != nil {
 		ret.OnReaderUpdateOffsetsInTransaction = func(t trace.TopicReaderOnUpdateOffsetsInTransactionStartInfo) func(trace.TopicReaderOnUpdateOffsetsInTransactionDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -535,9 +503,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnReaderTransactionCompleted
-		h2 := rhs.OnReaderTransactionCompleted
+	if h1, h2 := lhs.OnReaderTransactionCompleted, rhs.OnReaderTransactionCompleted; h1 != nil || h2 != nil {
 		ret.OnReaderTransactionCompleted = func(t trace.TopicReaderTransactionCompletedStartInfo) func(trace.TopicReaderTransactionCompletedDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -570,9 +536,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnReaderTransactionRollback
-		h2 := rhs.OnReaderTransactionRollback
+	if h1, h2 := lhs.OnReaderTransactionRollback, rhs.OnReaderTransactionRollback; h1 != nil || h2 != nil {
 		ret.OnReaderTransactionRollback = func(t trace.TopicReaderTransactionRollbackStartInfo) func(trace.TopicReaderTransactionRollbackDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -605,9 +569,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnReaderSentGRPCMessage
-		h2 := rhs.OnReaderSentGRPCMessage
+	if h1, h2 := lhs.OnReaderSentGRPCMessage, rhs.OnReaderSentGRPCMessage; h1 != nil || h2 != nil {
 		ret.OnReaderSentGRPCMessage = func(t trace.TopicReaderSentGRPCMessageInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -624,9 +586,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnReaderReceiveGRPCMessage
-		h2 := rhs.OnReaderReceiveGRPCMessage
+	if h1, h2 := lhs.OnReaderReceiveGRPCMessage, rhs.OnReaderReceiveGRPCMessage; h1 != nil || h2 != nil {
 		ret.OnReaderReceiveGRPCMessage = func(t trace.TopicReaderReceiveGRPCMessageInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -643,9 +603,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnReaderSentDataRequest
-		h2 := rhs.OnReaderSentDataRequest
+	if h1, h2 := lhs.OnReaderSentDataRequest, rhs.OnReaderSentDataRequest; h1 != nil || h2 != nil {
 		ret.OnReaderSentDataRequest = func(t trace.TopicReaderSentDataRequestInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -662,9 +620,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnReaderReceiveDataResponse
-		h2 := rhs.OnReaderReceiveDataResponse
+	if h1, h2 := lhs.OnReaderReceiveDataResponse, rhs.OnReaderReceiveDataResponse; h1 != nil || h2 != nil {
 		ret.OnReaderReceiveDataResponse = func(t trace.TopicReaderReceiveDataResponseStartInfo) func(trace.TopicReaderReceiveDataResponseDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -697,9 +653,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnReaderReadMessages
-		h2 := rhs.OnReaderReadMessages
+	if h1, h2 := lhs.OnReaderReadMessages, rhs.OnReaderReadMessages; h1 != nil || h2 != nil {
 		ret.OnReaderReadMessages = func(t trace.TopicReaderReadMessagesStartInfo) func(trace.TopicReaderReadMessagesDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -732,9 +686,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnReaderUnknownGrpcMessage
-		h2 := rhs.OnReaderUnknownGrpcMessage
+	if h1, h2 := lhs.OnReaderUnknownGrpcMessage, rhs.OnReaderUnknownGrpcMessage; h1 != nil || h2 != nil {
 		ret.OnReaderUnknownGrpcMessage = func(o trace.OnReadUnknownGrpcMessageInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -751,9 +703,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnWriterReconnect
-		h2 := rhs.OnWriterReconnect
+	if h1, h2 := lhs.OnWriterReconnect, rhs.OnWriterReconnect; h1 != nil || h2 != nil {
 		ret.OnWriterReconnect = func(t trace.TopicWriterReconnectStartInfo) func(trace.TopicWriterReconnectConnectedInfo) func(trace.TopicWriterReconnectDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -802,9 +752,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnWriterInitStream
-		h2 := rhs.OnWriterInitStream
+	if h1, h2 := lhs.OnWriterInitStream, rhs.OnWriterInitStream; h1 != nil || h2 != nil {
 		ret.OnWriterInitStream = func(t trace.TopicWriterInitStreamStartInfo) func(trace.TopicWriterInitStreamDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -837,9 +785,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnWriterClose
-		h2 := rhs.OnWriterClose
+	if h1, h2 := lhs.OnWriterClose, rhs.OnWriterClose; h1 != nil || h2 != nil {
 		ret.OnWriterClose = func(t trace.TopicWriterCloseStartInfo) func(trace.TopicWriterCloseDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -872,9 +818,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnWriterBeforeCommitTransaction
-		h2 := rhs.OnWriterBeforeCommitTransaction
+	if h1, h2 := lhs.OnWriterBeforeCommitTransaction, rhs.OnWriterBeforeCommitTransaction; h1 != nil || h2 != nil {
 		ret.OnWriterBeforeCommitTransaction = func(t trace.TopicOnWriterBeforeCommitTransactionStartInfo) func(trace.TopicOnWriterBeforeCommitTransactionDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -907,9 +851,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnWriterAfterFinishTransaction
-		h2 := rhs.OnWriterAfterFinishTransaction
+	if h1, h2 := lhs.OnWriterAfterFinishTransaction, rhs.OnWriterAfterFinishTransaction; h1 != nil || h2 != nil {
 		ret.OnWriterAfterFinishTransaction = func(t trace.TopicOnWriterAfterFinishTransactionStartInfo) func(trace.TopicOnWriterAfterFinishTransactionDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -942,9 +884,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnWriterCompressMessages
-		h2 := rhs.OnWriterCompressMessages
+	if h1, h2 := lhs.OnWriterCompressMessages, rhs.OnWriterCompressMessages; h1 != nil || h2 != nil {
 		ret.OnWriterCompressMessages = func(t trace.TopicWriterCompressMessagesStartInfo) func(trace.TopicWriterCompressMessagesDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -977,9 +917,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnWriterSendMessages
-		h2 := rhs.OnWriterSendMessages
+	if h1, h2 := lhs.OnWriterSendMessages, rhs.OnWriterSendMessages; h1 != nil || h2 != nil {
 		ret.OnWriterSendMessages = func(t trace.TopicWriterSendMessagesStartInfo) func(trace.TopicWriterSendMessagesDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -1012,9 +950,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnWriterReceiveResult
-		h2 := rhs.OnWriterReceiveResult
+	if h1, h2 := lhs.OnWriterReceiveResult, rhs.OnWriterReceiveResult; h1 != nil || h2 != nil {
 		ret.OnWriterReceiveResult = func(t trace.TopicWriterResultMessagesInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -1031,9 +967,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnWriterSentGRPCMessage
-		h2 := rhs.OnWriterSentGRPCMessage
+	if h1, h2 := lhs.OnWriterSentGRPCMessage, rhs.OnWriterSentGRPCMessage; h1 != nil || h2 != nil {
 		ret.OnWriterSentGRPCMessage = func(t trace.TopicWriterSentGRPCMessageInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -1050,9 +984,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnWriterReceiveGRPCMessage
-		h2 := rhs.OnWriterReceiveGRPCMessage
+	if h1, h2 := lhs.OnWriterReceiveGRPCMessage, rhs.OnWriterReceiveGRPCMessage; h1 != nil || h2 != nil {
 		ret.OnWriterReceiveGRPCMessage = func(t trace.TopicWriterReceiveGRPCMessageInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -1069,9 +1001,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnWriterReadUnknownGrpcMessage
-		h2 := rhs.OnWriterReadUnknownGrpcMessage
+	if h1, h2 := lhs.OnWriterReadUnknownGrpcMessage, rhs.OnWriterReadUnknownGrpcMessage; h1 != nil || h2 != nil {
 		ret.OnWriterReadUnknownGrpcMessage = func(t trace.TopicOnWriterReadUnknownGrpcMessageInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -1088,9 +1018,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnListenerStart
-		h2 := rhs.OnListenerStart
+	if h1, h2 := lhs.OnListenerStart, rhs.OnListenerStart; h1 != nil || h2 != nil {
 		ret.OnListenerStart = func(t trace.TopicListenerStartInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -1107,9 +1035,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnListenerInit
-		h2 := rhs.OnListenerInit
+	if h1, h2 := lhs.OnListenerInit, rhs.OnListenerInit; h1 != nil || h2 != nil {
 		ret.OnListenerInit = func(t trace.TopicListenerInitStartInfo) func(trace.TopicListenerInitDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -1142,9 +1068,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnListenerReceiveMessage
-		h2 := rhs.OnListenerReceiveMessage
+	if h1, h2 := lhs.OnListenerReceiveMessage, rhs.OnListenerReceiveMessage; h1 != nil || h2 != nil {
 		ret.OnListenerReceiveMessage = func(t trace.TopicListenerReceiveMessageInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -1161,9 +1085,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnListenerRouteMessage
-		h2 := rhs.OnListenerRouteMessage
+	if h1, h2 := lhs.OnListenerRouteMessage, rhs.OnListenerRouteMessage; h1 != nil || h2 != nil {
 		ret.OnListenerRouteMessage = func(t trace.TopicListenerRouteMessageInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -1180,9 +1102,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnListenerSplitMessage
-		h2 := rhs.OnListenerSplitMessage
+	if h1, h2 := lhs.OnListenerSplitMessage, rhs.OnListenerSplitMessage; h1 != nil || h2 != nil {
 		ret.OnListenerSplitMessage = func(t trace.TopicListenerSplitMessageInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -1199,9 +1119,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnListenerError
-		h2 := rhs.OnListenerError
+	if h1, h2 := lhs.OnListenerError, rhs.OnListenerError; h1 != nil || h2 != nil {
 		ret.OnListenerError = func(t trace.TopicListenerErrorInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -1218,9 +1136,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnListenerClose
-		h2 := rhs.OnListenerClose
+	if h1, h2 := lhs.OnListenerClose, rhs.OnListenerClose; h1 != nil || h2 != nil {
 		ret.OnListenerClose = func(t trace.TopicListenerCloseStartInfo) func(trace.TopicListenerCloseDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -1253,9 +1169,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnPartitionWorkerStart
-		h2 := rhs.OnPartitionWorkerStart
+	if h1, h2 := lhs.OnPartitionWorkerStart, rhs.OnPartitionWorkerStart; h1 != nil || h2 != nil {
 		ret.OnPartitionWorkerStart = func(t trace.TopicPartitionWorkerStartInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -1272,9 +1186,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnPartitionWorkerProcessMessage
-		h2 := rhs.OnPartitionWorkerProcessMessage
+	if h1, h2 := lhs.OnPartitionWorkerProcessMessage, rhs.OnPartitionWorkerProcessMessage; h1 != nil || h2 != nil {
 		ret.OnPartitionWorkerProcessMessage = func(t trace.TopicPartitionWorkerProcessMessageStartInfo) func(trace.TopicPartitionWorkerProcessMessageDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -1307,9 +1219,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnPartitionWorkerHandlerCall
-		h2 := rhs.OnPartitionWorkerHandlerCall
+	if h1, h2 := lhs.OnPartitionWorkerHandlerCall, rhs.OnPartitionWorkerHandlerCall; h1 != nil || h2 != nil {
 		ret.OnPartitionWorkerHandlerCall = func(t trace.TopicPartitionWorkerHandlerCallStartInfo) func(trace.TopicPartitionWorkerHandlerCallDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -1342,9 +1252,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnPartitionWorkerStop
-		h2 := rhs.OnPartitionWorkerStop
+	if h1, h2 := lhs.OnPartitionWorkerStop, rhs.OnPartitionWorkerStop; h1 != nil || h2 != nil {
 		ret.OnPartitionWorkerStop = func(t trace.TopicPartitionWorkerStopStartInfo) func(trace.TopicPartitionWorkerStopDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -1377,9 +1285,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnListenerSendDataRequest
-		h2 := rhs.OnListenerSendDataRequest
+	if h1, h2 := lhs.OnListenerSendDataRequest, rhs.OnListenerSendDataRequest; h1 != nil || h2 != nil {
 		ret.OnListenerSendDataRequest = func(t trace.TopicListenerSendDataRequestInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -1396,9 +1302,7 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnListenerUnknownMessage
-		h2 := rhs.OnListenerUnknownMessage
+	if h1, h2 := lhs.OnListenerUnknownMessage, rhs.OnListenerUnknownMessage; h1 != nil || h2 != nil {
 		ret.OnListenerUnknownMessage = func(t trace.TopicListenerUnknownMessageInfo) {
 			if options.panicCallback != nil {
 				defer func() {

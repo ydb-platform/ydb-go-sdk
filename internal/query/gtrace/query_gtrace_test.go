@@ -29,9 +29,7 @@ func TestComposeOnSessionClosed(t *testing.T) {
 	t.Run("NilCallbacks", func(t *testing.T) {
 		composed := Compose(&trace.Query{}, &trace.Query{})
 
-		require.NotPanics(t, func() {
-			composed.OnSessionClosed(trace.QuerySessionClosedInfo{})
-		})
+		require.Nil(t, composed.OnSessionClosed)
 	})
 
 	t.Run("CallsBothCallbacks", func(t *testing.T) {

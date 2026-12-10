@@ -38,9 +38,7 @@ func Compose(lhs *trace.Discovery, rhs *trace.Discovery, opts ...DiscoveryCompos
 			opt(&options)
 		}
 	}
-	{
-		h1 := lhs.OnDiscover
-		h2 := rhs.OnDiscover
+	if h1, h2 := lhs.OnDiscover, rhs.OnDiscover; h1 != nil || h2 != nil {
 		ret.OnDiscover = func(d trace.DiscoveryDiscoverStartInfo) func(trace.DiscoveryDiscoverDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -73,9 +71,7 @@ func Compose(lhs *trace.Discovery, rhs *trace.Discovery, opts ...DiscoveryCompos
 			}
 		}
 	}
-	{
-		h1 := lhs.OnWhoAmI
-		h2 := rhs.OnWhoAmI
+	if h1, h2 := lhs.OnWhoAmI, rhs.OnWhoAmI; h1 != nil || h2 != nil {
 		ret.OnWhoAmI = func(d trace.DiscoveryWhoAmIStartInfo) func(trace.DiscoveryWhoAmIDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {

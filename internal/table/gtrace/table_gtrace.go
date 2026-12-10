@@ -38,9 +38,7 @@ func Compose(lhs *trace.Table, rhs *trace.Table, opts ...TableComposeOption) *tr
 			opt(&options)
 		}
 	}
-	{
-		h1 := lhs.OnInit
-		h2 := rhs.OnInit
+	if h1, h2 := lhs.OnInit, rhs.OnInit; h1 != nil || h2 != nil {
 		ret.OnInit = func(t trace.TableInitStartInfo) func(trace.TableInitDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -73,9 +71,7 @@ func Compose(lhs *trace.Table, rhs *trace.Table, opts ...TableComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnClose
-		h2 := rhs.OnClose
+	if h1, h2 := lhs.OnClose, rhs.OnClose; h1 != nil || h2 != nil {
 		ret.OnClose = func(t trace.TableCloseStartInfo) func(trace.TableCloseDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -108,9 +104,7 @@ func Compose(lhs *trace.Table, rhs *trace.Table, opts ...TableComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnDo
-		h2 := rhs.OnDo
+	if h1, h2 := lhs.OnDo, rhs.OnDo; h1 != nil || h2 != nil {
 		ret.OnDo = func(t trace.TableDoStartInfo) func(trace.TableDoDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -143,9 +137,7 @@ func Compose(lhs *trace.Table, rhs *trace.Table, opts ...TableComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnDoTx
-		h2 := rhs.OnDoTx
+	if h1, h2 := lhs.OnDoTx, rhs.OnDoTx; h1 != nil || h2 != nil {
 		ret.OnDoTx = func(t trace.TableDoTxStartInfo) func(trace.TableDoTxDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -178,9 +170,7 @@ func Compose(lhs *trace.Table, rhs *trace.Table, opts ...TableComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnBulkUpsert
-		h2 := rhs.OnBulkUpsert
+	if h1, h2 := lhs.OnBulkUpsert, rhs.OnBulkUpsert; h1 != nil || h2 != nil {
 		ret.OnBulkUpsert = func(t trace.TableBulkUpsertStartInfo) func(trace.TableBulkUpsertDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -213,9 +203,7 @@ func Compose(lhs *trace.Table, rhs *trace.Table, opts ...TableComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnCreateSession
-		h2 := rhs.OnCreateSession
+	if h1, h2 := lhs.OnCreateSession, rhs.OnCreateSession; h1 != nil || h2 != nil {
 		ret.OnCreateSession = func(t trace.TableCreateSessionStartInfo) func(trace.TableCreateSessionDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -248,9 +236,7 @@ func Compose(lhs *trace.Table, rhs *trace.Table, opts ...TableComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnSessionNew
-		h2 := rhs.OnSessionNew
+	if h1, h2 := lhs.OnSessionNew, rhs.OnSessionNew; h1 != nil || h2 != nil {
 		ret.OnSessionNew = func(t trace.TableSessionNewStartInfo) func(trace.TableSessionNewDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -283,9 +269,7 @@ func Compose(lhs *trace.Table, rhs *trace.Table, opts ...TableComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnSessionDelete
-		h2 := rhs.OnSessionDelete
+	if h1, h2 := lhs.OnSessionDelete, rhs.OnSessionDelete; h1 != nil || h2 != nil {
 		ret.OnSessionDelete = func(t trace.TableSessionDeleteStartInfo) func(trace.TableSessionDeleteDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -318,9 +302,7 @@ func Compose(lhs *trace.Table, rhs *trace.Table, opts ...TableComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnSessionKeepAlive
-		h2 := rhs.OnSessionKeepAlive
+	if h1, h2 := lhs.OnSessionKeepAlive, rhs.OnSessionKeepAlive; h1 != nil || h2 != nil {
 		ret.OnSessionKeepAlive = func(t trace.TableKeepAliveStartInfo) func(trace.TableKeepAliveDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -353,9 +335,7 @@ func Compose(lhs *trace.Table, rhs *trace.Table, opts ...TableComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnSessionBulkUpsert
-		h2 := rhs.OnSessionBulkUpsert
+	if h1, h2 := lhs.OnSessionBulkUpsert, rhs.OnSessionBulkUpsert; h1 != nil || h2 != nil {
 		ret.OnSessionBulkUpsert = func(t trace.TableSessionBulkUpsertStartInfo) func(trace.TableSessionBulkUpsertDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -388,9 +368,7 @@ func Compose(lhs *trace.Table, rhs *trace.Table, opts ...TableComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnSessionQueryPrepare
-		h2 := rhs.OnSessionQueryPrepare
+	if h1, h2 := lhs.OnSessionQueryPrepare, rhs.OnSessionQueryPrepare; h1 != nil || h2 != nil {
 		ret.OnSessionQueryPrepare = func(t trace.TablePrepareDataQueryStartInfo) func(trace.TablePrepareDataQueryDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -423,9 +401,7 @@ func Compose(lhs *trace.Table, rhs *trace.Table, opts ...TableComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnSessionQueryExecute
-		h2 := rhs.OnSessionQueryExecute
+	if h1, h2 := lhs.OnSessionQueryExecute, rhs.OnSessionQueryExecute; h1 != nil || h2 != nil {
 		ret.OnSessionQueryExecute = func(t trace.TableExecuteDataQueryStartInfo) func(trace.TableExecuteDataQueryDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -458,9 +434,7 @@ func Compose(lhs *trace.Table, rhs *trace.Table, opts ...TableComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnSessionQueryExplain
-		h2 := rhs.OnSessionQueryExplain
+	if h1, h2 := lhs.OnSessionQueryExplain, rhs.OnSessionQueryExplain; h1 != nil || h2 != nil {
 		ret.OnSessionQueryExplain = func(t trace.TableExplainQueryStartInfo) func(trace.TableExplainQueryDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -493,9 +467,7 @@ func Compose(lhs *trace.Table, rhs *trace.Table, opts ...TableComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnSessionQueryStreamExecute
-		h2 := rhs.OnSessionQueryStreamExecute
+	if h1, h2 := lhs.OnSessionQueryStreamExecute, rhs.OnSessionQueryStreamExecute; h1 != nil || h2 != nil {
 		ret.OnSessionQueryStreamExecute = func(t trace.TableSessionQueryStreamExecuteStartInfo) func(trace.TableSessionQueryStreamExecuteDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -528,9 +500,7 @@ func Compose(lhs *trace.Table, rhs *trace.Table, opts ...TableComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnSessionQueryStreamRead
-		h2 := rhs.OnSessionQueryStreamRead
+	if h1, h2 := lhs.OnSessionQueryStreamRead, rhs.OnSessionQueryStreamRead; h1 != nil || h2 != nil {
 		ret.OnSessionQueryStreamRead = func(t trace.TableSessionQueryStreamReadStartInfo) func(trace.TableSessionQueryStreamReadDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -563,9 +533,7 @@ func Compose(lhs *trace.Table, rhs *trace.Table, opts ...TableComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnTxBegin
-		h2 := rhs.OnTxBegin
+	if h1, h2 := lhs.OnTxBegin, rhs.OnTxBegin; h1 != nil || h2 != nil {
 		ret.OnTxBegin = func(t trace.TableTxBeginStartInfo) func(trace.TableTxBeginDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -598,9 +566,7 @@ func Compose(lhs *trace.Table, rhs *trace.Table, opts ...TableComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnTxExecute
-		h2 := rhs.OnTxExecute
+	if h1, h2 := lhs.OnTxExecute, rhs.OnTxExecute; h1 != nil || h2 != nil {
 		ret.OnTxExecute = func(t trace.TableTransactionExecuteStartInfo) func(trace.TableTransactionExecuteDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -633,9 +599,7 @@ func Compose(lhs *trace.Table, rhs *trace.Table, opts ...TableComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnTxExecuteStatement
-		h2 := rhs.OnTxExecuteStatement
+	if h1, h2 := lhs.OnTxExecuteStatement, rhs.OnTxExecuteStatement; h1 != nil || h2 != nil {
 		ret.OnTxExecuteStatement = func(t trace.TableTransactionExecuteStatementStartInfo) func(trace.TableTransactionExecuteStatementDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -668,9 +632,7 @@ func Compose(lhs *trace.Table, rhs *trace.Table, opts ...TableComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnTxCommit
-		h2 := rhs.OnTxCommit
+	if h1, h2 := lhs.OnTxCommit, rhs.OnTxCommit; h1 != nil || h2 != nil {
 		ret.OnTxCommit = func(t trace.TableTxCommitStartInfo) func(trace.TableTxCommitDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -703,9 +665,7 @@ func Compose(lhs *trace.Table, rhs *trace.Table, opts ...TableComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnTxRollback
-		h2 := rhs.OnTxRollback
+	if h1, h2 := lhs.OnTxRollback, rhs.OnTxRollback; h1 != nil || h2 != nil {
 		ret.OnTxRollback = func(t trace.TableTxRollbackStartInfo) func(trace.TableTxRollbackDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -738,9 +698,7 @@ func Compose(lhs *trace.Table, rhs *trace.Table, opts ...TableComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnPoolPut
-		h2 := rhs.OnPoolPut
+	if h1, h2 := lhs.OnPoolPut, rhs.OnPoolPut; h1 != nil || h2 != nil {
 		ret.OnPoolPut = func(t trace.TablePoolPutStartInfo) func(trace.TablePoolPutDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -773,9 +731,7 @@ func Compose(lhs *trace.Table, rhs *trace.Table, opts ...TableComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnPoolGet
-		h2 := rhs.OnPoolGet
+	if h1, h2 := lhs.OnPoolGet, rhs.OnPoolGet; h1 != nil || h2 != nil {
 		ret.OnPoolGet = func(t trace.TablePoolGetStartInfo) func(trace.TablePoolGetDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -808,9 +764,7 @@ func Compose(lhs *trace.Table, rhs *trace.Table, opts ...TableComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnPoolWith
-		h2 := rhs.OnPoolWith
+	if h1, h2 := lhs.OnPoolWith, rhs.OnPoolWith; h1 != nil || h2 != nil {
 		ret.OnPoolWith = func(t trace.TablePoolWithStartInfo) func(trace.TablePoolWithDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -843,9 +797,7 @@ func Compose(lhs *trace.Table, rhs *trace.Table, opts ...TableComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnPoolStateChange
-		h2 := rhs.OnPoolStateChange
+	if h1, h2 := lhs.OnPoolStateChange, rhs.OnPoolStateChange; h1 != nil || h2 != nil {
 		ret.OnPoolStateChange = func(t trace.TablePoolStateChangeInfo) {
 			if options.panicCallback != nil {
 				defer func() {
