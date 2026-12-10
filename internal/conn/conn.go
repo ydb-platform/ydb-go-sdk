@@ -200,33 +200,29 @@ func invoke(
 		return opID, issues, nil
 	}
 
+	var opStatus operation.Status
 	switch t := reply.(type) {
 	case operation.Response:
-		switch {
-		case !t.GetOperation().GetReady():
+		op := t.GetOperation()
+		if !op.GetReady() {
 			return opID, issues, xerrors.WithStackTrace(errOperationNotReady)
-
-		case t.GetOperation().GetStatus() != Ydb.StatusIds_SUCCESS:
-			return opID, issues, xerrors.WithStackTrace(
-				xerrors.Operation(
-					xerrors.FromOperation(t.GetOperation()),
-					xerrors.WithAddress(address),
-					xerrors.WithNodeID(nodeID),
-					xerrors.WithTraceID(traceID),
-				),
-			)
 		}
+		opStatus = op
 	case operation.Status:
-		if t.GetStatus() != Ydb.StatusIds_SUCCESS {
-			return opID, issues, xerrors.WithStackTrace(
-				xerrors.Operation(
-					xerrors.FromOperation(t),
-					xerrors.WithAddress(address),
-					xerrors.WithNodeID(nodeID),
-					xerrors.WithTraceID(traceID),
-				),
-			)
-		}
+		opStatus = t
+	default:
+		return opID, issues, nil
+	}
+
+	if opStatus.GetStatus() != Ydb.StatusIds_SUCCESS {
+		return opID, issues, xerrors.WithStackTrace(
+			xerrors.Operation(
+				xerrors.FromOperation(opStatus),
+				xerrors.WithAddress(address),
+				xerrors.WithNodeID(nodeID),
+				xerrors.WithTraceID(traceID),
+			),
+		)
 	}
 
 	return opID, issues, nil
