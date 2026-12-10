@@ -78,7 +78,7 @@ func (c *Conn) State() state.State {
 func (c *Conn) acquireRPCChannel(
 	ctx context.Context, operationName string, opts ...grpc.CallOption,
 ) (*grpc.ClientConn, error) {
-	cc, err := c.value.getOrCreateChannel()
+	cc, err := c.getOrCreateChannel()
 	if err == nil {
 		return cc, nil
 	}

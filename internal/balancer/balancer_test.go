@@ -279,6 +279,28 @@ func TestDiscoveryRestoresPreferredActiveNode(t *testing.T) {
 	}
 }
 
+func TestAcquireConnDoesNotWaitForDiscoveryLock(t *testing.T) {
+	ctx := t.Context()
+	cfg := config.New(config.WithBalancer(userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 1)))
+	b := newTestBalancer(t, cfg)
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, activeSetEndpoints(1), ""))
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := b.nextConn(ctx)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("connection selection blocked by the discovery lock")
+	}
+}
+
 func TestDiscoveryKeepsConnectionSelectedForRPC(t *testing.T) {
 	server := startDynamicDiscoveryServer(t, []uint32{1, 2})
 	first := endpoint.New(server.endpoint(), endpoint.WithID(1), endpoint.WithLocation("local"))
@@ -316,8 +338,6 @@ func TestDiscoveryKeepsConnectionSelectedForRPC(t *testing.T) {
 					) func(trace.DriverBalancerChooseEndpointDoneInfo) {
 						return func(info trace.DriverBalancerChooseEndpointDoneInfo) {
 							require.EqualValues(t, tt.nodeID, info.Endpoint.NodeID())
-							require.True(t, b.mu.TryLock())
-							b.mu.Unlock()
 							selected = connByNodeID(b, tt.nodeID)
 							require.NoError(t, b.applyDiscoveredEndpoints(ctx, tt.afterChoose, ""))
 							retained := connByNodeID(b, tt.nodeID)
@@ -356,6 +376,49 @@ func TestDiscoveryKeepsConnectionSelectedForRPC(t *testing.T) {
 			require.NoError(t, b.applyDiscoveredEndpoints(ctx, nil, ""))
 			require.Equal(t, state.Destroyed, selected.State())
 		})
+	}
+}
+
+func TestFirstRPCAfterLocationUpdateTracesCurrentEndpoint(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	server := startDynamicDiscoveryServer(t, []uint32{1})
+	locations := make(chan string, 1)
+	cfg := config.New(
+		config.WithBalancer(userBalancers.PreferLocations(userBalancers.RandomChoice(), "local")),
+		config.WithGrpcOptions(grpc.WithTransportCredentials(insecure.NewCredentials())),
+		config.WithTrace(trace.Driver{
+			OnConnStateChange: func(info trace.DriverConnStateChangeStartInfo) func(trace.DriverConnStateChangeDoneInfo) {
+				if info.State == state.Created {
+					select {
+					case locations <- info.Endpoint.Location():
+					default:
+					}
+				}
+
+				return nil
+			},
+		}),
+	)
+	b := newTestBalancer(t, cfg)
+
+	remote := endpoint.New(server.endpoint(), endpoint.WithID(1), endpoint.WithLocation("remote"))
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{remote}, ""))
+	require.Empty(t, activeNodeIDs(b))
+
+	local := remote.Copy(endpoint.WithLocation("local"))
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{local}, ""))
+	require.Equal(t, []uint32{1}, activeNodeIDs(b))
+
+	response, err := healthpb.NewHealthClient(b).Check(ctx, &healthpb.HealthCheckRequest{})
+	require.NoError(t, err)
+	require.Equal(t, healthpb.HealthCheckResponse_SERVING, response.GetStatus())
+	select {
+	case location := <-locations:
+		require.Equal(t, local.Location(), location)
+	case <-ctx.Done():
+		t.Fatal("connection state trace was not called")
 	}
 }
 
@@ -398,7 +461,9 @@ func TestMaxConnectionsWithNodeIDSoftLimit(t *testing.T) {
 		require.Equal(t, uint32(1), selected.Endpoint().NodeID(), "soft-limit overflow must not enter normal election")
 	}
 
+	before := b.connections().snapshot.Load()
 	b.ban(ctx, pinned, errors.New("pinned connection failed"))
+	require.Same(t, before, b.connections().snapshot.Load())
 	strictPin := endpoint.WithNodeID(ctx, 2, endpoint.WithFallback(false))
 	selected, err := b.nextConn(strictPin)
 	require.ErrorIs(t, err, ErrNoEndpoints)

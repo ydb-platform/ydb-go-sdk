@@ -244,10 +244,8 @@ func (b *Balancer) applyDiscoveredEndpoints(
 	endpoints []endpoint.Endpoint,
 	selfLocation string,
 ) error {
-	previous, next, err := b.publishDiscoveredEndpoints(endpoints, selfLocation)
+	previous, next, err := b.publishDiscoveredEndpoints(ctx, endpoints, selfLocation)
 	if err != nil {
-		b.releaseConnections(ctx, next.All())
-
 		return err
 	}
 
@@ -326,20 +324,19 @@ func (b *Balancer) traceAllow(ctx context.Context, cc *balancerConn) {
 	)(cc.State())
 }
 
-// On success the published state owns next's pool references and the caller
-// releases previous. On failure the caller releases the partial list in next.
-// Both releases run outside b.mu.
+// The published state owns the new references. The caller releases previous.
 func (b *Balancer) publishDiscoveredEndpoints(
+	ctx context.Context,
 	endpoints []endpoint.Endpoint,
 	selfLocation string,
 ) (previous, next *connectionsState, err error) {
 	priorities := b.policy.Prioritize(policy.Info{SelfLocation: selfLocation}, endpoints)
 
 	b.mu.Lock()
-	defer b.mu.Unlock()
-
 	previous = b.connections()
 	if previous == nil {
+		b.mu.Unlock()
+
 		return nil, nil, xerrors.WithStackTrace(errBalancerClosed)
 	}
 
@@ -347,12 +344,16 @@ func (b *Balancer) publishDiscoveredEndpoints(
 	for i, e := range endpoints {
 		cc, err := b.pool.Get(e)
 		if err != nil {
-			return previous, &connectionsState{discovered: acquired}, xerrors.WithStackTrace(err)
+			b.mu.Unlock()
+			b.releaseConnections(ctx, acquired)
+
+			return nil, nil, xerrors.WithStackTrace(err)
 		}
 		acquired = append(acquired, newBalancerConn(cc, priorities[i], previous.byKey(priorities[i].Key)))
 	}
 	next = b.makeConnectionsState(previous, acquired)
 	b.connectionsState.Store(next)
+	b.mu.Unlock()
 
 	return previous, next, nil
 }
@@ -599,9 +600,12 @@ func (b *Balancer) markBanned(connection *balancerConn) bool {
 	defer b.mu.Unlock()
 
 	current := b.connections()
-	active := current.byKey(connection.Endpoint().Key())
-	if active == nil || active.first != connection.first || active.banned.Swap(true) {
+	candidate := current.byKey(connection.Endpoint().Key())
+	if candidate == nil || candidate.first != connection.first || candidate.banned.Swap(true) {
 		return false
+	}
+	if b.policy.MaxConnections() > 0 && !slices.Contains(current.snapshot.Load().active, candidate) {
+		return true
 	}
 	b.refreshActiveSet(current, b.activeRanks(current))
 

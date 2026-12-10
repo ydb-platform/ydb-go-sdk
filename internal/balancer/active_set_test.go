@@ -12,15 +12,17 @@ import (
 
 func TestSelectActiveEndpointsUnlimited(t *testing.T) {
 	endpoints := activeSetEndpoints(1, 2)
-	priorities := []policy.EndpointPriority{
-		{Key: endpoints[0].Key()},
-		{Key: endpoints[1].Key(), Excluded: true},
+	connections := []*balancerConn{
+		testBalancerConn(t, endpoints[0], false),
+		testBalancerConn(t, endpoints[1], false),
 	}
+	connections[1].priority.Excluded = true
 
 	for _, limit := range []int{0, -1} {
-		selected, selectedPriorities := selectActiveEndpoints(t, nil, endpoints, priorities, limit, nil)
-		require.Equal(t, endpoints[:1], selected)
-		require.Equal(t, priorities[:1], selectedPriorities)
+		b := &Balancer{policy: policy.WithMaxConnections(policy.Policy{}, limit)}
+		snapshot := b.makeConnectionsState(nil, connections).snapshot.Load()
+		require.Equal(t, connections, snapshot.active)
+		require.Equal(t, connections[:1], snapshot.rpcCandidates)
 	}
 }
 
@@ -193,10 +195,8 @@ func selectActiveEndpoints(
 	var selected []endpoint.Endpoint
 	var selectedPriorities []policy.EndpointPriority
 	for _, cc := range current.snapshot.Load().active {
-		if !cc.priority.Excluded {
-			selected = append(selected, cc.Endpoint())
-			selectedPriorities = append(selectedPriorities, cc.priority)
-		}
+		selected = append(selected, cc.Endpoint())
+		selectedPriorities = append(selectedPriorities, cc.priority)
 	}
 
 	return selected, selectedPriorities

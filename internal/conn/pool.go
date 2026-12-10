@@ -81,7 +81,8 @@ func (v *connValue) inPool() bool {
 	return v.pool.conns[v.endpoint.Key()] == v
 }
 
-func (v *connValue) getOrCreateChannel() (*grpc.ClientConn, error) {
+func (c *Conn) getOrCreateChannel() (*grpc.ClientConn, error) {
+	v := c.value
 	if cc := v.existingChannel(); cc != nil {
 		return cc, nil
 	}
@@ -96,7 +97,7 @@ func (v *connValue) getOrCreateChannel() (*grpc.ClientConn, error) {
 		return nil, errPoolEntryReleased
 	}
 
-	cc, err := v.pool.newChannel(v.endpoint)
+	cc, err := v.pool.newChannel(c.endpoint)
 	if err != nil {
 		return nil, err
 	}

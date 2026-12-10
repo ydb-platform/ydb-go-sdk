@@ -64,6 +64,24 @@ func TestConnectionsStateByNodeID(t *testing.T) {
 	require.Equal(t, map[uint32]*balancerConn{0: connections[0], 10: connections[1]}, s.connByNodeID)
 }
 
+func TestConnectionsStatePinUsesDiscoveryOrder(t *testing.T) {
+	ctx := t.Context()
+	balancer := newTestBalancer(t, config.New())
+	a := endpoint.New("node-a:2135", endpoint.WithID(1))
+	b := endpoint.New("node-b:2135", endpoint.WithID(1))
+	pin := endpoint.WithNodeID(ctx, a.NodeID(), endpoint.WithFallback(false))
+
+	require.NoError(t, balancer.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{a, b}, ""))
+	selected, err := balancer.nextConn(pin)
+	require.NoError(t, err)
+	require.Equal(t, b.Key(), selected.Endpoint().Key())
+
+	require.NoError(t, balancer.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{b, a}, ""))
+	selected, err = balancer.nextConn(pin)
+	require.NoError(t, err)
+	require.Equal(t, a.Key(), selected.Endpoint().Key())
+}
+
 func TestConnectionsStateAcrossDiscoveryUpdates(t *testing.T) {
 	ctx := context.WithoutCancel(t.Context())
 	cfg := config.New(config.WithSecure(false))

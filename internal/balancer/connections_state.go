@@ -51,17 +51,18 @@ func (b *Balancer) makeConnectionsState(previous *connectionsState, connections 
 		intN:         rand.IntN,
 	}
 	limited := b.policy.MaxConnections() > 0
-	for _, connection := range connections {
-		key := connection.priority.Key
+	for _, discovered := range connections {
+		key := discovered.priority.Key
+		selected := discovered
 		// A limited set takes one slot per key, using its best eligible priority.
 		if old := s.connByKey[key]; old != nil && !old.priority.Excluded &&
-			(connection.priority.Excluded || limited && old.priority.Priority < connection.priority.Priority) {
-			connection = old
+			(discovered.priority.Excluded || limited && old.priority.Priority < discovered.priority.Priority) {
+			selected = old
 		}
-		s.connByKey[key] = connection
+		s.connByKey[key] = selected
 		// Several addresses can reach the same node. A pin uses the last one
 		// in discovery order and does not try another address if it is banned.
-		s.connByNodeID[key.NodeID] = connection
+		s.connByNodeID[key.NodeID] = selected
 	}
 
 	b.refreshActiveSet(s, b.discoveryRanks(previous))

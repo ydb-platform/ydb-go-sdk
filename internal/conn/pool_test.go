@@ -606,7 +606,7 @@ func (c *blockingInfoCredentials) pauseCreation(t *testing.T, conn *Conn) func()
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := conn.value.getOrCreateChannel()
+		_, err := conn.getOrCreateChannel()
 		done <- err
 	}()
 	resume := sync.OnceFunc(func() {
@@ -679,7 +679,7 @@ func getTestConn(t testing.TB, p *Pool, e endpoint.Endpoint) *Conn {
 func initTestChannel(t *testing.T, c *Conn) *grpc.ClientConn {
 	t.Helper()
 
-	cc, err := c.value.getOrCreateChannel()
+	cc, err := c.getOrCreateChannel()
 	require.NoError(t, err)
 
 	return cc
