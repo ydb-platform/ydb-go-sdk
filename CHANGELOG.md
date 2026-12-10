@@ -1,3 +1,4 @@
+## v3.159.2
 * Fixed excessive goroutine usage in large clusters by creating pooled gRPC channels on the first RPC to each endpoint. Channel configuration errors now surface on that RPC.
 
 ## v3.159.1
