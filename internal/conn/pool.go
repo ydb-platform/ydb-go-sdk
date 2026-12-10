@@ -9,9 +9,7 @@ import (
 	"sync/atomic"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/resolver"
-	"google.golang.org/grpc/status"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
@@ -35,6 +33,8 @@ type (
 		trace       *trace.Driver
 		dialOptions []grpc.DialOption
 
+		// Initialization takes connValue.mu before Pool.mu. Release Pool.mu
+		// before locking an entry in Put or RemoveRef.
 		mu     sync.Mutex
 		usages int
 		conns  map[endpoint.Key]*connValue
@@ -42,8 +42,8 @@ type (
 )
 
 var (
-	ErrClosedPool    = xerrors.Wrap(fmt.Errorf("pool closed early"))
-	errChannelClosed = status.Error(codes.Canceled, "gRPC channel is closed")
+	ErrClosedPool        = xerrors.Wrap(fmt.Errorf("pool closed early"))
+	errPoolEntryReleased = fmt.Errorf("pool entry released")
 )
 
 // Get takes a reference to the shared endpoint. The first RPC creates its
@@ -67,7 +67,7 @@ func (p *Pool) Get(e endpoint.Endpoint) (*Conn, error) {
 	return &Conn{value: value, endpoint: e, trace: p.trace, InFlight: &value.inFlight}, nil
 }
 
-func (v *connValue) current() *grpc.ClientConn {
+func (v *connValue) existingChannel() *grpc.ClientConn {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
 
@@ -81,8 +81,8 @@ func (v *connValue) inPool() bool {
 	return v.pool.conns[v.endpoint.Key()] == v
 }
 
-func (v *connValue) channel() (*grpc.ClientConn, error) {
-	if cc := v.current(); cc != nil {
+func (v *connValue) getOrCreateChannel() (*grpc.ClientConn, error) {
+	if cc := v.existingChannel(); cc != nil {
 		return cc, nil
 	}
 
@@ -93,7 +93,7 @@ func (v *connValue) channel() (*grpc.ClientConn, error) {
 		return v.cc, nil
 	}
 	if !v.inPool() {
-		return nil, errChannelClosed
+		return nil, errPoolEntryReleased
 	}
 
 	cc, err := v.pool.newChannel(v.endpoint)
@@ -136,7 +136,7 @@ func channelTarget(address string) string {
 // closes the channel.
 func (p *Pool) Put(ctx context.Context, c *Conn) {
 	if c != nil && p.drop(c) {
-		_ = p.closeChannel(ctx, c.value.current(), c.endpoint)
+		_ = p.closeChannel(ctx, c.value.existingChannel(), c.endpoint)
 	}
 }
 
@@ -183,7 +183,7 @@ func (p *Pool) RemoveRef(ctx context.Context) (finalErr error) {
 
 	var issues []error
 	for _, value := range p.release() {
-		if err := p.closeChannel(ctx, value.current(), value.endpoint); err != nil && !xerrors.IsContextError(err) {
+		if err := p.closeChannel(ctx, value.existingChannel(), value.endpoint); err != nil && !xerrors.IsContextError(err) {
 			issues = append(issues, err)
 		}
 	}

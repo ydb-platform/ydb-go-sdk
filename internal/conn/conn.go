@@ -56,7 +56,7 @@ func (c *Conn) Endpoint() endpoint.Endpoint {
 }
 
 func (c *Conn) State() state.State {
-	cc := c.value.current()
+	cc := c.value.existingChannel()
 	if cc == nil {
 		if !c.value.inPool() {
 			return state.Destroyed
@@ -75,27 +75,22 @@ func (c *Conn) State() state.State {
 	}
 }
 
-func (c *Conn) channel(ctx context.Context, operationName string, opts ...grpc.CallOption) (*grpc.ClientConn, error) {
-	cc, err := c.value.channel()
+func (c *Conn) acquireRPCChannel(
+	ctx context.Context, operationName string, opts ...grpc.CallOption,
+) (*grpc.ClientConn, error) {
+	cc, err := c.value.getOrCreateChannel()
 	if err == nil {
 		return cc, nil
 	}
-	if !xerrors.Is(err, errChannelClosed) {
+	if !xerrors.Is(err, errPoolEntryReleased) {
 		Ban(ctx, err)
-		finishBeforeRPC(opts, err)
 
-		return nil, err
+		return nil, finishBeforeRPC(ctx, opts, err)
 	}
 
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		err = status.FromContextError(ctxErr).Err()
-	}
-	finishBeforeRPC(opts, err)
-	if !UseWrapping(ctx) {
+	err = finishBeforeRPC(ctx, opts, status.Error(codes.Canceled, "gRPC channel is closed"))
+	if !UseWrapping(ctx) || xerrors.IsContextError(err) {
 		return nil, err
-	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return nil, xerrors.WithStackTrace(ctxErr)
 	}
 
 	_, traceID, traceErr := meta.TraceID(ctx)
@@ -107,12 +102,21 @@ func (c *Conn) channel(ctx context.Context, operationName string, opts ...grpc.C
 }
 
 // The call never reaches gRPC, so run its per-call callbacks here.
-func finishBeforeRPC(opts []grpc.CallOption, err error) {
+func finishBeforeRPC(ctx context.Context, opts []grpc.CallOption, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		err = status.FromContextError(ctxErr).Err()
+	}
 	for _, opt := range opts {
 		if finish, ok := opt.(grpc.OnFinishCallOption); ok {
 			finish.OnFinish(err)
 		}
 	}
+	// An OnFinish callback may itself cancel the context.
+	if ctxErr := ctx.Err(); ctxErr != nil && UseWrapping(ctx) {
+		return xerrors.WithStackTrace(ctxErr)
+	}
+
+	return err
 }
 
 func beforeSendError(err error, traceID, operationName string) error {
@@ -250,7 +254,7 @@ func (c *Conn) Invoke(
 		onDone(err, issues, opID, c.State(), md)
 	}()
 
-	cc, err := c.channel(ctx, "Invoke", opts...)
+	cc, err := c.acquireRPCChannel(ctx, "Invoke", opts...)
 	if err != nil {
 		if ctxErr := rpcContextError(ctx, err); ctxErr != nil {
 			return xerrors.WithStackTrace(ctxErr)
@@ -308,7 +312,7 @@ func (c *Conn) NewStream(
 	}
 
 	opts = append(opts, grpc.OnFinish(s.finish))
-	cc, err := c.channel(ctx, "NewStream", opts...)
+	cc, err := c.acquireRPCChannel(ctx, "NewStream", opts...)
 	if err != nil {
 		return nil, err
 	}

@@ -581,7 +581,7 @@ func TestChannelCreationErrorReplacesActiveNode(t *testing.T) {
 	require.Equal(t, []uint32{2}, activeNodeIDs(b))
 }
 
-func TestFailedDiscoveryUpdateKeepsPreviousChannels(t *testing.T) {
+func TestDiscoveryUpdateWithClosedPoolKeepsPreviousSnapshot(t *testing.T) {
 	ctx := t.Context()
 	updates := 0
 	cfg := config.New(config.WithTrace(trace.Driver{
