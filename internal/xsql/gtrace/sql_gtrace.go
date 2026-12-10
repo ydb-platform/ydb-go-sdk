@@ -39,9 +39,7 @@ func Compose(lhs *trace.DatabaseSQL, rhs *trace.DatabaseSQL, opts ...DatabaseSQL
 			opt(&options)
 		}
 	}
-	{
-		h1 := lhs.OnConnectorConnect
-		h2 := rhs.OnConnectorConnect
+	if h1, h2 := lhs.OnConnectorConnect, rhs.OnConnectorConnect; h1 != nil || h2 != nil {
 		ret.OnConnectorConnect = func(d trace.DatabaseSQLConnectorConnectStartInfo) func(trace.DatabaseSQLConnectorConnectDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -74,9 +72,7 @@ func Compose(lhs *trace.DatabaseSQL, rhs *trace.DatabaseSQL, opts ...DatabaseSQL
 			}
 		}
 	}
-	{
-		h1 := lhs.OnConnPing
-		h2 := rhs.OnConnPing
+	if h1, h2 := lhs.OnConnPing, rhs.OnConnPing; h1 != nil || h2 != nil {
 		ret.OnConnPing = func(d trace.DatabaseSQLConnPingStartInfo) func(trace.DatabaseSQLConnPingDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -109,9 +105,7 @@ func Compose(lhs *trace.DatabaseSQL, rhs *trace.DatabaseSQL, opts ...DatabaseSQL
 			}
 		}
 	}
-	{
-		h1 := lhs.OnConnPrepare
-		h2 := rhs.OnConnPrepare
+	if h1, h2 := lhs.OnConnPrepare, rhs.OnConnPrepare; h1 != nil || h2 != nil {
 		ret.OnConnPrepare = func(d trace.DatabaseSQLConnPrepareStartInfo) func(trace.DatabaseSQLConnPrepareDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -144,9 +138,7 @@ func Compose(lhs *trace.DatabaseSQL, rhs *trace.DatabaseSQL, opts ...DatabaseSQL
 			}
 		}
 	}
-	{
-		h1 := lhs.OnConnClose
-		h2 := rhs.OnConnClose
+	if h1, h2 := lhs.OnConnClose, rhs.OnConnClose; h1 != nil || h2 != nil {
 		ret.OnConnClose = func(d trace.DatabaseSQLConnCloseStartInfo) func(trace.DatabaseSQLConnCloseDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -179,9 +171,7 @@ func Compose(lhs *trace.DatabaseSQL, rhs *trace.DatabaseSQL, opts ...DatabaseSQL
 			}
 		}
 	}
-	{
-		h1 := lhs.OnConnBegin
-		h2 := rhs.OnConnBegin
+	if h1, h2 := lhs.OnConnBegin, rhs.OnConnBegin; h1 != nil || h2 != nil {
 		ret.OnConnBegin = func(d trace.DatabaseSQLConnBeginStartInfo) func(trace.DatabaseSQLConnBeginDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -214,9 +204,7 @@ func Compose(lhs *trace.DatabaseSQL, rhs *trace.DatabaseSQL, opts ...DatabaseSQL
 			}
 		}
 	}
-	{
-		h1 := lhs.OnConnBeginTx
-		h2 := rhs.OnConnBeginTx
+	if h1, h2 := lhs.OnConnBeginTx, rhs.OnConnBeginTx; h1 != nil || h2 != nil {
 		ret.OnConnBeginTx = func(d trace.DatabaseSQLConnBeginTxStartInfo) func(trace.DatabaseSQLConnBeginTxDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -249,9 +237,7 @@ func Compose(lhs *trace.DatabaseSQL, rhs *trace.DatabaseSQL, opts ...DatabaseSQL
 			}
 		}
 	}
-	{
-		h1 := lhs.OnConnCheckNamedValue
-		h2 := rhs.OnConnCheckNamedValue
+	if h1, h2 := lhs.OnConnCheckNamedValue, rhs.OnConnCheckNamedValue; h1 != nil || h2 != nil {
 		ret.OnConnCheckNamedValue = func(d trace.DatabaseSQLConnCheckNamedValueStartInfo) func(trace.DatabaseSQLConnCheckNamedValueDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -284,9 +270,7 @@ func Compose(lhs *trace.DatabaseSQL, rhs *trace.DatabaseSQL, opts ...DatabaseSQL
 			}
 		}
 	}
-	{
-		h1 := lhs.OnConnQuery
-		h2 := rhs.OnConnQuery
+	if h1, h2 := lhs.OnConnQuery, rhs.OnConnQuery; h1 != nil || h2 != nil {
 		ret.OnConnQuery = func(d trace.DatabaseSQLConnQueryStartInfo) func(trace.DatabaseSQLConnQueryDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -319,9 +303,7 @@ func Compose(lhs *trace.DatabaseSQL, rhs *trace.DatabaseSQL, opts ...DatabaseSQL
 			}
 		}
 	}
-	{
-		h1 := lhs.OnConnExec
-		h2 := rhs.OnConnExec
+	if h1, h2 := lhs.OnConnExec, rhs.OnConnExec; h1 != nil || h2 != nil {
 		ret.OnConnExec = func(d trace.DatabaseSQLConnExecStartInfo) func(trace.DatabaseSQLConnExecDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -354,9 +336,7 @@ func Compose(lhs *trace.DatabaseSQL, rhs *trace.DatabaseSQL, opts ...DatabaseSQL
 			}
 		}
 	}
-	{
-		h1 := lhs.OnConnIsTableExists
-		h2 := rhs.OnConnIsTableExists
+	if h1, h2 := lhs.OnConnIsTableExists, rhs.OnConnIsTableExists; h1 != nil || h2 != nil {
 		ret.OnConnIsTableExists = func(d trace.DatabaseSQLConnIsTableExistsStartInfo) func(trace.DatabaseSQLConnIsTableExistsDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -389,9 +369,7 @@ func Compose(lhs *trace.DatabaseSQL, rhs *trace.DatabaseSQL, opts ...DatabaseSQL
 			}
 		}
 	}
-	{
-		h1 := lhs.OnConnIsColumnExists
-		h2 := rhs.OnConnIsColumnExists
+	if h1, h2 := lhs.OnConnIsColumnExists, rhs.OnConnIsColumnExists; h1 != nil || h2 != nil {
 		ret.OnConnIsColumnExists = func(info trace.DatabaseSQLConnIsColumnExistsStartInfo) func(trace.DatabaseSQLConnIsColumnExistsDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -424,9 +402,7 @@ func Compose(lhs *trace.DatabaseSQL, rhs *trace.DatabaseSQL, opts ...DatabaseSQL
 			}
 		}
 	}
-	{
-		h1 := lhs.OnConnGetIndexColumns
-		h2 := rhs.OnConnGetIndexColumns
+	if h1, h2 := lhs.OnConnGetIndexColumns, rhs.OnConnGetIndexColumns; h1 != nil || h2 != nil {
 		ret.OnConnGetIndexColumns = func(info trace.DatabaseSQLConnGetIndexColumnsStartInfo) func(trace.DatabaseSQLConnGetIndexColumnsDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -459,9 +435,7 @@ func Compose(lhs *trace.DatabaseSQL, rhs *trace.DatabaseSQL, opts ...DatabaseSQL
 			}
 		}
 	}
-	{
-		h1 := lhs.OnTxQuery
-		h2 := rhs.OnTxQuery
+	if h1, h2 := lhs.OnTxQuery, rhs.OnTxQuery; h1 != nil || h2 != nil {
 		ret.OnTxQuery = func(d trace.DatabaseSQLTxQueryStartInfo) func(trace.DatabaseSQLTxQueryDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -494,9 +468,7 @@ func Compose(lhs *trace.DatabaseSQL, rhs *trace.DatabaseSQL, opts ...DatabaseSQL
 			}
 		}
 	}
-	{
-		h1 := lhs.OnTxExec
-		h2 := rhs.OnTxExec
+	if h1, h2 := lhs.OnTxExec, rhs.OnTxExec; h1 != nil || h2 != nil {
 		ret.OnTxExec = func(d trace.DatabaseSQLTxExecStartInfo) func(trace.DatabaseSQLTxExecDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -529,9 +501,7 @@ func Compose(lhs *trace.DatabaseSQL, rhs *trace.DatabaseSQL, opts ...DatabaseSQL
 			}
 		}
 	}
-	{
-		h1 := lhs.OnTxPrepare
-		h2 := rhs.OnTxPrepare
+	if h1, h2 := lhs.OnTxPrepare, rhs.OnTxPrepare; h1 != nil || h2 != nil {
 		ret.OnTxPrepare = func(d trace.DatabaseSQLTxPrepareStartInfo) func(trace.DatabaseSQLTxPrepareDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -564,9 +534,7 @@ func Compose(lhs *trace.DatabaseSQL, rhs *trace.DatabaseSQL, opts ...DatabaseSQL
 			}
 		}
 	}
-	{
-		h1 := lhs.OnTxCommit
-		h2 := rhs.OnTxCommit
+	if h1, h2 := lhs.OnTxCommit, rhs.OnTxCommit; h1 != nil || h2 != nil {
 		ret.OnTxCommit = func(d trace.DatabaseSQLTxCommitStartInfo) func(trace.DatabaseSQLTxCommitDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -599,9 +567,7 @@ func Compose(lhs *trace.DatabaseSQL, rhs *trace.DatabaseSQL, opts ...DatabaseSQL
 			}
 		}
 	}
-	{
-		h1 := lhs.OnTxRollback
-		h2 := rhs.OnTxRollback
+	if h1, h2 := lhs.OnTxRollback, rhs.OnTxRollback; h1 != nil || h2 != nil {
 		ret.OnTxRollback = func(d trace.DatabaseSQLTxRollbackStartInfo) func(trace.DatabaseSQLTxRollbackDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -634,9 +600,7 @@ func Compose(lhs *trace.DatabaseSQL, rhs *trace.DatabaseSQL, opts ...DatabaseSQL
 			}
 		}
 	}
-	{
-		h1 := lhs.OnStmtQuery
-		h2 := rhs.OnStmtQuery
+	if h1, h2 := lhs.OnStmtQuery, rhs.OnStmtQuery; h1 != nil || h2 != nil {
 		ret.OnStmtQuery = func(d trace.DatabaseSQLStmtQueryStartInfo) func(trace.DatabaseSQLStmtQueryDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -669,9 +633,7 @@ func Compose(lhs *trace.DatabaseSQL, rhs *trace.DatabaseSQL, opts ...DatabaseSQL
 			}
 		}
 	}
-	{
-		h1 := lhs.OnStmtExec
-		h2 := rhs.OnStmtExec
+	if h1, h2 := lhs.OnStmtExec, rhs.OnStmtExec; h1 != nil || h2 != nil {
 		ret.OnStmtExec = func(d trace.DatabaseSQLStmtExecStartInfo) func(trace.DatabaseSQLStmtExecDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -704,9 +666,7 @@ func Compose(lhs *trace.DatabaseSQL, rhs *trace.DatabaseSQL, opts ...DatabaseSQL
 			}
 		}
 	}
-	{
-		h1 := lhs.OnStmtClose
-		h2 := rhs.OnStmtClose
+	if h1, h2 := lhs.OnStmtClose, rhs.OnStmtClose; h1 != nil || h2 != nil {
 		ret.OnStmtClose = func(d trace.DatabaseSQLStmtCloseStartInfo) func(trace.DatabaseSQLStmtCloseDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -739,9 +699,7 @@ func Compose(lhs *trace.DatabaseSQL, rhs *trace.DatabaseSQL, opts ...DatabaseSQL
 			}
 		}
 	}
-	{
-		h1 := lhs.OnDoTx
-		h2 := rhs.OnDoTx
+	if h1, h2 := lhs.OnDoTx, rhs.OnDoTx; h1 != nil || h2 != nil {
 		ret.OnDoTx = func(d trace.DatabaseSQLDoTxStartInfo) func(trace.DatabaseSQLDoTxIntermediateInfo) func(trace.DatabaseSQLDoTxDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
