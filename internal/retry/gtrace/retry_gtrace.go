@@ -39,9 +39,7 @@ func Compose(lhs *trace.Retry, rhs *trace.Retry, opts ...RetryComposeOption) *tr
 			opt(&options)
 		}
 	}
-	{
-		h1 := lhs.OnRetry
-		h2 := rhs.OnRetry
+	if h1, h2 := lhs.OnRetry, rhs.OnRetry; h1 != nil || h2 != nil {
 		ret.OnRetry = func(r trace.RetryLoopStartInfo) func(trace.RetryLoopDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -74,9 +72,7 @@ func Compose(lhs *trace.Retry, rhs *trace.Retry, opts ...RetryComposeOption) *tr
 			}
 		}
 	}
-	{
-		h1 := lhs.OnRetryAttempt
-		h2 := rhs.OnRetryAttempt
+	if h1, h2 := lhs.OnRetryAttempt, rhs.OnRetryAttempt; h1 != nil || h2 != nil {
 		ret.OnRetryAttempt = func(r trace.RetryAttemptStartInfo) func(trace.RetryAttemptDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {

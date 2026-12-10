@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/balancers"
+	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
 func TestWithBalancer(t *testing.T) {
@@ -15,6 +16,15 @@ func TestWithBalancer(t *testing.T) {
 	cfg := New(WithBalancer(balancer))
 
 	require.Equal(t, balancer.String(), cfg.Balancer().String())
+}
+
+func TestWithTracePreservesUnsetHooks(t *testing.T) {
+	cfg := New(WithTrace(trace.Driver{
+		OnConnInvoke: func(trace.DriverConnInvokeStartInfo) func(trace.DriverConnInvokeDoneInfo) { return nil },
+	}))
+	require.NotNil(t, cfg.Trace().OnConnInvoke)
+	require.Nil(t, cfg.Trace().OnBalancerUpdate)
+	require.Nil(t, cfg.Trace().OnConnAllow)
 }
 
 func TestWithCertificateAfterWithTLSConfig(t *testing.T) {
