@@ -80,21 +80,18 @@ func (c *Conn) channel(ctx context.Context, operationName string, opts ...grpc.C
 	if err == nil {
 		return cc, nil
 	}
-	closed := xerrors.Is(err, errChannelClosed)
-	if !closed {
+	if !xerrors.Is(err, errChannelClosed) {
 		Ban(ctx, err)
-	} else if ctxErr := ctx.Err(); ctxErr != nil {
+		finishBeforeRPC(opts, err)
+
+		return nil, err
+	}
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
 		err = status.FromContextError(ctxErr).Err()
 	}
-
-	// The call never reaches gRPC, so run its per-call callbacks here.
-	for _, opt := range opts {
-		if finish, ok := opt.(grpc.OnFinishCallOption); ok {
-			finish.OnFinish(err)
-		}
-	}
-
-	if !closed || !UseWrapping(ctx) {
+	finishBeforeRPC(opts, err)
+	if !UseWrapping(ctx) {
 		return nil, err
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
@@ -107,6 +104,15 @@ func (c *Conn) channel(ctx context.Context, operationName string, opts ...grpc.C
 	}
 
 	return nil, beforeSendError(err, traceID, operationName)
+}
+
+// The call never reaches gRPC, so run its per-call callbacks here.
+func finishBeforeRPC(opts []grpc.CallOption, err error) {
+	for _, opt := range opts {
+		if finish, ok := opt.(grpc.OnFinishCallOption); ok {
+			finish.OnFinish(err)
+		}
+	}
 }
 
 func beforeSendError(err error, traceID, operationName string) error {
@@ -165,7 +171,7 @@ func invoke(
 		return opID, issues, xerrors.WithStackTrace(err)
 	}
 
-	ctx, sentMark := markContext(meta.WithTraceID(ctx, traceID))
+	ctx, sentMark := markContext(ctx)
 
 	err = cc.Invoke(ctx, method, req, reply, opts...)
 	if err != nil {
@@ -277,24 +283,30 @@ func (c *Conn) NewStream(
 	method string,
 	opts ...grpc.CallOption,
 ) (_ grpc.ClientStream, finalErr error) {
-	onDone := gtrace.DriverOnConnNewStream(
-		c.trace, &ctx,
-		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*Conn).NewStream"),
-		c.Endpoint(), trace.Method(method),
+	var (
+		onDone = gtrace.DriverOnConnNewStream(
+			c.trace, &ctx,
+			stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*Conn).NewStream"),
+			c.Endpoint(), trace.Method(method),
+		)
+		useWrapping = UseWrapping(ctx)
 	)
-	defer func() { onDone(finalErr, c.State()) }()
+
+	defer func() {
+		onDone(finalErr, c.State())
+	}()
 
 	ctx, traceID, err := meta.TraceID(ctx)
 	if err != nil {
 		return nil, xerrors.WithStackTrace(err)
 	}
 
-	ctx, sentMark := markContext(meta.WithTraceID(ctx, traceID))
+	ctx, sentMark := markContext(ctx)
 
 	s := &grpcClientStream{
 		parentConn: c,
 		requestCtx: ctx,
-		wrapping:   UseWrapping(ctx),
+		wrapping:   useWrapping,
 		traceID:    traceID,
 		sentMark:   sentMark,
 	}
@@ -307,7 +319,7 @@ func (c *Conn) NewStream(
 
 	s.stream, err = cc.NewStream(ctx, desc, method, opts...)
 	if err != nil {
-		if !s.wrapping {
+		if !useWrapping {
 			return nil, err
 		}
 

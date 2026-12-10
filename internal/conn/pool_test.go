@@ -231,31 +231,13 @@ func TestPool_CanceledRPCDuringOtherChannelCreation(t *testing.T) {
 	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
 	defer stop()
 
-	creds := &blockingInfoCredentials{
-		TransportCredentials: insecure.NewCredentials(),
-		started:              make(chan struct{}),
-		resume:               make(chan struct{}),
-	}
+	creds := newBlockingInfoCredentials()
 	pool := newTestPool(t, &mockConfig{grpcDialOpts: []grpc.DialOption{
 		grpc.WithTransportCredentials(creds),
 	}})
 	first := getTestConn(t, pool, endpoint.New("first:2135"))
 	second := healthpb.NewHealthClient(getTestConn(t, pool, endpoint.New("second:2135")))
-	firstDone := make(chan error, 1)
-	go func() {
-		_, err := first.value.channel()
-		firstDone <- err
-	}()
-	defer func() {
-		close(creds.resume)
-		require.NoError(t, <-firstDone)
-	}()
-
-	select {
-	case <-creds.started:
-	case <-ctx.Done():
-		t.Fatal("first channel creation did not start")
-	}
+	creds.pauseCreation(t, first)
 
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
@@ -502,25 +484,32 @@ func TestPool_ConcurrentGetPut(t *testing.T) {
 }
 
 func TestPool_ConcurrentFirstUseAndPut(t *testing.T) {
-	pool := newTestPool(t, &mockConfig{})
-	e := endpoint.New("node:2135")
-	ctx := t.Context()
-	for range 64 {
-		c := getTestConn(t, pool, e)
-		putDone := make(chan struct{})
-		go func() {
-			pool.Put(ctx, c)
-			close(putDone)
-		}()
-		cc, err := c.value.channel()
-		<-putDone
-		if err != nil {
-			require.Equal(t, codes.Canceled, status.Code(err))
-		} else {
-			require.Equal(t, connectivity.Shutdown, cc.GetState())
-		}
-		require.Equal(t, state.Destroyed, c.State())
-	}
+	creds := newBlockingInfoCredentials()
+	var closes atomic.Int32
+	pool := newTestPool(t, &mockConfig{
+		grpcDialOpts: []grpc.DialOption{grpc.WithTransportCredentials(creds)},
+		driverTrace: &trace.Driver{
+			OnConnClose: func(trace.DriverConnCloseStartInfo) func(trace.DriverConnCloseDoneInfo) {
+				closes.Add(1)
+
+				return nil
+			},
+		},
+	})
+	c := getTestConn(t, pool, endpoint.New("node:2135"))
+	resume := creds.pauseCreation(t, c)
+
+	putDone := make(chan struct{})
+	go func() {
+		defer close(putDone)
+		pool.Put(t.Context(), c)
+	}()
+	require.Eventually(t, func() bool { return !c.value.inPool() }, time.Second, time.Millisecond)
+	resume()
+	<-putDone
+
+	require.Equal(t, connectivity.Shutdown, c.value.current().GetState())
+	require.EqualValues(t, 1, closes.Load())
 }
 
 func TestPool_RemoveRef(t *testing.T) {
@@ -599,6 +588,37 @@ type blockingInfoCredentials struct {
 	called  atomic.Bool
 	started chan struct{}
 	resume  chan struct{}
+}
+
+func newBlockingInfoCredentials() *blockingInfoCredentials {
+	return &blockingInfoCredentials{
+		TransportCredentials: insecure.NewCredentials(),
+		started:              make(chan struct{}),
+		resume:               make(chan struct{}),
+	}
+}
+
+func (c *blockingInfoCredentials) pauseCreation(t *testing.T, conn *Conn) func() {
+	t.Helper()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := conn.value.channel()
+		done <- err
+	}()
+	resume := sync.OnceFunc(func() {
+		close(c.resume)
+		require.NoError(t, <-done)
+	})
+	t.Cleanup(resume)
+
+	select {
+	case <-c.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("channel creation did not start")
+	}
+
+	return resume
 }
 
 func (c *blockingInfoCredentials) Info() credentials.ProtocolInfo {

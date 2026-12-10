@@ -590,6 +590,7 @@ func BenchmarkConnInvoke(b *testing.B) {
 			) error {
 				return nil
 			}))
+			require.NoError(b, c.Invoke(ctx, "/test", nil, nil))
 			b.ReportAllocs()
 			b.ResetTimer()
 			if parallel {

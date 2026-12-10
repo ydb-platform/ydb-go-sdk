@@ -65,7 +65,7 @@ Route service RPCs through the balancer. Discovery uses the bootstrap paths desc
 - `Pool.Get` takes a reference and returns a fresh immutable `*conn.Conn` with the shared pool entry, discovery metadata and trace hooks. It handles SDK error conversion and RPC tracing.
 - `grpc.NewClient` creates the channel without network I/O. The first RPC starts dialing. gRPC handles reconnects and releases idle transports. A positive `WithConnectionTTL` overrides the default 30-minute idle timeout. Active streams prevent idle shutdown even between messages.
 - The first RPC checks that the entry is still in the pool and creates the channel under the entry’s write lock. Other endpoints can initialize independently. Later RPCs read the shared channel under the entry’s read lock. Unused endpoints start no gRPC goroutines.
-- Keep custom `TransportCredentials.Info()` fast. `grpc.NewClient` runs synchronously without a context. RPCs and `State()` on the same entry wait for initialization, so an RPC can return after its deadline.
+- Keep custom `TransportCredentials.Info()` fast. `grpc.NewClient` runs synchronously without a context. RPCs and `State()` on the same entry wait for initialization, so an RPC can return after its deadline. Discovery publishes the snapshot before releasing old entries. A slow constructor can delay subsequent releases and the next discovery attempt.
 - The DSN scheme controls transport security. Background discovery resolves `ydb:///host:port` through the SDK's DNS wrapper. Pooled endpoints normally use `host:port`. The SDK leaves transient DNS retries to gRPC. It does not probe channel-local resolvers for opaque targets or replace shared channels on resolver startup errors. See `config.WithGrpcOptions` for custom resolver limitations.
 - `Pool.Put` decrements the reference count under the same mutex that protects the map. The last release removes the entry under lock and closes the channel after unlocking. Closing interrupts outstanding RPCs.
 
@@ -100,7 +100,7 @@ Query additionally has **implicit** session pool for server-side session managem
 The balancer uses a separate bootstrap channel for initial and background `ListEndpoints` calls.
 It applies the policy to fresh metadata, acquires pool references, publishes the new snapshot, then releases the previous references.
 If channel creation fails, the RPC returns the error and the balancer applies its usual endpoint ban policy.
-A discovery refresh or local long-poll deadline can make the same endpoint eligible again. Correct malformed addresses at the discovery source. The SDK keeps no permanent list of failed targets.
+A discovery refresh or local long-poll deadline can make the same endpoint eligible again. Correct malformed addresses at the discovery source. The SDK keeps no permanent list of failed targets. With a soft node preference, fallback applies during selection. A subsequent channel construction failure ends that RPC.
 Discovery determines membership even if every replacement later fails channel creation. The SDK does not retain the old snapshot to validate replacements. Creating a channel would start gRPC goroutines without proving reachability.
 Removed nodes leave routing on the first successful update, without quarantine.
 Removing a node can interrupt an RPC that already selected it.
