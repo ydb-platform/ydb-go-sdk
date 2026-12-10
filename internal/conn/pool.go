@@ -21,7 +21,10 @@ import (
 
 type (
 	connValue struct {
-		cc       *grpc.ClientConn
+		pool *Pool
+		mu   sync.RWMutex
+		cc   *grpc.ClientConn
+
 		endpoint endpoint.Endpoint
 		useCount int
 		inFlight atomic.Int64
@@ -30,21 +33,21 @@ type (
 		trace       *trace.Driver
 		dialOptions []grpc.DialOption
 
+		// Initialization takes connValue.mu before Pool.mu. Release Pool.mu
+		// before locking an entry in Put or RemoveRef.
 		mu     sync.Mutex
 		usages int
 		conns  map[endpoint.Key]*connValue
 	}
 )
 
-var ErrClosedPool = xerrors.Wrap(fmt.Errorf("pool closed early"))
+var (
+	ErrClosedPool        = xerrors.Wrap(fmt.Errorf("pool closed early"))
+	errPoolEntryReleased = fmt.Errorf("pool entry released")
+)
 
-// Get returns a wrapper for the endpoint snapshot and takes a reference to its
-// gRPC channel. The channel connects on the first Invoke or NewStream. Call
-// [Pool.Put] when the wrapper is no longer needed.
-//
-// Creating the channel here starts gRPC goroutines before the first RPC.
-// This lets discovery reject invalid configurations and avoids coordinating
-// first use with channel shutdown.
+// Get takes a reference to the shared endpoint. The first RPC creates its
+// gRPC channel. Call [Pool.Put] when the wrapper is no longer needed.
 func (p *Pool) Get(e endpoint.Endpoint) (*Conn, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -56,17 +59,50 @@ func (p *Pool) Get(e endpoint.Endpoint) (*Conn, error) {
 	key := e.Key()
 	value, ok := p.conns[key]
 	if !ok {
-		cc, err := p.newChannel(e)
-		if err != nil {
-			return nil, err
-		}
-
-		value = &connValue{cc: cc, endpoint: e}
+		value = &connValue{pool: p, endpoint: e}
 		p.conns[key] = value
 	}
 	value.useCount++
 
-	return &Conn{cc: value.cc, endpoint: e, trace: p.trace, InFlight: &value.inFlight}, nil
+	return &Conn{value: value, endpoint: e, trace: p.trace, InFlight: &value.inFlight}, nil
+}
+
+func (v *connValue) existingChannel() *grpc.ClientConn {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+
+	return v.cc
+}
+
+func (v *connValue) inPool() bool {
+	v.pool.mu.Lock()
+	defer v.pool.mu.Unlock()
+
+	return v.pool.conns[v.endpoint.Key()] == v
+}
+
+func (v *connValue) getOrCreateChannel() (*grpc.ClientConn, error) {
+	if cc := v.existingChannel(); cc != nil {
+		return cc, nil
+	}
+
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	if v.cc != nil {
+		return v.cc, nil
+	}
+	if !v.inPool() {
+		return nil, errPoolEntryReleased
+	}
+
+	cc, err := v.pool.newChannel(v.endpoint)
+	if err != nil {
+		return nil, err
+	}
+	v.cc = cc
+
+	return cc, nil
 }
 
 func (p *Pool) newChannel(e endpoint.Endpoint) (*grpc.ClientConn, error) {
@@ -100,7 +136,7 @@ func channelTarget(address string) string {
 // closes the channel.
 func (p *Pool) Put(ctx context.Context, c *Conn) {
 	if c != nil && p.drop(c) {
-		_ = p.closeChannel(ctx, c.cc, c.endpoint)
+		_ = p.closeChannel(ctx, c.value.existingChannel(), c.endpoint)
 	}
 }
 
@@ -110,7 +146,7 @@ func (p *Pool) drop(c *Conn) bool {
 
 	key := c.endpoint.Key()
 	value, ok := p.conns[key]
-	if !ok || value.cc != c.cc {
+	if !ok || value != c.value {
 		return false
 	}
 
@@ -147,7 +183,7 @@ func (p *Pool) RemoveRef(ctx context.Context) (finalErr error) {
 
 	var issues []error
 	for _, value := range p.release() {
-		if err := p.closeChannel(ctx, value.cc, value.endpoint); err != nil && !xerrors.IsContextError(err) {
+		if err := p.closeChannel(ctx, value.existingChannel(), value.endpoint); err != nil && !xerrors.IsContextError(err) {
 			issues = append(issues, err)
 		}
 	}
@@ -179,6 +215,10 @@ func (p *Pool) release() map[endpoint.Key]*connValue {
 }
 
 func (p *Pool) closeChannel(ctx context.Context, cc *grpc.ClientConn, e endpoint.Endpoint) (err error) {
+	if cc == nil {
+		return nil
+	}
+
 	onDone := gtrace.DriverOnConnClose(
 		p.trace, &ctx,
 		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*Pool).closeChannel"),

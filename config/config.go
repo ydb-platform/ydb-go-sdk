@@ -330,6 +330,10 @@ func WithTLSSInsecureSkipVerify() Option {
 // Handle transient failures inside the resolver. If Build returns an error,
 // subsequent RPCs on the pooled channel may keep failing until it goes idle.
 //
+// If channel creation fails or the pool releases an unused entry before its
+// first RPC, the call ends before gRPC runs interceptors or channel-default
+// OnFinish callbacks. The SDK still runs per-call OnFinish callbacks.
+//
 // Closing a pooled channel cancels its gRPC streams. Stream interceptors must
 // arrange cancellation for work that waits before calling the streamer or
 // runs on a different channel.

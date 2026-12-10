@@ -2,11 +2,9 @@ package balancer
 
 import (
 	"cmp"
-	"errors"
 	"slices"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer/policy"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xrand"
 )
@@ -34,7 +32,6 @@ func (b *Balancer) acquireDiscoveredConnections(
 	connections := make([]*balancerConn, 0, capacity)
 	seen := make(map[endpoint.Key]bool)
 	var activeCount int
-	var activeErr error
 	for _, candidate := range candidates {
 		priority := candidate.priority
 		if limit > 0 && seen[priority.Key] {
@@ -49,14 +46,7 @@ func (b *Balancer) acquireDiscoveredConnections(
 
 		cc, err := b.pool.Get(candidate.endpoint)
 		if err != nil {
-			if errors.Is(err, conn.ErrClosedPool) {
-				return connections, err
-			}
-			if !priority.Excluded && activeErr == nil {
-				activeErr = err
-			}
-
-			continue
+			return connections, err
 		}
 		if limit > 0 {
 			seen[priority.Key] = true
@@ -65,9 +55,6 @@ func (b *Balancer) acquireDiscoveredConnections(
 		if !priority.Excluded {
 			activeCount++
 		}
-	}
-	if activeCount == 0 && activeErr != nil {
-		return connections, activeErr
 	}
 
 	return connections, nil

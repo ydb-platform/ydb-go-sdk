@@ -30,7 +30,7 @@ type Conn struct {
 	// InFlight counts RPC reservations across all balancers sharing this channel.
 	InFlight *atomic.Int64
 
-	cc       *grpc.ClientConn
+	value    *connValue
 	endpoint endpoint.Endpoint
 	trace    *trace.Driver
 }
@@ -56,7 +56,16 @@ func (c *Conn) Endpoint() endpoint.Endpoint {
 }
 
 func (c *Conn) State() state.State {
-	switch c.cc.GetState() {
+	cc := c.value.existingChannel()
+	if cc == nil {
+		if !c.value.inPool() {
+			return state.Destroyed
+		}
+
+		return state.Offline
+	}
+
+	switch cc.GetState() {
 	case connectivity.Ready:
 		return state.Online
 	case connectivity.Shutdown:
@@ -64,6 +73,57 @@ func (c *Conn) State() state.State {
 	default:
 		return state.Offline
 	}
+}
+
+func (c *Conn) acquireRPCChannel(
+	ctx context.Context, operationName string, opts ...grpc.CallOption,
+) (*grpc.ClientConn, error) {
+	cc, err := c.value.getOrCreateChannel()
+	if err == nil {
+		return cc, nil
+	}
+	if !xerrors.Is(err, errPoolEntryReleased) {
+		Ban(ctx, err)
+
+		return nil, finishBeforeRPC(ctx, opts, err)
+	}
+
+	err = finishBeforeRPC(ctx, opts, status.Error(codes.Canceled, "gRPC channel is closed"))
+	if !UseWrapping(ctx) || xerrors.IsContextError(err) {
+		return nil, err
+	}
+
+	_, traceID, traceErr := meta.TraceID(ctx)
+	if traceErr != nil {
+		return nil, xerrors.WithStackTrace(traceErr)
+	}
+
+	return nil, beforeSendError(err, traceID, operationName)
+}
+
+// The call never reaches gRPC, so run its per-call callbacks here.
+func finishBeforeRPC(ctx context.Context, opts []grpc.CallOption, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		err = status.FromContextError(ctxErr).Err()
+	}
+	for _, opt := range opts {
+		if finish, ok := opt.(grpc.OnFinishCallOption); ok {
+			finish.OnFinish(err)
+		}
+	}
+	// An OnFinish callback may itself cancel the context.
+	if ctxErr := ctx.Err(); ctxErr != nil && UseWrapping(ctx) {
+		return xerrors.WithStackTrace(ctxErr)
+	}
+
+	return err
+}
+
+func beforeSendError(err error, traceID, operationName string) error {
+	return xerrors.WithStackTrace(xerrors.Retryable(
+		xerrors.Transport(err, xerrors.WithTraceID(traceID)),
+		xerrors.WithName(operationName),
+	))
 }
 
 func replyWrapper(reply any) (opID string, issues []trace.Issue) {
@@ -115,7 +175,7 @@ func invoke(
 		return opID, issues, xerrors.WithStackTrace(err)
 	}
 
-	ctx, sentMark := markContext(meta.WithTraceID(ctx, traceID))
+	ctx, sentMark := markContext(ctx)
 
 	err = cc.Invoke(ctx, method, req, reply, opts...)
 	if err != nil {
@@ -128,12 +188,7 @@ func invoke(
 		}
 
 		if sentMark.canRetry() {
-			return opID, issues, xerrors.WithStackTrace(xerrors.Retryable(
-				xerrors.Transport(err,
-					xerrors.WithTraceID(traceID),
-				),
-				xerrors.WithName("Invoke"),
-			))
+			return opID, issues, beforeSendError(err, traceID, "Invoke")
 		}
 
 		return opID, issues, xerrors.WithStackTrace(xerrors.Transport(err,
@@ -199,12 +254,21 @@ func (c *Conn) Invoke(
 		onDone(err, issues, opID, c.State(), md)
 	}()
 
+	cc, err := c.acquireRPCChannel(ctx, "Invoke", opts...)
+	if err != nil {
+		if ctxErr := rpcContextError(ctx, err); ctxErr != nil {
+			return xerrors.WithStackTrace(ctxErr)
+		}
+
+		return err
+	}
+
 	opID, issues, err = invoke(
 		ctx,
 		method,
 		req,
 		res,
-		c.cc,
+		cc,
 		c.Address(),
 		c.NodeID(),
 		append(opts, grpc.Trailer(&md))...,
@@ -237,7 +301,7 @@ func (c *Conn) NewStream(
 		return nil, xerrors.WithStackTrace(err)
 	}
 
-	ctx, sentMark := markContext(meta.WithTraceID(ctx, traceID))
+	ctx, sentMark := markContext(ctx)
 
 	s := &grpcClientStream{
 		parentConn: c,
@@ -247,7 +311,13 @@ func (c *Conn) NewStream(
 		sentMark:   sentMark,
 	}
 
-	s.stream, err = c.cc.NewStream(ctx, desc, method, append(opts, grpc.OnFinish(s.finish))...)
+	opts = append(opts, grpc.OnFinish(s.finish))
+	cc, err := c.acquireRPCChannel(ctx, "NewStream", opts...)
+	if err != nil {
+		return nil, err
+	}
+
+	s.stream, err = cc.NewStream(ctx, desc, method, opts...)
 	if err != nil {
 		if !useWrapping {
 			return nil, err
@@ -258,12 +328,7 @@ func (c *Conn) NewStream(
 		}
 
 		if sentMark.canRetry() {
-			return nil, xerrors.WithStackTrace(xerrors.Retryable(
-				xerrors.Transport(err,
-					xerrors.WithTraceID(traceID),
-				),
-				xerrors.WithName("NewStream"),
-			))
+			return nil, beforeSendError(err, traceID, "NewStream")
 		}
 
 		return nil, xerrors.WithStackTrace(xerrors.Transport(err,
