@@ -171,13 +171,8 @@ func TestApplyDiscoveredEndpointsMaxConnections(t *testing.T) {
 	ctx := t.Context()
 	balancerPolicy := userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 2)
 	cfg := config.New(config.WithBalancer(balancerPolicy))
-	pool := conn.NewPool(ctx, cfg)
-	b := newBalancer(cfg, pool)
+	b := newTestBalancer(t, cfg)
 	b.random = noShuffleRand{}
-	t.Cleanup(func() {
-		require.NoError(t, b.Close(ctx))
-		require.NoError(t, pool.RemoveRef(ctx))
-	})
 
 	endpoints := []endpoint.Endpoint{
 		endpoint.New("node-1", endpoint.WithID(1)),
@@ -207,12 +202,8 @@ func TestBanReplacesActiveNode(t *testing.T) {
 	ctx := t.Context()
 	nearest := userBalancers.PreferNearestDC(userBalancers.RandomChoice())
 	cfg := config.New(config.WithBalancer(userBalancers.WithMaxConnections(nearest, 1)))
-	b := newBalancer(cfg, conn.NewPool(ctx, cfg))
+	b := newTestBalancer(t, cfg)
 	b.random = noShuffleRand{}
-	t.Cleanup(func() {
-		require.NoError(t, b.Close(ctx))
-		require.NoError(t, b.pool.RemoveRef(ctx))
-	})
 	endpoints := activeSetEndpoints(1, 2, 3, 4)
 	endpoints[3] = endpoints[3].Copy(endpoint.WithLocation("remote"))
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, endpoints[0].Location()))
@@ -254,12 +245,8 @@ func TestDiscoveryRestoresPreferredActiveNode(t *testing.T) {
 				userBalancers.PreferLocationsWithFallback(userBalancers.RandomChoice(), "local"), 1,
 			)
 			cfg := config.New(config.WithBalancer(p))
-			b := newBalancer(cfg, conn.NewPool(ctx, cfg))
+			b := newTestBalancer(t, cfg)
 			b.random = noShuffleRand{}
-			t.Cleanup(func() {
-				require.NoError(t, b.Close(ctx))
-				require.NoError(t, b.pool.RemoveRef(ctx))
-			})
 			endpoints := locationEndpoints("local", "remote")
 			require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
 			preferred, err := b.nextConn(ctx)
@@ -341,12 +328,8 @@ func TestDiscoveryKeepsConnectionSelectedForRPC(t *testing.T) {
 					},
 				}),
 			)
-			b = newBalancer(cfg, conn.NewPool(ctx, cfg))
+			b = newTestBalancer(t, cfg)
 			b.random = noShuffleRand{}
-			t.Cleanup(func() {
-				require.NoError(t, b.Close(context.WithoutCancel(ctx)))
-				require.NoError(t, b.pool.RemoveRef(context.WithoutCancel(ctx)))
-			})
 			require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{first, second}, ""))
 			require.Equal(t, []uint32{1}, activeNodeIDs(b))
 
@@ -380,13 +363,8 @@ func TestMaxConnectionsWithNodeIDSoftLimit(t *testing.T) {
 		userBalancers.PreferLocations(userBalancers.RandomChoice(), "preferred"), 1,
 	)
 	cfg := config.New(config.WithBalancer(balancerPolicy))
-	pool := conn.NewPool(ctx, cfg)
-	b := newBalancer(cfg, pool)
+	b := newTestBalancer(t, cfg)
 	b.random = noShuffleRand{}
-	t.Cleanup(func() {
-		require.NoError(t, b.Close(ctx))
-		require.NoError(t, pool.RemoveRef(ctx))
-	})
 
 	endpoints := []endpoint.Endpoint{
 		endpoint.New("preferred", endpoint.WithID(1), endpoint.WithLocation("preferred")),
@@ -431,13 +409,8 @@ func TestWithNodeIDFallbackAfterChannelError(t *testing.T) {
 		userBalancers.PreferLocations(userBalancers.RandomChoice(), "local"), 1,
 	)
 	cfg := config.New(config.WithBalancer(p))
-	pool := conn.NewPool(ctx, cfg)
-	b := newBalancer(cfg, pool)
+	b := newTestBalancer(t, cfg)
 	b.random = noShuffleRand{}
-	t.Cleanup(func() {
-		require.NoError(t, b.Close(ctx))
-		require.NoError(t, pool.RemoveRef(ctx))
-	})
 
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{
 		endpoint.New("127.0.0.1:1", endpoint.WithID(1), endpoint.WithLocation("local")),
@@ -475,13 +448,8 @@ func TestWithNodeIDCountsRPC(t *testing.T) {
 			}
 		}),
 	))
-	pool := conn.NewPool(ctx, cfg)
-	b := newBalancer(cfg, pool)
+	b := newTestBalancer(t, cfg)
 	b.random = noShuffleRand{}
-	t.Cleanup(func() {
-		require.NoError(t, b.Close(context.Background()))
-		require.NoError(t, pool.RemoveRef(context.Background()))
-	})
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{
 		endpoint.New("127.0.0.1:1", endpoint.WithID(1), endpoint.WithLocation("local")),
 		endpoint.New("127.0.0.1:2", endpoint.WithID(2), endpoint.WithLocation("local")),
@@ -551,13 +519,8 @@ func TestChannelCreationErrorReplacesActiveNode(t *testing.T) {
 	cfg := config.New(config.WithBalancer(p), config.WithGrpcOptions(grpc.WithTransportCredentials(
 		credentials.NewTLS(&tls.Config{ServerName: "expected", MinVersion: tls.VersionTLS12}),
 	)))
-	pool := conn.NewPool(ctx, cfg)
-	b := newBalancer(cfg, pool)
+	b := newTestBalancer(t, cfg)
 	b.random = noShuffleRand{}
-	t.Cleanup(func() {
-		require.NoError(t, b.Close(ctx))
-		require.NoError(t, pool.RemoveRef(ctx))
-	})
 
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{
 		endpoint.New("bad:2135", endpoint.WithID(1), endpoint.WithSslTargetNameOverride("other")),
@@ -1015,11 +978,7 @@ func TestSingleConnectionPolicyDoesNotBanItsOnlyConnection(t *testing.T) {
 func newRPCBalancer(t *testing.T, opts ...grpc.DialOption) *Balancer {
 	t.Helper()
 	cfg := config.New(config.WithGrpcOptions(opts...))
-	b := newBalancer(cfg, conn.NewPool(t.Context(), cfg))
-	t.Cleanup(func() {
-		require.NoError(t, b.Close(context.Background()))
-		require.NoError(t, b.pool.RemoveRef(context.Background()))
-	})
+	b := newTestBalancer(t, cfg)
 	require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), []endpoint.Endpoint{
 		endpoint.New("node1:2135", endpoint.WithID(1)), endpoint.New("node2:2135", endpoint.WithID(2)),
 	}, ""))
@@ -1247,12 +1206,7 @@ func TestPolicyUsesFreshDiscoveryEndpointBeforePoolGet(t *testing.T) {
 		},
 	)
 	cfg := config.New(config.WithBalancer(p))
-	pool := conn.NewPool(ctx, cfg)
-	balancer := newBalancer(cfg, pool)
-	t.Cleanup(func() {
-		require.NoError(t, balancer.Close(ctx))
-		require.NoError(t, pool.RemoveRef(ctx))
-	})
+	balancer := newTestBalancer(t, cfg)
 
 	first := locationEndpoints("preferred", "fallback")
 	require.NoError(t, balancer.applyDiscoveredEndpoints(ctx, first, ""))
@@ -1959,6 +1913,19 @@ func (b *Balancer) nextConn(ctx context.Context) (*balancerConn, error) {
 	}
 
 	return c, err
+}
+
+func newTestBalancer(t *testing.T, cfg *config.Config) *Balancer {
+	t.Helper()
+
+	b := newBalancer(cfg, conn.NewPool(t.Context(), cfg))
+	t.Cleanup(func() {
+		ctx := context.WithoutCancel(t.Context())
+		assert.NoError(t, b.Close(ctx))
+		assert.NoError(t, b.pool.RemoveRef(ctx))
+	})
+
+	return b
 }
 
 func activeNodeIDs(balancer *Balancer) []uint32 {

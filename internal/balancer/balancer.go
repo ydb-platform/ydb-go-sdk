@@ -76,11 +76,13 @@ type Balancer struct {
 	discover        func(context.Context, *grpc.ClientConn, discovery.Hash) (discovery.Snapshot, error)
 	localDCDetector func(ctx context.Context, endpoints []endpoint.Endpoint) (string, error)
 
+	// An empty snapshot means the balancer is open with no endpoints. Nil means closed.
 	connectionsState atomic.Pointer[connectionsState]
 	random           xrand.Rand
 	lastDiscovered   []endpoint.Endpoint
 	lastPriorities   []policy.EndpointPriority
 
+	// mu serializes snapshot publication, ban updates and shutdown.
 	mu sync.Mutex
 }
 
@@ -385,7 +387,6 @@ func newBalancer(driverConfig *config.Config, pool *conn.Pool) *Balancer {
 		b.random = xrand.New(xrand.WithSeed(time.Now().UnixNano()))
 	}
 
-	// A nil snapshot means the balancer is closed.
 	b.connectionsState.Store(&connectionsState{})
 
 	return b
