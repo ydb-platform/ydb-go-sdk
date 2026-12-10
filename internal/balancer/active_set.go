@@ -80,7 +80,7 @@ func (b *Balancer) restoreActiveSet(current *connectionsState) {
 	}
 }
 
-// replaceBanned runs under closeMu, which protects priority changes and election refreshes.
+// replaceBanned runs under b.mu, which protects priority changes and election refreshes.
 // Keep the displaced channel for outstanding RPCs and its ban until discovery clears it.
 func (b *Balancer) replaceBanned(current *connectionsState, banned *balancerConn) {
 	candidates := rankActiveEndpoints(current, b.lastDiscovered, b.lastPriorities, b.policy.MaxConnections(), b.random)

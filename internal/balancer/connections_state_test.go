@@ -82,7 +82,7 @@ func TestConnectionsStateAcrossDiscoveryUpdates(t *testing.T) {
 	ctx := context.WithoutCancel(t.Context())
 	cfg := config.New(config.WithSecure(false))
 	pool := conn.NewPool(ctx, cfg)
-	balancer := &Balancer{driverConfig: cfg, pool: pool}
+	balancer := newBalancer(cfg, pool)
 	t.Cleanup(func() {
 		require.NoError(t, balancer.Close(ctx))
 		require.NoError(t, pool.RemoveRef(ctx))
@@ -154,7 +154,8 @@ func TestDiscoveryRetainsActivePinnedStream(t *testing.T) {
 		),
 	)
 	pool := conn.NewPool(ctx, cfg)
-	b := &Balancer{driverConfig: cfg, policy: p, pool: pool, random: noShuffleRand{}}
+	b := newBalancer(cfg, pool)
+	b.random = noShuffleRand{}
 	t.Cleanup(func() {
 		require.NoError(t, b.Close(context.Background()))
 		require.NoError(t, pool.RemoveRef(context.Background()))
@@ -206,8 +207,8 @@ func TestBalancersShareConnectionLoadAndKeepBansLocal(t *testing.T) {
 	ctx := context.WithoutCancel(t.Context())
 	cfg := config.New(config.WithSecure(false))
 	pool := conn.NewPool(ctx, cfg)
-	first := &Balancer{driverConfig: cfg, pool: pool}
-	second := &Balancer{driverConfig: cfg, pool: pool}
+	first := newBalancer(cfg, pool)
+	second := newBalancer(cfg, pool)
 	t.Cleanup(func() {
 		require.NoError(t, first.Close(ctx))
 		require.NoError(t, second.Close(ctx))
