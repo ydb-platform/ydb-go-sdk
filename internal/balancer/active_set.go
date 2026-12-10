@@ -7,35 +7,59 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 )
 
-func (b *Balancer) refreshActiveSet(current, previous *connectionsState) {
-	active := current.connections
+type activeSelectionRank int
+
+const (
+	newCandidateRank     activeSelectionRank = 0
+	previouslyActiveRank activeSelectionRank = newCandidateRank - 1
+	previouslyBannedRank activeSelectionRank = newCandidateRank + 1
+)
+
+func (b *Balancer) activeRanks(state *connectionsState) map[endpoint.Key]activeSelectionRank {
+	if b.policy.MaxConnections() <= 0 || len(state.All()) == 0 {
+		return nil
+	}
+	snapshot := state.snapshot.Load()
+	ranks := make(map[endpoint.Key]activeSelectionRank, len(snapshot.active))
+	for _, cc := range snapshot.active {
+		if !cc.priority.Excluded {
+			ranks[cc.priority.Key] = previouslyActiveRank
+		}
+	}
+
+	return ranks
+}
+
+func (b *Balancer) discoveryRanks(previous *connectionsState) map[endpoint.Key]activeSelectionRank {
+	ranks := b.activeRanks(previous)
+	if ranks == nil {
+		return nil
+	}
+	// Discovery clears bans. Previously banned nodes rank last among peers.
+	for key, cc := range previous.connByKey {
+		if cc.banned.Load() {
+			ranks[key] = previouslyBannedRank
+		}
+	}
+
+	return ranks
+}
+
+func (b *Balancer) refreshActiveSet(current *connectionsState, ranks map[endpoint.Key]activeSelectionRank) {
+	active := current.discovered
 	if limit := b.policy.MaxConnections(); limit > 0 {
-		active = b.selectActive(current, previous, limit)
+		active = b.selectActive(current, ranks, limit)
 	}
 	current.Refresh(active)
 }
 
-func (b *Balancer) selectActive(current, previous *connectionsState, limit int) []*balancerConn {
-	// Within a priority, keep active nodes ahead of new ones. Discovery clears
-	// bans, but previously banned nodes are the last choice among peers.
-	preference := make(map[endpoint.Key]int)
-	if len(previous.All()) > 0 {
-		for _, cc := range previous.snapshot.Load().active {
-			if !cc.priority.Excluded {
-				preference[cc.priority.Key] = -1
-			}
-		}
-		if previous != current {
-			for key, cc := range previous.connByKey {
-				if cc.banned.Load() {
-					preference[key] = 1
-				}
-			}
-		}
-	}
-
-	candidates := make([]*balancerConn, 0, len(current.connections))
-	for _, cc := range current.connections {
+func (b *Balancer) selectActive(
+	current *connectionsState,
+	ranks map[endpoint.Key]activeSelectionRank,
+	limit int,
+) []*balancerConn {
+	candidates := make([]*balancerConn, 0, len(current.discovered))
+	for _, cc := range current.discovered {
 		if !cc.priority.Excluded && current.byKey(cc.priority.Key) == cc {
 			candidates = append(candidates, cc)
 		}
@@ -56,7 +80,7 @@ func (b *Balancer) selectActive(current, previous *connectionsState, limit int) 
 			return cmp.Compare(a.priority.Priority, b.priority.Priority)
 		}
 
-		return cmp.Compare(preference[a.priority.Key], preference[b.priority.Key])
+		return cmp.Compare(ranks[a.priority.Key], ranks[b.priority.Key])
 	})
 
 	return candidates[:min(limit, len(candidates))]

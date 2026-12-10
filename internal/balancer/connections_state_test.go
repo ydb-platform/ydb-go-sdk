@@ -264,7 +264,7 @@ func TestConnectionsStatePessimizationPromotesNextPriority(t *testing.T) {
 	require.Same(t, local, selected)
 
 	local.banned.Store(true)
-	s.Refresh(s.connections)
+	s.Refresh(s.discovered)
 	selected = s.Next()
 
 	require.Same(t, remote, selected)
@@ -298,12 +298,12 @@ func TestConnectionsStatePessimizeAndLastResort(t *testing.T) {
 	s.intN = func(int) int { return 0 }
 
 	first.banned.Store(true)
-	s.Refresh(s.connections)
+	s.Refresh(s.discovered)
 	selected := s.Next()
 	require.Same(t, second, selected)
 
 	second.banned.Store(true)
-	s.Refresh(s.connections)
+	s.Refresh(s.discovered)
 	selected = s.Next()
 	require.Same(t, first, selected)
 }
@@ -318,7 +318,7 @@ func TestConnectionsStateRefreshRestoresUnbannedConnection(t *testing.T) {
 	require.Same(t, fallback, selected)
 
 	preferred.banned.Store(false)
-	s.Refresh(s.connections)
+	s.Refresh(s.discovered)
 	selected = s.Next()
 	require.Same(t, preferred, selected)
 }
@@ -334,7 +334,7 @@ func TestConnectionsStateUsesOneWrapperForDuplicateKeys(t *testing.T) {
 	require.Same(t, last, s.Next())
 
 	last.banned.Store(true)
-	s.Refresh(s.connections)
+	s.Refresh(s.discovered)
 	require.Same(t, fallback, s.Next())
 }
 
@@ -359,7 +359,7 @@ func TestConnectionsStateBannedPriorityDoesNotCollideWithHealthyMaxPriority(t *t
 	require.Same(t, healthy, selected)
 
 	healthy.banned.Store(true)
-	s.Refresh(s.connections)
+	s.Refresh(s.discovered)
 	selected = s.Next()
 	require.True(t, selected == healthy || selected == banned)
 }

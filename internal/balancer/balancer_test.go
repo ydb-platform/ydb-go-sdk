@@ -481,7 +481,7 @@ func TestWithNodeIDCountsRPC(t *testing.T) {
 		t.Fatal("pinned RPC did not enter transport")
 	}
 	require.EqualValues(t, 1, target.InFlight.Load())
-	candidates := b.connections().snapshot.Load().connections
+	candidates := b.connections().snapshot.Load().rpcCandidates
 	require.Len(t, candidates, 2)
 	for _, candidate := range candidates {
 		require.NotEqualValues(t, 3, candidate.Endpoint().NodeID())
@@ -517,6 +517,45 @@ func TestChannelCreationErrorReplacesActiveNode(t *testing.T) {
 	require.Equal(t, []uint32{1}, activeNodeIDs(b))
 	require.ErrorContains(t, b.Invoke(ctx, "/test/Method", nil, nil), "could not create gRPC channel")
 	require.Equal(t, []uint32{2}, activeNodeIDs(b))
+}
+
+func TestDiscoveryUpdateTracesDuplicateEndpoints(t *testing.T) {
+	ctx := t.Context()
+	var update trace.DriverBalancerUpdateDoneInfo
+	var allowed []trace.EndpointInfo
+	p := userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 1)
+	cfg := config.New(config.WithBalancer(p), config.WithTrace(trace.Driver{
+		OnBalancerUpdate: func(trace.DriverBalancerUpdateStartInfo) func(trace.DriverBalancerUpdateDoneInfo) {
+			return func(info trace.DriverBalancerUpdateDoneInfo) { update = info }
+		},
+		OnConnAllow: func(info trace.DriverConnAllowStartInfo) func(trace.DriverConnAllowDoneInfo) {
+			allowed = append(allowed, info.Endpoint)
+
+			return nil
+		},
+	}))
+	b := newTestBalancer(t, cfg)
+
+	first := endpoint.New("node-1:2135", endpoint.WithID(1))
+	second := endpoint.New("node-2:2135", endpoint.WithID(2))
+	endpoints := []endpoint.Endpoint{first, second}
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
+	b.ban(ctx, connByNodeID(b, 1), errors.New("overloaded"))
+
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{first, first, second}, ""))
+	require.Equal(t, []trace.EndpointInfo{first}, allowed)
+	require.Equal(t, []trace.EndpointInfo{first, first, second}, update.Endpoints)
+	require.Empty(t, update.Added)
+	require.Empty(t, update.Dropped)
+
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
+	require.Equal(t, []trace.EndpointInfo{first}, allowed)
+	require.Empty(t, update.Dropped)
+
+	cfg.Trace().OnBalancerUpdate = nil
+	b.ban(ctx, connByNodeID(b, 1), errors.New("overloaded"))
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
+	require.Equal(t, []trace.EndpointInfo{first, first}, allowed)
 }
 
 func TestDiscoveryUpdateWithClosedPoolKeepsPreviousSnapshot(t *testing.T) {
@@ -1646,7 +1685,8 @@ func benchmarkNextConn(b *testing.B, nodeCount, bannedCount int, balancerOption 
 	for i := range min(bannedCount, len(connections)) {
 		connections[i].banned.Store(true)
 	}
-	balancer.refreshActiveSet(balancer.connections(), balancer.connections())
+	current := balancer.connections()
+	balancer.refreshActiveSet(current, balancer.activeRanks(current))
 	for range nodeCount {
 		if _, err = balancer.nextConn(ctx); err != nil {
 			b.Fatal(err)

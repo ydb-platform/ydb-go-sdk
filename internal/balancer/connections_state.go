@@ -30,7 +30,7 @@ func newBalancerConn(cc *conn.Conn, priority policy.EndpointPriority, previous *
 }
 
 type connectionsState struct {
-	connections  []*balancerConn
+	discovered   []*balancerConn
 	connByKey    map[endpoint.Key]*balancerConn
 	connByNodeID map[uint32]*balancerConn
 	intN         func(int) int
@@ -38,13 +38,14 @@ type connectionsState struct {
 }
 
 type electionSnapshot struct {
-	active      []*balancerConn
-	connections []*balancerConn
+	// Without a limit, active includes all discovery entries, even excluded ones.
+	active        []*balancerConn
+	rpcCandidates []*balancerConn
 }
 
 func (b *Balancer) makeConnectionsState(previous *connectionsState, connections []*balancerConn) *connectionsState {
 	s := &connectionsState{
-		connections:  connections,
+		discovered:   connections,
 		connByKey:    make(map[endpoint.Key]*balancerConn, len(connections)),
 		connByNodeID: make(map[uint32]*balancerConn, len(connections)),
 		intN:         rand.IntN,
@@ -52,17 +53,18 @@ func (b *Balancer) makeConnectionsState(previous *connectionsState, connections 
 	limited := b.policy.MaxConnections() > 0
 	for _, connection := range connections {
 		key := connection.priority.Key
-		// We expect one endpoint key per node ID in a discovery snapshot.
 		// A limited set takes one slot per key, using its best eligible priority.
 		if old := s.connByKey[key]; old != nil && !old.priority.Excluded &&
 			(connection.priority.Excluded || limited && old.priority.Priority < connection.priority.Priority) {
 			connection = old
 		}
 		s.connByKey[key] = connection
+		// Several addresses can reach the same node. A pin uses the last one
+		// in discovery order and does not try another address if it is banned.
 		s.connByNodeID[key.NodeID] = connection
 	}
 
-	b.refreshActiveSet(s, previous)
+	b.refreshActiveSet(s, b.discoveryRanks(previous))
 
 	return s
 }
@@ -73,7 +75,7 @@ func (s *connectionsState) All() []*balancerConn {
 		return nil
 	}
 
-	return s.connections
+	return s.discovered
 }
 
 func (s *connectionsState) byKey(key endpoint.Key) *balancerConn {
@@ -86,21 +88,21 @@ func (s *connectionsState) byKey(key endpoint.Key) *balancerConn {
 
 func (s *connectionsState) Next() *balancerConn {
 	snapshot := s.snapshot.Load()
-	if snapshot == nil || len(snapshot.connections) == 0 {
+	if snapshot == nil || len(snapshot.rpcCandidates) == 0 {
 		return nil
 	}
 
-	connectionCount := len(snapshot.connections)
+	connectionCount := len(snapshot.rpcCandidates)
 	if connectionCount == 1 {
-		return snapshot.connections[0]
+		return snapshot.rpcCandidates[0]
 	}
 	first := s.intN(connectionCount)
 	second := s.intN(connectionCount - 1)
 	if second >= first {
 		second++
 	}
-	connection := snapshot.connections[first]
-	if other := snapshot.connections[second]; other.InFlight.Load() < connection.InFlight.Load() {
+	connection := snapshot.rpcCandidates[first]
+	if other := snapshot.rpcCandidates[second]; other.InFlight.Load() < connection.InFlight.Load() {
 		connection = other
 	}
 
@@ -111,8 +113,8 @@ func (s *connectionsState) Next() *balancerConn {
 // when all candidates are banned.
 func (s *connectionsState) Refresh(active []*balancerConn) {
 	snapshot := &electionSnapshot{
-		active:      active,
-		connections: make([]*balancerConn, 0, len(active)),
+		active:        active,
+		rpcCandidates: make([]*balancerConn, 0, len(active)),
 	}
 	banned := make([]*balancerConn, 0, len(active))
 	minimumHealthyPriority := uint64(math.MaxUint64)
@@ -132,13 +134,13 @@ func (s *connectionsState) Refresh(active []*balancerConn) {
 		switch {
 		case priority.Priority < minimumHealthyPriority:
 			minimumHealthyPriority = priority.Priority
-			snapshot.connections = append(snapshot.connections[:0], connection)
+			snapshot.rpcCandidates = append(snapshot.rpcCandidates[:0], connection)
 		case priority.Priority == minimumHealthyPriority:
-			snapshot.connections = append(snapshot.connections, connection)
+			snapshot.rpcCandidates = append(snapshot.rpcCandidates, connection)
 		}
 	}
-	if len(snapshot.connections) == 0 {
-		snapshot.connections = banned
+	if len(snapshot.rpcCandidates) == 0 {
+		snapshot.rpcCandidates = banned
 	}
 	s.snapshot.Store(snapshot)
 }

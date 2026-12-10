@@ -156,14 +156,18 @@ func TestActiveExcludedPinDoesNotConsumeSelectionSlot(t *testing.T) {
 
 func TestSelectActiveEndpointsDoesNotTreatPinnedOverflowAsSticky(t *testing.T) {
 	endpoints := activeSetEndpoints(1, 2, 3)
-	previous := []*balancerConn{
-		testBalancerConn(t, endpoints[1], false),
-		testBalancerConn(t, endpoints[0], false),
+	overflow := testBalancerConn(t, endpoints[0], false)
+	active := testBalancerConn(t, endpoints[1], false)
+	overflow.InFlight.Add(1)
+	b := &Balancer{
+		policy: policy.WithMaxConnections(policy.Policy{}, 1),
+		random: reverseRand{},
 	}
-	previous[1].priority.Excluded = true
+	previous := b.makeConnectionsState(nil, []*balancerConn{overflow, active})
+	require.Same(t, active, previous.Next())
 
 	selected, _ := selectActiveEndpoints(
-		t, makeConnectionsState(previous),
+		t, previous,
 		endpoints, activeSetPriorities(endpoints), 1, noShuffleRand{},
 	)
 
