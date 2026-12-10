@@ -66,12 +66,17 @@ func TestConnectionsStateByNodeID(t *testing.T) {
 
 func TestConnectionsStatePinUsesDiscoveryOrder(t *testing.T) {
 	ctx := t.Context()
-	balancer := newTestBalancer(t, config.New())
+	cfg := config.New(config.WithBalancer(policy.WithMaxConnections(policy.Policy{}, 1)))
+	balancer := newTestBalancer(t, cfg)
+	balancer.random = noShuffleRand{}
 	a := endpoint.New("node-a:2135", endpoint.WithID(1))
 	b := endpoint.New("node-b:2135", endpoint.WithID(1))
 	pin := endpoint.WithNodeID(ctx, a.NodeID(), endpoint.WithFallback(false))
 
 	require.NoError(t, balancer.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{a, b}, ""))
+	active, err := balancer.nextConn(ctx)
+	require.NoError(t, err)
+	require.Equal(t, a.Key(), active.Endpoint().Key())
 	selected, err := balancer.nextConn(pin)
 	require.NoError(t, err)
 	require.Equal(t, b.Key(), selected.Endpoint().Key())
@@ -343,15 +348,17 @@ func TestConnectionsStateRefreshRestoresUnbannedConnection(t *testing.T) {
 
 func TestConnectionsStateUsesOneWrapperForDuplicateKeys(t *testing.T) {
 	first := electorConnection(t, "duplicate", 1, false)
+	preferred := electorConnection(t, "duplicate", 1, false)
 	last := electorConnection(t, "duplicate", 1, false)
 	last.priority.Priority = 2
 	fallback := electorConnection(t, "fallback", 2, false)
 	fallback.priority.Priority = 1
-	s := makeConnectionsState([]*balancerConn{first, last, fallback})
+	s := makeConnectionsState([]*balancerConn{first, preferred, last, fallback})
 
-	require.Same(t, last, s.Next())
+	require.Len(t, s.snapshot.Load().rpcCandidates, 1)
+	require.Same(t, preferred, s.Next())
 
-	last.banned.Store(true)
+	preferred.banned.Store(true)
 	s.Refresh(s.discovered)
 	require.Same(t, fallback, s.Next())
 }

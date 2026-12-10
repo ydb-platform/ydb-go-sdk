@@ -50,13 +50,11 @@ func (b *Balancer) makeConnectionsState(previous *connectionsState, connections 
 		connByNodeID: make(map[uint32]*balancerConn, len(connections)),
 		intN:         rand.IntN,
 	}
-	limited := b.policy.MaxConnections() > 0
 	for _, discovered := range connections {
 		key := discovered.priority.Key
 		selected := discovered
-		// A limited set takes one slot per key, using its best eligible priority.
 		if old := s.connByKey[key]; old != nil && !old.priority.Excluded &&
-			(discovered.priority.Excluded || limited && old.priority.Priority < discovered.priority.Priority) {
+			(discovered.priority.Excluded || old.priority.Priority < discovered.priority.Priority) {
 			selected = old
 		}
 		s.connByKey[key] = selected
@@ -85,6 +83,10 @@ func (s *connectionsState) byKey(key endpoint.Key) *balancerConn {
 	}
 
 	return s.connByKey[key]
+}
+
+func (s *connectionsState) eligible(cc *balancerConn) bool {
+	return !cc.priority.Excluded && s.connByKey[cc.priority.Key] == cc
 }
 
 func (s *connectionsState) Next() *balancerConn {
@@ -119,24 +121,22 @@ func (s *connectionsState) Refresh(active []*balancerConn) {
 	}
 	banned := make([]*balancerConn, 0, len(active))
 	minimumHealthyPriority := uint64(math.MaxUint64)
-	for _, candidate := range active {
-		priority := candidate.priority
-		if priority.Excluded {
+	for _, connection := range active {
+		if !s.eligible(connection) {
 			continue
 		}
-		// Duplicate discovery entries share the same wrapper for election and bans.
-		connection := s.connByKey[priority.Key]
 		if connection.banned.Load() {
 			banned = append(banned, connection)
 
 			continue
 		}
 
+		priority := connection.priority.Priority
 		switch {
-		case priority.Priority < minimumHealthyPriority:
-			minimumHealthyPriority = priority.Priority
+		case priority < minimumHealthyPriority:
+			minimumHealthyPriority = priority
 			snapshot.rpcCandidates = append(snapshot.rpcCandidates[:0], connection)
-		case priority.Priority == minimumHealthyPriority:
+		case priority == minimumHealthyPriority:
 			snapshot.rpcCandidates = append(snapshot.rpcCandidates, connection)
 		}
 	}

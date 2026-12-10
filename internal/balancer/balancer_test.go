@@ -603,25 +603,32 @@ func TestDiscoveryUpdateTracesDuplicateEndpoints(t *testing.T) {
 	b := newTestBalancer(t, cfg)
 
 	first := endpoint.New("node-1:2135", endpoint.WithID(1))
-	second := endpoint.New("node-2:2135", endpoint.WithID(2))
-	endpoints := []endpoint.Endpoint{first, second}
-	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
+	second := endpoint.New("node-2:2135", endpoint.WithID(2), endpoint.WithSslTargetNameOverride("a"))
+	sameNodeID := second.Copy(endpoint.WithSslTargetNameOverride("b"))
+	sameAddress := second.Copy(endpoint.WithID(3))
+	otherAddress := endpoint.New("node-3:2135")
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{
+		otherAddress, sameAddress, sameNodeID, second, first,
+	}, ""))
+	require.Equal(t, []trace.EndpointInfo{first, second, sameNodeID, sameAddress, otherAddress}, update.Added)
 	b.ban(ctx, connByNodeID(b, 1), errors.New("overloaded"))
 
-	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{first, first, second}, ""))
-	require.Equal(t, []trace.EndpointInfo{first}, allowed)
-	require.Equal(t, []trace.EndpointInfo{first, first, second}, update.Endpoints)
+	moved := first.Copy(endpoint.WithLocation("local"))
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{moved, moved}, ""))
+	require.Equal(t, []trace.EndpointInfo{moved}, allowed)
+	require.Equal(t, []trace.EndpointInfo{moved, moved}, update.Endpoints)
 	require.Empty(t, update.Added)
-	require.Empty(t, update.Dropped)
+	require.Equal(t, []trace.EndpointInfo{second, sameNodeID, sameAddress, otherAddress}, update.Dropped)
 
+	endpoints := []endpoint.Endpoint{moved}
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
-	require.Equal(t, []trace.EndpointInfo{first}, allowed)
+	require.Equal(t, []trace.EndpointInfo{moved}, allowed)
 	require.Empty(t, update.Dropped)
 
 	cfg.Trace().OnBalancerUpdate = nil
 	b.ban(ctx, connByNodeID(b, 1), errors.New("overloaded"))
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
-	require.Equal(t, []trace.EndpointInfo{first, first}, allowed)
+	require.Equal(t, []trace.EndpointInfo{moved, moved}, allowed)
 }
 
 func TestDiscoveryUpdateWithClosedPoolKeepsPreviousSnapshot(t *testing.T) {
