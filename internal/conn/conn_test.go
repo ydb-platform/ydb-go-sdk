@@ -126,6 +126,16 @@ func TestConn(t *testing.T) {
 			require.False(t, xerrors.IsTransportError(err, grpcCodes.Canceled))
 			require.Nil(t, response)
 		})
+		t.Run("OperationNotReady", func(t *testing.T) {
+			reply := &Ydb_Discovery.WhoAmIResponse{
+				Operation: &Ydb_Operations.Operation{Ready: false, Status: Ydb.StatusIds_UNAVAILABLE},
+			}
+			cc := mock.NewMockClientConnInterface(gomock.NewController(t))
+			cc.EXPECT().Invoke(gomock.Any(), "/test", nil, reply).Return(nil)
+
+			_, _, err := invoke(t.Context(), "/test", nil, reply, cc, "", 0)
+			require.ErrorIs(t, err, errOperationNotReady)
+		})
 		t.Run("OperationError", func(t *testing.T) {
 			ctx := xtest.Context(t)
 			ctrl := gomock.NewController(t)
