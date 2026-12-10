@@ -258,9 +258,6 @@ func (b *Balancer) applyDiscoveredEndpoints(
 		b.driverConfig.Database(),
 	)
 	b.releaseConnections(ctx, previous.All())
-	if tr == nil {
-		return nil
-	}
 	if tr.OnConnAllow != nil {
 		for key, cc := range next.connByKey {
 			if old := previous.byKey(key); old != nil && old.banned.Load() {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -663,6 +664,7 @@ func TestBalancer_Close(t *testing.T) {
 		require.NoError(t, b.Close(ctx))
 
 		require.Equal(t, state.Destroyed, cc.State())
+		require.False(t, b.markBanned(cc), "ignore a late RPC failure after Close")
 		err := b.Invoke(ctx, "/test.Service/Method", nil, nil)
 		require.Error(t, err)
 		require.True(t, errors.Is(err, errBalancerClosed))
@@ -1267,25 +1269,23 @@ func TestDiscoveryCredentialsReturnTokenAfterDeadline(t *testing.T) {
 	require.Empty(t, hash)
 }
 
-func TestClusterDiscoveryAttemptReturnsLocalDCDetectorError(t *testing.T) {
-	expectedErr := errors.New("local DC detection failed")
-	p := policy.PreferNearestDC(
-		policy.Policy{}, "LocalDC", func(policy.Info, endpoint.Info) bool { return true },
-	)
-	balancer := &Balancer{
-		driverConfig: config.New(),
-		policy:       p,
-		discover: func(context.Context, *grpc.ClientConn, discovery.Hash) (discovery.Snapshot, error) {
-			return discovery.Snapshot{Endpoints: []endpoint.Endpoint{endpoint.New("node:2135")}}, nil
-		},
-		localDCDetector: func(context.Context, []endpoint.Endpoint) (string, error) {
-			return "", expectedErr
-		},
+func TestLocalDCDetectionFailureKeepsSnapshot(t *testing.T) {
+	ctx := t.Context()
+	cfg := config.New(config.WithBalancer(userBalancers.PreferNearestDC(userBalancers.RandomChoice())))
+	b := newTestBalancer(t, cfg)
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, locationEndpoints("a", "b"), "a"))
+	previous := b.connections()
+	b.discover = func(context.Context, *grpc.ClientConn, discovery.Hash) (discovery.Snapshot, error) {
+		return discovery.Snapshot{Endpoints: []endpoint.Endpoint{
+			endpoint.New("bad%zz:2135", endpoint.WithLocation("a")),
+			endpoint.New("bad%zz:2136", endpoint.WithLocation("b")),
+		}}, nil
 	}
 
-	_, err := balancer.clusterDiscoveryAttempt(t.Context(), nil, nil)
+	_, err := b.clusterDiscoveryAttempt(ctx, nil, nil)
 
-	require.ErrorIs(t, err, expectedErr)
+	require.ErrorIs(t, err, url.EscapeError("%zz"))
+	require.Same(t, previous, b.connections())
 }
 
 func TestPolicyUsesFreshDiscoveryEndpointBeforePoolGet(t *testing.T) {
