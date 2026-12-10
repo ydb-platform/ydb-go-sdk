@@ -148,20 +148,16 @@ func TestLocalDCDiscovery(t *testing.T) {
 	cfg := config.New(
 		config.WithBalancer(balancers.PreferNearestDC(balancers.Default())),
 	)
-	r := &Balancer{
-		driverConfig: cfg,
-		policy:       cfg.Balancer(),
-		pool:         conn.NewPool(context.Background(), cfg),
-		discover: func(context.Context, *grpc.ClientConn, discovery.Hash) (discovery.Snapshot, error) {
-			return discovery.Snapshot{Endpoints: []endpoint.Endpoint{
-				&mock.Endpoint{AddrField: "a:123", LocationField: "a"},
-				&mock.Endpoint{AddrField: "b:234", LocationField: "b"},
-				&mock.Endpoint{AddrField: "c:456", LocationField: "c"},
-			}}, nil
-		},
-		localDCDetector: func(ctx context.Context, endpoints []endpoint.Endpoint) (string, error) {
-			return "b", nil
-		},
+	r := newBalancer(cfg, conn.NewPool(ctx, cfg))
+	r.discover = func(context.Context, *grpc.ClientConn, discovery.Hash) (discovery.Snapshot, error) {
+		return discovery.Snapshot{Endpoints: []endpoint.Endpoint{
+			&mock.Endpoint{AddrField: "a:123", LocationField: "a"},
+			&mock.Endpoint{AddrField: "b:234", LocationField: "b"},
+			&mock.Endpoint{AddrField: "c:456", LocationField: "c"},
+		}}, nil
+	}
+	r.localDCDetector = func(ctx context.Context, endpoints []endpoint.Endpoint) (string, error) {
+		return "b", nil
 	}
 
 	_, err := r.clusterDiscoveryAttempt(ctx, nil, nil)

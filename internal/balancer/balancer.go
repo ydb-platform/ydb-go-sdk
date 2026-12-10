@@ -76,13 +76,14 @@ type Balancer struct {
 	discover        func(context.Context, *grpc.ClientConn, discovery.Hash) (discovery.Snapshot, error)
 	localDCDetector func(ctx context.Context, endpoints []endpoint.Endpoint) (string, error)
 
+	// An empty snapshot means the balancer is open with no endpoints. Nil means closed.
 	connectionsState atomic.Pointer[connectionsState]
 	random           xrand.Rand
 	lastDiscovered   []endpoint.Endpoint
 	lastPriorities   []policy.EndpointPriority
 
-	closeMu sync.Mutex
-	closed  bool
+	// mu serializes snapshot publication, ban updates and shutdown.
+	mu sync.Mutex
 }
 
 func (b *Balancer) clusterDiscovery(ctx context.Context, cfg *discoveryConfig.Config) error {
@@ -284,7 +285,7 @@ func (b *Balancer) applyDiscoveredEndpoints(
 
 func (b *Balancer) clearBans(ctx context.Context) {
 	var allowed []*balancerConn
-	b.closeMu.Lock()
+	b.mu.Lock()
 	current := b.connections()
 	for _, cc := range current.All() {
 		if cc.banned.Load() {
@@ -298,7 +299,7 @@ func (b *Balancer) clearBans(ctx context.Context) {
 		}
 		current.Refresh()
 	}
-	b.closeMu.Unlock()
+	b.mu.Unlock()
 
 	for _, cc := range allowed {
 		b.traceAllow(ctx, cc)
@@ -319,14 +320,14 @@ func (b *Balancer) publishDiscoveredEndpoints(
 ) (previous *connectionsState, next []*balancerConn, err error) {
 	priorities := b.policy.Prioritize(policy.Info{SelfLocation: selfLocation}, endpoints)
 
-	b.closeMu.Lock()
-	defer b.closeMu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
 
-	if b.closed {
+	previous = b.connections()
+	if previous == nil {
 		return nil, nil, xerrors.WithStackTrace(errBalancerClosed)
 	}
 
-	previous = b.connectionsState.Load()
 	next, err = b.acquireDiscoveredConnections(previous, endpoints, priorities)
 	if err != nil {
 		return previous, next, xerrors.WithStackTrace(err)
@@ -342,20 +343,15 @@ func (b *Balancer) publishDiscoveredEndpoints(
 }
 
 func (b *Balancer) Close(ctx context.Context) (err error) {
-	b.closeMu.Lock()
-	if b.closed {
-		b.closeMu.Unlock()
-
-		return xerrors.WithStackTrace(errBalancerClosed)
-	}
-
-	b.closed = true
+	b.mu.Lock()
+	oldState := b.connectionsState.Swap(nil)
 	b.lastDiscovered = nil
 	b.lastPriorities = nil
+	b.mu.Unlock()
 
-	oldState := b.connectionsState.Swap(nil)
-
-	b.closeMu.Unlock()
+	if oldState == nil {
+		return xerrors.WithStackTrace(errBalancerClosed)
+	}
 
 	onDone := gtrace.DriverOnBalancerClose(
 		b.driverConfig.Trace(), &ctx,
@@ -379,6 +375,23 @@ func (b *Balancer) Close(ctx context.Context) (err error) {
 	return nil
 }
 
+func newBalancer(driverConfig *config.Config, pool *conn.Pool) *Balancer {
+	b := &Balancer{
+		driverConfig:    driverConfig,
+		policy:          driverConfig.Balancer(),
+		pool:            pool,
+		address:         "ydb:///" + driverConfig.Endpoint(),
+		localDCDetector: detectLocalDC,
+	}
+	if b.policy.MaxConnections() > 0 {
+		b.random = xrand.New(xrand.WithSeed(time.Now().UnixNano()))
+	}
+
+	b.connectionsState.Store(&connectionsState{})
+
+	return b
+}
+
 func New(ctx context.Context, driverConfig *config.Config, pool *conn.Pool, opts ...discoveryConfig.Option) (
 	b *Balancer, finalErr error,
 ) {
@@ -386,31 +399,21 @@ func New(ctx context.Context, driverConfig *config.Config, pool *conn.Pool, opts
 		return nil, xerrors.WithStackTrace(ctx.Err())
 	}
 
-	policy := driverConfig.Balancer()
+	b = newBalancer(driverConfig, pool)
 
 	onDone := gtrace.DriverOnBalancerInit(driverConfig.Trace(), &ctx,
 		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer.New"),
-		policy.String(),
+		b.policy.String(),
 	)
 	defer func() {
 		onDone(finalErr)
 	}()
 
-	b = &Balancer{
-		driverConfig:    driverConfig,
-		policy:          policy,
-		pool:            pool,
-		address:         "ydb:///" + driverConfig.Endpoint(),
-		localDCDetector: detectLocalDC,
-	}
 	defer func(created *Balancer) {
 		if finalErr != nil {
 			_ = created.Close(context.WithoutCancel(ctx))
 		}
 	}(b)
-	if policy.MaxConnections() > 0 {
-		b.random = xrand.New(xrand.WithSeed(time.Now().UnixNano()))
-	}
 
 	cfg := discoveryConfig.New(append(opts,
 		discoveryConfig.With(driverConfig.Common),
@@ -419,11 +422,11 @@ func New(ctx context.Context, driverConfig *config.Config, pool *conn.Pool, opts
 		discoveryConfig.WithSecure(driverConfig.Secure()),
 		discoveryConfig.WithMeta(driverConfig.Meta()),
 	)...)
-	if !policy.SingleConnection() && cfg.Interval() <= 0 {
+	if !b.policy.SingleConnection() && cfg.Interval() <= 0 {
 		return nil, xerrors.WithStackTrace(errPeriodicDiscoveryDisabled)
 	}
 
-	if policy.SingleConnection() {
+	if b.policy.SingleConnection() {
 		endpoints := []endpoint.Endpoint{endpoint.New(b.driverConfig.Endpoint())}
 		if err := b.applyDiscoveredEndpoints(ctx, endpoints, ""); err != nil {
 			return nil, err
@@ -527,8 +530,8 @@ func (b *Balancer) acquireConn(ctx context.Context) (c *balancerConn, err error)
 
 	// Discovery must see the reservation before deciding which channels to retain.
 	if policy.LimitsActiveSet(b.policy) {
-		b.closeMu.Lock()
-		defer b.closeMu.Unlock()
+		b.mu.Lock()
+		defer b.mu.Unlock()
 	}
 
 	c, err = b.selectConnection(ctx)
@@ -589,8 +592,8 @@ func (b *Balancer) ban(ctx context.Context, connection *balancerConn, cause erro
 }
 
 func (b *Balancer) markBanned(connection *balancerConn) bool {
-	b.closeMu.Lock()
-	defer b.closeMu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
 
 	current := b.connections()
 	active := current.byKey(connection.Endpoint().Key())
