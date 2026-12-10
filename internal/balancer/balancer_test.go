@@ -322,7 +322,7 @@ func TestDiscoveryKeepsConnectionSelectedForRPC(t *testing.T) {
 							require.NoError(t, b.applyDiscoveredEndpoints(ctx, tt.afterChoose, ""))
 							retained := connByNodeID(b, tt.nodeID)
 							require.NotNil(t, retained)
-							require.True(t, retained.priority.Excluded)
+							require.NotContains(t, activeNodeIDs(b), tt.nodeID)
 							require.Same(t, selected.InFlight, retained.InFlight)
 						}
 					},
@@ -352,6 +352,8 @@ func TestDiscoveryKeepsConnectionSelectedForRPC(t *testing.T) {
 				}, time.Second, time.Millisecond)
 			}
 			require.NoError(t, b.applyDiscoveredEndpoints(ctx, tt.afterChoose, ""))
+			require.NotEqual(t, state.Destroyed, selected.State())
+			require.NoError(t, b.applyDiscoveredEndpoints(ctx, nil, ""))
 			require.Equal(t, state.Destroyed, selected.State())
 		})
 	}
@@ -362,7 +364,12 @@ func TestMaxConnectionsWithNodeIDSoftLimit(t *testing.T) {
 	balancerPolicy := userBalancers.WithMaxConnections(
 		userBalancers.PreferLocations(userBalancers.RandomChoice(), "preferred"), 1,
 	)
-	cfg := config.New(config.WithBalancer(balancerPolicy))
+	var update trace.DriverBalancerUpdateDoneInfo
+	cfg := config.New(config.WithBalancer(balancerPolicy), config.WithTrace(trace.Driver{
+		OnBalancerUpdate: func(trace.DriverBalancerUpdateStartInfo) func(trace.DriverBalancerUpdateDoneInfo) {
+			return func(info trace.DriverBalancerUpdateDoneInfo) { update = info }
+		},
+	}))
 	b := newTestBalancer(t, cfg)
 	b.random = noShuffleRand{}
 
@@ -373,10 +380,12 @@ func TestMaxConnectionsWithNodeIDSoftLimit(t *testing.T) {
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
 	require.Equal(t, []uint32{1}, activeNodeIDs(b))
 
+	require.ElementsMatch(t, update.Endpoints, update.Added)
+	require.Len(t, b.connections().All(), 2)
 	pinned, err := b.nextConn(userBalancers.WithNodeID(ctx, 2))
 	require.NoError(t, err)
 	require.Equal(t, uint32(2), pinned.Endpoint().NodeID())
-	require.Len(t, b.connections().All(), 2, "WithNodeID may soft-exceed MaxConnections")
+	require.Same(t, b.connections().connByNodeID[2], pinned)
 
 	pinnedAgain, err := b.nextConn(userBalancers.WithNodeID(ctx, 2))
 	require.NoError(t, err)
@@ -400,6 +409,10 @@ func TestMaxConnectionsWithNodeIDSoftLimit(t *testing.T) {
 	selected, err = b.nextConn(strictPin)
 	require.NoError(t, err)
 	require.Equal(t, uint32(2), selected.Endpoint().NodeID())
+	require.Same(t, pinned.InFlight, selected.InFlight)
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints[:1], ""))
+	require.Len(t, update.Dropped, 1)
+	require.EqualValues(t, 2, update.Dropped[0].NodeID())
 	require.Equal(t, state.Destroyed, pinned.State())
 }
 
@@ -455,7 +468,7 @@ func TestWithNodeIDCountsRPC(t *testing.T) {
 		endpoint.New("127.0.0.1:2", endpoint.WithID(2), endpoint.WithLocation("local")),
 		endpoint.New("127.0.0.1:3", endpoint.WithID(3), endpoint.WithLocation("remote")),
 	}, ""))
-	b.connections().rand = &electorDrawsRand{t: t}
+	b.connections().intN = (&electorDrawsRand{t: t}).Int
 	pinnedCtx := userBalancers.WithNodeID(conn.WithoutWrapping(ctx), 3)
 	target, err := b.nextConn(pinnedCtx)
 	require.NoError(t, err)
@@ -480,37 +493,12 @@ func TestWithNodeIDCountsRPC(t *testing.T) {
 }
 
 func TestWithNodeIDUnavailable(t *testing.T) {
-	t.Run("node absent from discovery", func(t *testing.T) {
-		b := &Balancer{
-			driverConfig: config.New(),
-			policy:       policy.WithMaxConnections(policy.Policy{}, 1),
-		}
-		b.connectionsState.Store(newConnectionsStateWithPolicy(
-			nil, b.policy, policy.Info{},
-		))
+	cfg := config.New(config.WithBalancer(policy.WithMaxConnections(policy.Policy{}, 1)))
+	b := newTestBalancer(t, cfg)
 
-		connection, err := b.nextConn(endpoint.WithNodeID(t.Context(), 1, endpoint.WithFallback(false)))
-		require.Nil(t, connection)
-		require.ErrorIs(t, err, ErrNoEndpoints)
-	})
-
-	t.Run("closed pool", func(t *testing.T) {
-		ctx := t.Context()
-		cfg := config.New()
-		pool := conn.NewPool(ctx, cfg)
-		require.NoError(t, pool.RemoveRef(ctx))
-		b := &Balancer{
-			driverConfig:   cfg,
-			policy:         policy.WithMaxConnections(policy.Policy{}, 1),
-			pool:           pool,
-			lastDiscovered: []endpoint.Endpoint{endpoint.New("node", endpoint.WithID(1))},
-		}
-		b.connectionsState.Store(newConnectionsStateWithPolicy(nil, b.policy, policy.Info{}))
-
-		connection, err := b.nextConn(endpoint.WithNodeID(ctx, 1, endpoint.WithFallback(false)))
-		require.Nil(t, connection)
-		require.ErrorIs(t, err, conn.ErrClosedPool)
-	})
+	connection, err := b.nextConn(endpoint.WithNodeID(t.Context(), 1, endpoint.WithFallback(false)))
+	require.Nil(t, connection)
+	require.ErrorIs(t, err, ErrNoEndpoints)
 }
 
 func TestChannelCreationErrorReplacesActiveNode(t *testing.T) {
@@ -844,7 +832,6 @@ func TestNew(t *testing.T) {
 		b, err := New(ctx, cfg, pool)
 		require.NoError(t, err)
 		require.Equal(t, "Priority", b.policy.String())
-		require.Empty(t, b.lastDiscovered)
 		require.Nil(t, b.random)
 		require.NoError(t, b.Close(ctx))
 		require.EqualValues(t, 1, attempts.Load())
@@ -863,8 +850,8 @@ func TestNew(t *testing.T) {
 
 		b, err := New(ctx, cfg, pool)
 		require.NoError(t, err)
-		require.Len(t, b.connections().All(), 2)
-		require.Len(t, b.lastDiscovered, 3)
+		require.Len(t, activeNodeIDs(b), 2)
+		require.Len(t, b.connections().All(), 3)
 		require.NotNil(t, b.random)
 		require.NoError(t, b.Close(ctx))
 	})
@@ -1281,7 +1268,7 @@ func (c lateCredentials) Token(context.Context) (string, error) {
 }
 
 func TestNextConnReturnsNoEndpointsWhenElectionSnapshotIsEmpty(t *testing.T) {
-	connections := makeConnectionsState(nil, nil)
+	connections := makeConnectionsState(nil)
 	balancer := &Balancer{driverConfig: config.New()}
 	balancer.connectionsState.Store(connections)
 
@@ -1514,8 +1501,7 @@ func TestUserBalancerConfigurations(t *testing.T) {
 			selectedNodeIDs := make(map[uint32]struct{}, len(test.allowed))
 
 			for index := range len(test.allowed) {
-				rand := userAPITestRand{index: index}
-				balancer.connectionsState.Load().rand = rand
+				balancer.connectionsState.Load().intN = func(n int) int { return index % n }
 				selected, err := balancer.nextConn(t.Context())
 				require.NoError(t, err)
 				selectedNodeIDs[selected.Endpoint().NodeID()] = struct{}{}
@@ -1563,20 +1549,6 @@ func nodeIDSet(nodeIDs ...uint32) map[uint32]struct{} {
 
 	return result
 }
-
-type userAPITestRand struct {
-	index int
-}
-
-func (userAPITestRand) Int64(int64) int64 {
-	return 0
-}
-
-func (r userAPITestRand) Int(maximum int) int {
-	return r.index % maximum
-}
-
-func (userAPITestRand) Shuffle(int, func(int, int)) {}
 
 func BenchmarkNextConn(b *testing.B) {
 	tests := []struct {
@@ -1674,7 +1646,7 @@ func benchmarkNextConn(b *testing.B, nodeCount, bannedCount int, balancerOption 
 	for i := range min(bannedCount, len(connections)) {
 		connections[i].banned.Store(true)
 	}
-	balancer.connections().Refresh()
+	balancer.refreshActiveSet(balancer.connections(), balancer.connections())
 	for range nodeCount {
 		if _, err = balancer.nextConn(ctx); err != nil {
 			b.Fatal(err)
@@ -1929,10 +1901,7 @@ func newTestBalancer(t *testing.T, cfg *config.Config) *Balancer {
 }
 
 func activeNodeIDs(balancer *Balancer) []uint32 {
-	balancer.mu.Lock()
-	defer balancer.mu.Unlock()
-
-	connections := balancer.connections().All()
+	connections := balancer.connections().snapshot.Load().active
 	ids := make([]uint32, 0, len(connections))
 	for _, connection := range connections {
 		if !connection.priority.Excluded {
