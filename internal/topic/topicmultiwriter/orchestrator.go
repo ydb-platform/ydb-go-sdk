@@ -201,10 +201,14 @@ func (o *orchestrator) choosePartition(msg message) (partitionID int64, err erro
 }
 
 func (o *orchestrator) pushMessage(ctx context.Context, msg message) (err error) {
+	var timings []topicwritercommon.MessageTiming
 	acquired := false
 	defer func() {
 		if err != nil && acquired {
 			o.buf.releaseMessage()
+			if ctx.Err() == nil && o.ctx.Err() == nil {
+				o.writerCfg.FinishProcessing(timings, err)
+			}
 		}
 	}()
 
@@ -217,7 +221,9 @@ func (o *orchestrator) pushMessage(ctx context.Context, msg message) (err error)
 		return topicwriterinternal.ErrNonZeroSeqNo
 	}
 
-	if err := o.buf.acquireMessage(ctx); err != nil {
+	var bufferWait time.Duration
+	bufferWait, timings, err = o.acquireMessage(ctx, &msg)
+	if err != nil {
 		return err
 	}
 	acquired = true
@@ -254,10 +260,40 @@ func (o *orchestrator) pushMessage(ctx context.Context, msg message) (err error)
 	}
 	acquired = false
 	if tracer := o.writerCfg.Tracer; tracer != nil {
-		gtrace.TopicOnWriterAcceptedMessages(tracer, o.writerCfg.TopicWriterInfo, 1, msg.BufUncompressedSize, 0)
+		gtrace.TopicOnWriterAcceptedMessages(tracer, o.writerCfg.TopicWriterInfo, 1, msg.BufUncompressedSize, bufferWait)
 	}
 
 	return nil
+}
+
+// acquireMessage reserves buffer capacity and starts the timing of msg. It measures the wait for capacity only
+// when the tracer reports admissions.
+func (o *orchestrator) acquireMessage(
+	ctx context.Context,
+	msg *message,
+) (time.Duration, []topicwritercommon.MessageTiming, error) {
+	tracer := o.writerCfg.Tracer
+	if tracer == nil {
+		return 0, nil, o.buf.acquireMessage(ctx)
+	}
+	var (
+		bufferWait time.Duration
+		err        error
+	)
+	if tracer.OnWriterAcceptedMessages != nil {
+		bufferWait, err = o.buf.acquireMessageWait(ctx, o.writerCfg)
+	} else {
+		err = o.buf.acquireMessage(ctx)
+	}
+	if err != nil {
+		return 0, nil, err
+	}
+	timings := o.writerCfg.NewMessageTimings(1)
+	if timings != nil {
+		msg.Timing = &timings[0]
+	}
+
+	return bufferWait, timings, nil
 }
 
 func (o *orchestrator) assignSeqNoNeedLock(msg *message, autoSetSeqNo bool) (notReady bool, err error) {
@@ -439,30 +475,55 @@ func (o *orchestrator) saveMessageContent(msg *message) error {
 }
 
 func (o *orchestrator) onAckReceived(partitionID, seqNo int64) {
-	var acked bool
+	var confirmed acks
 	o.mu.WithLock(func() {
-		acked = o.onAckReceivedNeedLock(partitionID, seqNo)
+		o.onAckReceivedNeedLock(partitionID, seqNo, &confirmed)
 	})
-	if acked {
-		o.onWritten(1)
+	o.onWritten(confirmed)
+}
+
+// acks collects the acknowledgements confirmed under o.mu, so they are reported after it is released.
+type acks struct {
+	count     int
+	now       time.Time
+	durations []time.Duration
+}
+
+func (o *orchestrator) confirmNeedLock(confirmed *acks, timing *topicwritercommon.MessageTiming) {
+	confirmed.count++
+	if timing == nil || o.writerCfg.Tracer.OnWriterMessageAcknowledged == nil {
+		return
+	}
+	if confirmed.now.IsZero() {
+		confirmed.now = o.writerCfg.Now()
+	}
+	if duration, ok := timing.AckDuration(confirmed.now); ok {
+		confirmed.durations = append(confirmed.durations, duration)
 	}
 }
 
-func (o *orchestrator) onWritten(count int) {
-	if tracer := o.writerCfg.Tracer; tracer != nil && count > 0 {
-		gtrace.TopicOnWriterWrittenMessages(tracer, o.writerCfg.TopicWriterInfo, count)
+func (o *orchestrator) onWritten(confirmed acks) {
+	tracer := o.writerCfg.Tracer
+	if tracer == nil {
+		return
+	}
+	if confirmed.count > 0 {
+		gtrace.TopicOnWriterWrittenMessages(tracer, o.writerCfg.TopicWriterInfo, confirmed.count)
+	}
+	for _, duration := range confirmed.durations {
+		gtrace.TopicOnWriterMessageAcknowledged(tracer, o.writerCfg.TopicWriterInfo, duration)
 	}
 }
 
-func (o *orchestrator) onAckReceivedNeedLock(partitionID, seqNo int64) (acked bool) {
+func (o *orchestrator) onAckReceivedNeedLock(partitionID, seqNo int64, confirmed *acks) {
 	indexChain, ok := o.buf.inFlightMessagesIndex[partitionID]
 	if !ok {
-		return false
+		return
 	}
 
 	message := indexChain.Front()
 	if message == nil {
-		return false
+		return
 	}
 
 	if message.Value.Value.SeqNo != 0 && message.Value.Value.SeqNo != seqNo {
@@ -470,6 +531,7 @@ func (o *orchestrator) onAckReceivedNeedLock(partitionID, seqNo int64) (acked bo
 	}
 
 	message.Value.Value.ackReceived = true
+	o.confirmNeedLock(confirmed, message.Value.Value.Timing)
 
 	indexChain.Remove(message)
 	if indexChain.Len() == 0 {
@@ -489,8 +551,6 @@ func (o *orchestrator) onAckReceivedNeedLock(partitionID, seqNo int64) (acked bo
 	if len(o.buf.pendingMessagesIndex) > 0 || (partition != nil && partition.PendingResend == 0) {
 		o.sender.wakeup()
 	}
-
-	return true
 }
 
 func (o *orchestrator) addNewPartitions(
@@ -551,10 +611,10 @@ func (o *orchestrator) reserveSeqNoNeedLock(partitionID, seqNo int64) error {
 func (o *orchestrator) scheduleResendMessages(
 	partitionID,
 	maxSeqNo int64,
-) (written int, err error) {
+) (confirmed acks, err error) {
 	inFlightIndexChain, ok := o.buf.inFlightMessagesIndex[partitionID]
 	if !ok {
-		return 0, nil
+		return confirmed, nil
 	}
 
 	var (
@@ -574,14 +634,13 @@ func (o *orchestrator) scheduleResendMessages(
 				continue
 			}
 
-			o.onAckReceivedNeedLock(partitionID, msg.SeqNo)
-			written++
+			o.onAckReceivedNeedLock(partitionID, msg.SeqNo, &confirmed)
 
 			continue
 		}
 
 		if err := o.rechoosePartition(&msg); err != nil {
-			return written, err
+			return confirmed, err
 		}
 
 		iter.Value.Value.PartitionID = msg.PartitionID
@@ -617,7 +676,7 @@ func (o *orchestrator) scheduleResendMessages(
 		o.sender.wakeup()
 	}
 
-	return written, nil
+	return confirmed, nil
 }
 
 func (o *orchestrator) describeTopicWithRetries(splitPartitionID int64) (topictypes.TopicDescription, error) {
@@ -696,7 +755,7 @@ func (o *orchestrator) onPartitionSplit(partitionID int64) (resultErr error) {
 		return err
 	}
 	o.currentSeqNo.advance(lastSeqNo)
-	var written int
+	var confirmed acks
 	o.mu.WithLock(func() {
 		partition := o.partitions[partitionID]
 		if partition == nil {
@@ -705,7 +764,7 @@ func (o *orchestrator) onPartitionSplit(partitionID int64) (resultErr error) {
 			return
 		}
 
-		written, err = o.scheduleResendMessages(partitionID, lastSeqNo)
+		confirmed, err = o.scheduleResendMessages(partitionID, lastSeqNo)
 		if err != nil {
 			resultErr = err
 
@@ -720,7 +779,7 @@ func (o *orchestrator) onPartitionSplit(partitionID int64) (resultErr error) {
 			childPartition.seqNoReady = nil
 		}
 	})
-	o.onWritten(written)
+	o.onWritten(confirmed)
 
 	return resultErr
 }

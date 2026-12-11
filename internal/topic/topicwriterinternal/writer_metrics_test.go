@@ -250,3 +250,99 @@ func TestWriterSessionErrorEventsOnConnectionFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestWriterDurationEventsSendAndAck(t *testing.T) {
+	var (
+		w          *WriterReconnector
+		processing []trace.TopicWriterMessageProcessedInfo
+		acks       []time.Duration
+	)
+	clock := clockwork.NewFakeClock()
+	w = newTestWriterStopped(WithAutoCodec(), WithClock(clock), func(cfg *WriterReconnectorConfig) {
+		cfg.Tracer = &trace.Topic{
+			OnWriterMessageProcessed: func(info trace.TopicWriterMessageProcessedInfo) {
+				processing = append(processing, info)
+			},
+			OnWriterMessageAcknowledged: func(info trace.TopicWriterMessageAcknowledgedInfo) {
+				require.True(t, w.queue.m.TryLock())
+				w.queue.m.Unlock()
+				acks = append(acks, info.Duration)
+			},
+		}
+	})
+	w.firstConnectionHandled.Store(true)
+	w.cfg.maxBytesPerMessage = 1
+	ctx := xtest.Context(t)
+	require.NoError(t, w.Write(ctx, newTestMessages(1, 2, 3)))
+	require.Empty(t, processing)
+	clock.Advance(2 * time.Second)
+	messages, err := w.queue.GetMessagesForSend(ctx)
+	require.NoError(t, err)
+	stream := NewMockRawTopicWriterStream(gomock.NewController(t))
+	sendErr := errors.New("second chunk failed")
+	stream.EXPECT().Send(gomock.Any()).DoAndReturn(func(rawtopicwriter.ClientMessage) error {
+		clock.Advance(3 * time.Second)
+
+		return nil
+	})
+	stream.EXPECT().Send(gomock.Any()).DoAndReturn(func(rawtopicwriter.ClientMessage) error {
+		clock.Advance(4 * time.Second)
+
+		return sendErr
+	})
+	err = sendMessagesToStream(&w.cfg.WritersCommonConfig, stream, rawtopiccommon.CodecGzip, messages)
+	require.ErrorIs(t, err, sendErr)
+	processed := trace.TopicWriterMessageProcessedInfo{
+		Writer: w.cfg.TopicWriterInfo, Codec: rawtopiccommon.CodecGzip.ToInt32(), Duration: 2 * time.Second,
+	}
+	require.Equal(t, []trace.TopicWriterMessageProcessedInfo{processed, processed, processed}, processing)
+
+	clock.Advance(time.Second)
+	w.queue.ResetSentProgress()
+	messages, err = w.queue.GetMessagesForSend(ctx)
+	require.NoError(t, err)
+	stream.EXPECT().Send(gomock.Any()).Return(nil).Times(3)
+	require.NoError(t, sendMessagesToStream(&w.cfg.WritersCommonConfig, stream, rawtopiccommon.CodecGzip, messages))
+	clock.Advance(2 * time.Second)
+	require.ErrorIs(t, w.queue.AcksReceived([]rawtopicwriter.WriteAck{{SeqNo: 1}, {SeqNo: 2}, {SeqNo: 99}}),
+		errAckUnexpectedMessage)
+	require.NoError(t, w.queue.AcksReceived([]rawtopicwriter.WriteAck{{SeqNo: 3}}))
+	require.Equal(t, []time.Duration{10 * time.Second, 7 * time.Second, 2 * time.Second}, acks)
+	require.Len(t, processing, 3)
+}
+
+func TestWriterDurationEventsProcessingAtAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		codec    rawtopiccommon.Codec
+		recorded bool
+	}{
+		{name: "gzip", codec: rawtopiccommon.CodecGzip, recorded: true},
+		{name: "raw", codec: rawtopiccommon.CodecRaw},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var processing []trace.TopicWriterMessageProcessedInfo
+			w := newTestWriterStopped(WithCodec(tc.codec), func(cfg *WriterReconnectorConfig) {
+				cfg.Tracer = &trace.Topic{OnWriterMessageProcessed: func(info trace.TopicWriterMessageProcessedInfo) {
+					require.Equal(t, tc.codec.ToInt32(), info.Codec)
+					processing = append(processing, info)
+				}}
+			})
+			w.firstConnectionHandled.Store(true)
+			ctx := xtest.Context(t)
+			readErr := errors.New("read error")
+			require.ErrorIs(t, w.Write(ctx, []PublicMessage{{SeqNo: 1, Data: iotest.ErrReader(readErr)}}), readErr)
+			require.NoError(t, w.Write(ctx, newTestMessages(2)))
+			require.ErrorIs(t, w.Write(ctx, newTestMessages(2)), errAddUnorderedMessages)
+			if !tc.recorded {
+				require.Empty(t, processing)
+
+				return
+			}
+			require.Len(t, processing, 3)
+			require.ErrorIs(t, processing[0].Error, readErr)
+			require.NoError(t, processing[1].Error)
+			require.ErrorIs(t, processing[2].Error, errAddUnorderedMessages)
+		})
+	}
+}

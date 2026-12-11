@@ -519,7 +519,7 @@ func TestOrchestratorOnAckReceivedIgnoresMissingPartition(t *testing.T) {
 		delete(multiWriter.orchestrator.buf.pendingMessagesIndex, 1)
 		delete(multiWriter.orchestrator.partitions, 1)
 		require.NotPanics(t, func() {
-			multiWriter.orchestrator.onAckReceivedNeedLock(1, 1)
+			multiWriter.orchestrator.onAckReceivedNeedLock(1, 1, &acks{})
 		})
 		require.Equal(t, 0, multiWriter.orchestrator.buf.inFlightMessages.Len())
 		require.Len(t, multiWriter.orchestrator.buf.messagesSema, 0)

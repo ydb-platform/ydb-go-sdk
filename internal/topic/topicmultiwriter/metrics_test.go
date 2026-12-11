@@ -6,10 +6,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/jonboulle/clockwork"
 	"github.com/stretchr/testify/require"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/background"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicmultiwriter/partitionchooser"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicmultiwriter/stubs"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicwritercommon"
@@ -95,8 +98,11 @@ func TestMultiWriterCounterEventsCountSplitConfirmations(t *testing.T) {
 			var (
 				o                 *orchestrator
 				messages, written int
+				ackDurations      []time.Duration
 			)
+			clock := clockwork.NewFakeClock()
 			cfg := &topicwriterinternal.WriterReconnectorConfig{}
+			topicwriterinternal.WithClock(clock)(cfg)
 			cfg.Tracer = &trace.Topic{
 				OnWriterAcceptedMessages: func(info trace.TopicWriterAcceptedMessagesInfo) {
 					require.True(t, o.mu.TryLock())
@@ -107,6 +113,11 @@ func TestMultiWriterCounterEventsCountSplitConfirmations(t *testing.T) {
 					require.True(t, o.mu.TryLock())
 					o.mu.Unlock()
 					written += info.MessagesCount
+				},
+				OnWriterMessageAcknowledged: func(info trace.TopicWriterMessageAcknowledgedInfo) {
+					require.True(t, o.mu.TryLock())
+					o.mu.Unlock()
+					ackDurations = append(ackDurations, info.Duration)
 				},
 			}
 			chooser := partitionchooser.NewBoundPartitionChooser()
@@ -127,6 +138,11 @@ func TestMultiWriterCounterEventsCountSplitConfirmations(t *testing.T) {
 				require.NoError(t, o.pushMessage(ctx, message{MessageWithDataContent: topicwritercommon.MessageWithDataContent{
 					PublicMessage: topicwritercommon.PublicMessage{SeqNo: seqNo},
 				}}))
+				// The split can confirm a SeqNo that an earlier writer sent, so the first message has no send time.
+				if seqNo > 1 {
+					o.buf.inFlightMessages.Back().Value.Timing.MarkSent(clock.Now())
+					clock.Advance(time.Second)
+				}
 			}
 
 			if tc.routeErr != nil {
@@ -134,6 +150,7 @@ func TestMultiWriterCounterEventsCountSplitConfirmations(t *testing.T) {
 			}
 			err := o.onPartitionSplit(0)
 			require.Equal(t, 2, written)
+			require.Equal(t, []time.Duration{2 * time.Second}, ackDurations)
 			if tc.routeErr != nil {
 				require.ErrorIs(t, err, tc.routeErr)
 			} else {
@@ -144,13 +161,74 @@ func TestMultiWriterCounterEventsCountSplitConfirmations(t *testing.T) {
 				require.NoError(t, child.waitInit(ctx, bg.Done()))
 				require.NoError(t, o.sender.step())
 				require.Len(t, writes, 1)
+				clock.Advance(4 * time.Second)
 				o.onAckReceived(childID, <-writes)
 				o.onAckReceived(0, 2)
 				require.Equal(t, 3, written)
+				require.Equal(t, []time.Duration{2 * time.Second, 5 * time.Second}, ackDurations)
 			}
 			require.Equal(t, 3, messages)
 		})
 	}
+}
+
+func TestMultiWriterDurationEventsAfterCapacityWait(t *testing.T) {
+	ctx, cancel := context.WithCancel(xtest.Context(t))
+	bg := background.NewWorker(ctx, "capacity wait test")
+	t.Cleanup(func() {
+		cancel()
+		require.NoError(t, bg.Close(context.Background(), nil))
+	})
+	clock := clockwork.NewFakeClock()
+	var (
+		waits      []time.Duration
+		processing []trace.TopicWriterMessageProcessedInfo
+	)
+	cfg := &topicwriterinternal.WriterReconnectorConfig{MaxQueueLen: 1}
+	topicwriterinternal.WithClock(clock)(cfg)
+	topicwriterinternal.WithCodec(rawtopiccommon.CodecGzip)(cfg)
+	cfg.Tracer = &trace.Topic{
+		OnWriterAcceptedMessages: func(info trace.TopicWriterAcceptedMessagesInfo) {
+			waits = append(waits, info.BufferWait)
+		},
+		OnWriterMessageProcessed: func(info trace.TopicWriterMessageProcessedInfo) {
+			processing = append(processing, info)
+		},
+	}
+	o := newOrchestrator(ctx, cancel, nil, bg, cfg, &MultiWriterConfig{
+		PartitionChooser: partitionchooser.NewByPartitionIDPartitionChooser(),
+	})
+	o.partitions[0] = &PartitionInfo{}
+	var first, second message
+	first.SeqNo, second.SeqNo = 1, 2
+	require.NoError(t, o.pushMessage(ctx, first))
+
+	startBlockedWrite := func(ctx context.Context, msg message) <-chan error {
+		blocked := &notifyingDoneContext{Context: ctx, observed: make(chan struct{}, 1)}
+		done := make(chan error, 1)
+		go func() { done <- o.pushMessage(blocked, msg) }()
+		<-blocked.observed
+
+		return done
+	}
+	cancelCtx, cancelWait := context.WithCancel(ctx)
+	cancelled := startBlockedWrite(cancelCtx, second)
+	cancelWait()
+	require.ErrorIs(t, <-cancelled, context.Canceled)
+
+	accepted := startBlockedWrite(ctx, second)
+	clock.Advance(3 * time.Second)
+	o.onAckReceived(0, 1)
+	require.NoError(t, <-accepted)
+
+	rejected := startBlockedWrite(ctx, first)
+	o.onAckReceived(0, 2)
+	require.ErrorIs(t, <-rejected, ErrUnorderedSeqNo)
+
+	require.Equal(t, []time.Duration{0, 3 * time.Second}, waits)
+	require.Len(t, processing, 1, "admitted gzip messages finish processing in their partition writer")
+	require.Equal(t, rawtopiccommon.CodecGzip.ToInt32(), processing[0].Codec)
+	require.ErrorIs(t, processing[0].Error, ErrUnorderedSeqNo)
 }
 
 type testWritersFactory func(topicwriterinternal.WriterReconnectorConfig) (writer, error)

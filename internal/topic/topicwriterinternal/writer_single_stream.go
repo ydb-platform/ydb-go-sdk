@@ -262,7 +262,7 @@ func (w *SingleStreamWriter) sendMessagesFromQueueToStreamLoop(ctx context.Conte
 			return
 		}
 
-		err = sendMessagesToStream(w.cfg.stream, w.cfg.maxBytesPerMessage, targetCodec, messages)
+		err = sendMessagesToStream(&w.cfg.WritersCommonConfig, w.cfg.stream, targetCodec, messages)
 
 		logCtx := w.cfg.LogContext
 		onSentComplete := gtrace.TopicOnWriterSendMessages(
@@ -333,8 +333,8 @@ type RawTopicWriterStream interface {
 }
 
 func sendMessagesToStream(
+	cfg *WritersCommonConfig,
 	stream RawTopicWriterStream,
-	maxBytesPerMessage int,
 	targetCodec rawtopiccommon.Codec,
 	messages []messageWithDataContent,
 ) error {
@@ -346,10 +346,13 @@ func sendMessagesToStream(
 	if err != nil {
 		return err
 	}
+	cfg.finishRequestProcessing(targetCodec, messages)
 
 	var rest *rawtopicwriter.WriteRequest
 	for request != nil {
-		request, rest = cutRequestBytes(request, maxBytesPerMessage)
+		request, rest = cutRequestBytes(request, cfg.maxBytesPerMessage)
+		cfg.markSent(messages[:len(request.Messages)])
+		messages = messages[len(request.Messages):]
 		err = stream.Send(request)
 		if err != nil {
 			return xerrors.WithStackTrace(fmt.Errorf("ydb: failed send write request: %w", err))

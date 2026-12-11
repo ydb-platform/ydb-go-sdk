@@ -5,10 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"time"
+
+	"github.com/jonboulle/clockwork"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/empty"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicwriter"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/gtrace"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicwritercommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xsync"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
@@ -36,6 +40,7 @@ type messageQueue struct {
 	AckCallback   func(seqNo int64)
 	tracer        *trace.Topic
 	writer        trace.TopicWriterInfo
+	clock         clockwork.Clock
 
 	hasNewMessages empty.Chan
 	closedErr      error
@@ -159,6 +164,7 @@ func (q *messageQueue) addMessageNeedLock(
 
 func (q *messageQueue) AcksReceived(acks []rawtopicwriter.WriteAck) error {
 	ackReceivedCounter := 0
+	var ackDurations []time.Duration
 	q.m.Lock()
 	defer func() {
 		q.m.Unlock()
@@ -169,14 +175,27 @@ func (q *messageQueue) AcksReceived(acks []rawtopicwriter.WriteAck) error {
 		if q.tracer != nil && ackReceivedCounter > 0 {
 			gtrace.TopicOnWriterWrittenMessages(q.tracer, q.writer, ackReceivedCounter)
 		}
+		for _, duration := range ackDurations {
+			gtrace.TopicOnWriterMessageAcknowledged(q.tracer, q.writer, duration)
+		}
 	}()
 	if q.closed {
 		return xerrors.WithStackTrace(errAckOnClosedMessageQueue)
 	}
 
+	var now time.Time
 	for i := range acks {
-		if err := q.ackReceivedNeedLock(acks[i].SeqNo); err != nil {
+		timing, err := q.ackReceivedNeedLock(acks[i].SeqNo)
+		if err != nil {
 			return err
+		}
+		if timing != nil && q.tracer != nil && q.tracer.OnWriterMessageAcknowledged != nil {
+			if now.IsZero() {
+				now = q.clock.Now()
+			}
+			if duration, ok := timing.AckDuration(now); ok {
+				ackDurations = append(ackDurations, duration)
+			}
 		}
 
 		if q.AckCallback != nil {
@@ -188,19 +207,20 @@ func (q *messageQueue) AcksReceived(acks []rawtopicwriter.WriteAck) error {
 	return nil
 }
 
-func (q *messageQueue) ackReceivedNeedLock(seqNo int64) error {
+func (q *messageQueue) ackReceivedNeedLock(seqNo int64) (*topicwritercommon.MessageTiming, error) {
 	orderID, ok := q.seqNoToOrderID[seqNo]
 	if !ok {
-		return xerrors.WithStackTrace(errAckUnexpectedMessage)
+		return nil, xerrors.WithStackTrace(errAckUnexpectedMessage)
 	}
 
-	if acked := q.messagesByOrder[orderID].acked; acked != nil {
-		close(acked)
+	message := q.messagesByOrder[orderID]
+	if message.acked != nil {
+		close(message.acked)
 	}
 	delete(q.seqNoToOrderID, seqNo)
 	delete(q.messagesByOrder, orderID)
 
-	return nil
+	return message.Timing, nil
 }
 
 func (q *messageQueue) StopAddNewMessages(reason error) {
