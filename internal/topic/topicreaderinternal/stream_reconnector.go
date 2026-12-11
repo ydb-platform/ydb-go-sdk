@@ -354,7 +354,6 @@ func (r *readerReconnector) traceReconnect(reason, err error) {
 	gtrace.TopicOnReaderReconnect(r.tracer, &logCtx, reason)(err)
 }
 
-//nolint:funlen
 func (r *readerReconnector) reconnect(ctx context.Context, request reconnectRequest) (err error) {
 	defer func() {
 		r.traceReconnect(request.reason, err)
@@ -538,6 +537,7 @@ func (r *readerReconnector) stream(ctx context.Context) (batchedStreamReader, er
 			reader = r.streamVal
 			err = r.streamErr
 		})
+
 		return reader, err
 	}
 }
