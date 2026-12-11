@@ -32,6 +32,8 @@ type topicCounterKey struct {
 	consumer string
 	name     string
 	topic    string
+	codec    string
+	outcome  string
 }
 
 // Each volume counter retains its existing bindings when this per-driver cache limit is reached.
@@ -55,6 +57,10 @@ func (c *topicCounterCache) bind(key topicCounterKey, counter Counter) func(int6
 	}
 	// An existing counter without Add is cached with a nil adder.
 
+	return c.store(key, add)
+}
+
+func (c *topicCounterCache) store(key topicCounterKey, add func(int64)) func(int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -117,6 +123,13 @@ func topic(config Config, rootDescriptors RegistryWithDescriptors) *topicCounter
 	vectors.written = writerCounter("written", "messages", "{message}", writerLabels...)
 	vectors.writerSessionErrors = writerCounter("session", "errors", "{error}",
 		append(writerLabels, "retry_decision", "status_code", vectors.errorType)...)
+	timerLabels := []string{endpointLabel, databaseLabel, topicPathLabel, writerNameLabel}
+	codecLabels := append(timerLabels, codecLabel, outcomeLabel, "error_type")
+	message := writer.WithSystem("message")
+	vectors.bufferWait = writer.WithSystem("buffer").WithSystem("wait").TimerVec("duration", timerLabels...)
+	vectors.processing = message.WithSystem("processing").TimerVec("duration", codecLabels...)
+	vectors.compression = writer.WithSystem("compression").TimerVec("duration", codecLabels...)
+	vectors.ack = message.WithSystem("ack").TimerVec("duration", timerLabels...)
 
 	return &vectors
 }
@@ -128,6 +141,7 @@ type topicCounterVectors struct {
 	received, delivered, bytes, sessionErrors CounterVec
 
 	sending, sendingBytes, written, writerSessionErrors CounterVec
+	bufferWait, processing, compression, ack            TimerVec
 }
 
 func (v *topicCounterVectors) bind(driver topicDriver) (t trace.Topic) {
