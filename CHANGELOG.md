@@ -1,3 +1,4 @@
+## v3.159.4
 * Fixed unary Topic operations ignoring driver retry settings and Topic trace hooks ignoring the driver's panic callback.
 
 ## v3.159.3
