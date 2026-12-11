@@ -85,6 +85,13 @@ func topic(config Config, rootDescriptors RegistryWithDescriptors) *topicCounter
 	if !ok {
 		registry = rootDescriptors
 	}
+	// Gauges use descriptors only with descriptor counters, so every instrument receives the same attribute names.
+	var gauges RegistryWithGaugeDescriptors
+	if registry != nil {
+		if gauges, ok = reader.(RegistryWithGaugeDescriptors); !ok {
+			gauges, _ = rootDescriptors.(RegistryWithGaugeDescriptors)
+		}
+	}
 	vectors := topicCounterVectors{
 		detailer: reader, descriptors: registry != nil,
 		readerName: "reader_name", errorType: "error_type",
@@ -105,6 +112,12 @@ func topic(config Config, rootDescriptors RegistryWithDescriptors) *topicCounter
 	vectors.bytes = counter("received", "bytes", "By", endpointLabel, databaseLabel, consumerLabel, vectors.readerName)
 	vectors.sessionErrors = counter("session", "errors", "{error}", endpointLabel, databaseLabel, consumerLabel,
 		vectors.readerName, "retry_decision", "status_code", vectors.errorType)
+	if gauges != nil {
+		vectors.partitionSessions = gauges.GaugeVecWithDescriptor(
+			"ydb.topic.reader.partition_session.count", "{session}", names...)
+	} else {
+		vectors.partitionSessions = reader.WithSystem("partition_session").GaugeVec("count", names...)
+	}
 
 	return &vectors
 }
@@ -114,6 +127,7 @@ type topicCounterVectors struct {
 	descriptors                               bool
 	readerName, errorType                     string
 	received, delivered, bytes, sessionErrors CounterVec
+	partitionSessions                         GaugeVec
 }
 
 func (v *topicCounterVectors) bind(driver topicDriver) (t trace.Topic) {
@@ -170,8 +184,21 @@ func (v *topicCounterVectors) bind(driver topicDriver) (t trace.Topic) {
 			v.sessionErrors.With(values).Inc()
 		}
 	}
+	t.OnReaderPartitionSessionsChanged = v.partitionSessionsChanged(driver)
 
 	return t
+}
+
+// partitionSessionsChanged applies every delta regardless of the detail mask:
+// a mask switched while sessions are open would otherwise leave the gauge unbalanced.
+func (v *topicCounterVectors) partitionSessionsChanged(
+	driver topicDriver,
+) func(trace.TopicReaderPartitionSessionsInfo) {
+	return func(info trace.TopicReaderPartitionSessionsInfo) {
+		values := v.labels(driver, info.Reader)
+		values["topic"] = info.Topic
+		v.partitionSessions.With(values).Add(float64(info.Delta))
+	}
 }
 
 func (v *topicCounterVectors) labels(driver topicDriver, info trace.TopicReaderInfo) map[string]string {

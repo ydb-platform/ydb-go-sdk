@@ -107,26 +107,46 @@ func TestWithTracesSelectsTopicDescriptorRegistry(t *testing.T) {
 	type rootConfig struct {
 		Config
 		RegistryWithDescriptors
+		RegistryWithGaugeDescriptors
 	}
 
-	const name = "ydb.topic.reader.session.errors"
+	const name, gaugeName = "ydb.topic.reader.session.errors", "ydb.topic.reader.partition_session.count"
 	details := trace.TopicListenerStreamEvents
 
 	t.Run("root descriptors with legacy scopes", func(t *testing.T) {
 		root := topicTestDescriptors{newTopicTestConfig(&details)}
-		WithTraces(rootConfig{Config: newTopicTestConfig(&details), RegistryWithDescriptors: root})
+		scoped := newTopicTestConfig(&details)
+		WithTraces(rootConfig{Config: scoped, RegistryWithDescriptors: root, RegistryWithGaugeDescriptors: root})
 		require.Len(t, root.vectors, 4)
 		require.Contains(t, root.vectors, name)
 		require.Equal(t, "{error}", root.vectors[name].unit)
+		require.NotContains(t, scoped.gauges, "custom_ydb_ydb_topic_reader_partition_session_count")
+		require.Len(t, root.gauges, 1)
+		require.Equal(t, "{session}", root.gauges[gaugeName].unit)
 	})
 
 	t.Run("scoped descriptors take precedence", func(t *testing.T) {
 		root := topicTestDescriptors{newTopicTestConfig(&details)}
 		scoped := topicTestDescriptors{newTopicTestConfig(&details)}
-		WithTraces(rootConfig{Config: scoped, RegistryWithDescriptors: root})
+		WithTraces(rootConfig{Config: scoped, RegistryWithDescriptors: root, RegistryWithGaugeDescriptors: root})
 		require.Empty(t, root.vectors)
 		require.Contains(t, scoped.vectors, name)
 		require.Equal(t, "{error}", scoped.vectors[name].unit)
+		require.Empty(t, root.gauges)
+		require.Equal(t, "{session}", scoped.gauges[gaugeName].unit)
+	})
+
+	t.Run("gauge descriptors need descriptor counters", func(t *testing.T) {
+		type gaugeRootConfig struct {
+			Config
+			RegistryWithGaugeDescriptors
+		}
+		root := topicTestDescriptors{newTopicTestConfig(&details)}
+		scoped := newTopicTestConfig(&details)
+		WithTraces(gaugeRootConfig{Config: scoped, RegistryWithGaugeDescriptors: root})
+		require.Empty(t, root.gauges)
+		require.Equal(t, []string{"endpoint", "database", "topic", "consumer", "reader_name"},
+			scoped.gauges["custom_ydb_ydb_topic_reader_partition_session_count"].names)
 	})
 }
 
@@ -134,26 +154,30 @@ func TestTopicCounterRegistryContract(t *testing.T) {
 	for _, tc := range []struct {
 		name                                      string
 		received, delivered, bytes, sessionErrors string
+		partitionSessions                         string
 		readerNameLabel, errorTypeLabel           string
 		messageUnit, bytesUnit, errorUnit         string
+		sessionUnit                               string
 		descriptors                               bool
 	}{
 		{
-			name:            "legacy",
-			received:        "custom_ydb_topic_reader_received_messages",
-			delivered:       "custom_ydb_topic_reader_delivered_messages",
-			bytes:           "custom_ydb_topic_reader_received_bytes",
-			sessionErrors:   "custom_ydb_topic_reader_session_errors",
-			readerNameLabel: "reader_name", errorTypeLabel: "error_type",
+			name:              "legacy",
+			received:          "custom_ydb_topic_reader_received_messages",
+			delivered:         "custom_ydb_topic_reader_delivered_messages",
+			bytes:             "custom_ydb_topic_reader_received_bytes",
+			sessionErrors:     "custom_ydb_topic_reader_session_errors",
+			partitionSessions: "custom_ydb_topic_reader_partition_session_count",
+			readerNameLabel:   "reader_name", errorTypeLabel: "error_type",
 		},
 		{
-			name:            "descriptor",
-			received:        "ydb.topic.reader.received.messages",
-			delivered:       "ydb.topic.reader.delivered.messages",
-			bytes:           "ydb.topic.reader.received.bytes",
-			sessionErrors:   "ydb.topic.reader.session.errors",
-			readerNameLabel: "reader.name", errorTypeLabel: "error.type",
-			messageUnit: "{message}", bytesUnit: "By", errorUnit: "{error}",
+			name:              "descriptor",
+			received:          "ydb.topic.reader.received.messages",
+			delivered:         "ydb.topic.reader.delivered.messages",
+			bytes:             "ydb.topic.reader.received.bytes",
+			sessionErrors:     "ydb.topic.reader.session.errors",
+			partitionSessions: "ydb.topic.reader.partition_session.count",
+			readerNameLabel:   "reader.name", errorTypeLabel: "error.type",
+			messageUnit: "{message}", bytesUnit: "By", errorUnit: "{error}", sessionUnit: "{session}",
 			descriptors: true,
 		},
 	} {
@@ -200,6 +224,15 @@ func TestTopicCounterRegistryContract(t *testing.T) {
 				},
 				&topicTestCounter{labels: listenerError, incs: 1},
 			)
+			require.Equal(t, map[string]*topicTestGaugeVector{tc.partitionSessions: {
+				registrations: 1, unit: tc.sessionUnit, names: messageLabelNames,
+				gauges: []*topicTestGauge{
+					{labels: pullMessages, adds: []float64{1}},
+					{labels: pullMessages, adds: []float64{1}},
+					{labels: pullMessages, adds: []float64{-2}},
+					{labels: listenerMessages, adds: []float64{1}},
+				},
+			}}, cfg.gauges)
 		})
 	}
 }
@@ -225,6 +258,10 @@ func emitTopicContractEvents(registry Config) {
 	gtrace.TopicOnReaderDeliveredMessages(&tr, listener, "/payments", 2)
 	gtrace.TopicOnReaderReceivedBytes(&tr, listener, 40)
 	gtrace.TopicOnReaderSessionError(&tr, listener, false, disconnected)
+	gtrace.TopicOnReaderPartitionSessionsChanged(&tr, pull, "/orders", 1)
+	gtrace.TopicOnReaderPartitionSessionsChanged(&tr, pull, "/orders", 1)
+	gtrace.TopicOnReaderPartitionSessionsChanged(&tr, pull, "/orders", -2)
+	gtrace.TopicOnReaderPartitionSessionsChanged(&tr, listener, "/payments", 1)
 }
 
 func requireTopicCounter(
@@ -273,14 +310,36 @@ func TestTopicCounterDetails(t *testing.T) {
 				gtrace.TopicOnReaderDeliveredMessages(&tr, reader, "/orders", 1)
 				gtrace.TopicOnReaderReceivedBytes(&tr, reader, 1)
 				gtrace.TopicOnReaderSessionError(&tr, reader, false, errors.New("failure"))
+				gtrace.TopicOnReaderPartitionSessionsChanged(&tr, reader, "/orders", 1)
 				after := cfg.calls()
 				for _, name := range []string{"received_messages", "delivered_messages", "received_bytes"} {
 					require.Equal(t, messages, after[name] > before[name], name)
 				}
 				require.Equal(t, listener && tc.listener, after["session_errors"] > before["session_errors"])
+				require.Greater(t, after["partition_session_count"], before["partition_session_count"])
 			}
 		})
 	}
+}
+
+func TestTopicPartitionSessionGaugeStaysBalancedAcrossDetailChanges(t *testing.T) {
+	details := trace.DetailsAll
+	cfg := newTopicTestConfig(&details)
+	tr := topic(cfg, nil).bind(topicTestDriver(""))
+	for _, listener := range []bool{false, true} {
+		reader := trace.TopicReaderInfo{Listener: listener}
+		gtrace.TopicOnReaderPartitionSessionsChanged(&tr, reader, "/orders", 1)
+		details = 0
+		gtrace.TopicOnReaderPartitionSessionsChanged(&tr, reader, "/orders", 1)
+		gtrace.TopicOnReaderPartitionSessionsChanged(&tr, reader, "/orders", -1)
+		details = trace.DetailsAll
+		gtrace.TopicOnReaderPartitionSessionsChanged(&tr, reader, "/orders", -1)
+	}
+	var adds []float64
+	for _, gauge := range cfg.gauges["custom_ydb_topic_reader_partition_session_count"].gauges {
+		adds = append(adds, gauge.adds...)
+	}
+	require.Equal(t, []float64{1, 1, -1, -1, 1, 1, -1, -1}, adds)
 }
 
 func TestTopicDriversShareVectorsAndBindSeparateLabels(t *testing.T) {
@@ -421,10 +480,14 @@ type topicTestConfig struct {
 	scope   string
 	mask    *trace.Details
 	vectors map[string]*topicTestVector
+	gauges  map[string]*topicTestGaugeVector
 }
 
 func newTopicTestConfig(mask *trace.Details) topicTestConfig {
-	return topicTestConfig{scope: "custom_ydb", mask: mask, vectors: make(map[string]*topicTestVector)}
+	return topicTestConfig{
+		scope: "custom_ydb", mask: mask,
+		vectors: make(map[string]*topicTestVector), gauges: make(map[string]*topicTestGaugeVector),
+	}
 }
 
 func (c topicTestConfig) Details() trace.Details { return *c.mask }
@@ -443,8 +506,30 @@ func (c topicTestConfig) calls() map[string]int {
 			calls[name] += len(counter.adds) + counter.incs
 		}
 	}
+	for name, v := range c.gauges {
+		name = strings.TrimPrefix(name, "custom_ydb_topic_reader_")
+		for _, gauge := range v.gauges {
+			calls[name] += len(gauge.adds)
+		}
+	}
 
 	return calls
+}
+
+func (c topicTestConfig) GaugeVec(name string, names ...string) GaugeVec {
+	return c.gauge(c.scope+"_"+name, "", names)
+}
+
+func (c topicTestConfig) gauge(name, unit string, names []string) GaugeVec {
+	if v := c.gauges[name]; v != nil {
+		v.registrations++
+
+		return v
+	}
+	v := &topicTestGaugeVector{unit: unit, names: names, registrations: 1}
+	c.gauges[name] = v
+
+	return v
 }
 
 func (c topicTestConfig) CounterVec(name string, names ...string) CounterVec {
@@ -472,6 +557,33 @@ func (c topicTestDescriptors) WithSystem(scope string) Config {
 func (c topicTestDescriptors) CounterVecWithDescriptor(name, unit string, names ...string) CounterVec {
 	return c.vector(name, unit, names)
 }
+
+func (c topicTestDescriptors) GaugeVecWithDescriptor(name, unit string, names ...string) GaugeVec {
+	return c.gauge(name, unit, names)
+}
+
+type topicTestGaugeVector struct {
+	registrations int
+	unit          string
+	names         []string
+	gauges        []*topicTestGauge
+}
+
+func (v *topicTestGaugeVector) With(labels map[string]string) Gauge {
+	gauge := &topicTestGauge{labels: labels}
+	v.gauges = append(v.gauges, gauge)
+
+	return gauge
+}
+
+type topicTestGauge struct {
+	labels map[string]string
+	adds   []float64
+	sets   []float64
+}
+
+func (g *topicTestGauge) Add(delta float64) { g.adds = append(g.adds, delta) }
+func (g *topicTestGauge) Set(value float64) { g.sets = append(g.sets, value) }
 
 type topicTestVector struct {
 	registrations int
