@@ -142,6 +142,30 @@ func TestMessageSizeErrorsKeepEndpoint(t *testing.T) {
 	}
 }
 
+func TestServerMessageSizeErrorsKeepEndpoint(t *testing.T) {
+	for _, msg := range []string{
+		"SERVER: Received message larger than max (200 vs. 100)",
+		"SERVER: Sent message larger than max (200 vs. 100)",
+	} {
+		t.Run(msg, func(t *testing.T) {
+			b := newRPCBalancer(t, grpc.WithUnaryInterceptor(func(
+				_ context.Context, method string, _, _ any, _ *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption,
+			) error {
+				if method == "/test/oversized" {
+					return grpcStatus.Error(grpcCodes.ResourceExhausted, msg)
+				}
+
+				return nil
+			}))
+			ctx := endpoint.WithNodeID(t.Context(), 1, endpoint.WithFallback(false))
+
+			err := b.Invoke(ctx, "/test/oversized", nil, nil)
+			require.True(t, xerrors.IsTransportError(err, grpcCodes.ResourceExhausted), "%v", err)
+			require.NoError(t, b.Invoke(ctx, "/test/valid", nil, nil))
+		})
+	}
+}
+
 func TestResourceExhaustedRoutesNextRPCToSpare(t *testing.T) {
 	ctx := t.Context()
 	const spare = "node3:2135"
