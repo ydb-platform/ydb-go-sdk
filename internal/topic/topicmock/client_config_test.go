@@ -2,6 +2,8 @@ package topicmock_test
 
 import (
 	"context"
+	"errors"
+	"io"
 	"sync/atomic"
 	"testing"
 
@@ -86,7 +88,7 @@ func TestTopicReaderTraceUsesDriverPanicCallback(t *testing.T) {
 	ctx := sf.Context(e)
 	const panicValue = "reader start hook panicked"
 	var recovered any
-	db, err := ydb.Open(ctx, topicmock.GrpcMockTopicConnString(e, &Ydb_Topic_V1.UnimplementedTopicServiceServer{}),
+	db, err := ydb.Open(ctx, topicmock.GrpcMockTopicConnString(e, &topicServerWithReadSession{}),
 		ydb.WithPanicCallback(func(value any) { recovered = value }),
 		ydb.WithTraceTopic(trace.Topic{OnReaderStart: func(trace.TopicReaderStartInfo) { panic(panicValue) }}),
 	)
@@ -97,6 +99,7 @@ func TestTopicReaderTraceUsesDriverPanicCallback(t *testing.T) {
 		reader, startErr := db.Topic().StartReader("test-consumer", topicoptions.ReadTopic("test-topic"))
 		require.NoError(t, startErr)
 		t.Cleanup(func() { _ = reader.Close(context.Background()) })
+		require.NoError(t, reader.WaitInit(ctx))
 	})
 	require.Equal(t, panicValue, recovered)
 }
@@ -118,4 +121,31 @@ func (s *topicServerWithTransientDescribeFailure) DescribeTopic(
 	}
 
 	return topicwritetest.DescribeTopicResponse(req.GetPath(), nil)
+}
+
+type topicServerWithReadSession struct {
+	Ydb_Topic_V1.UnimplementedTopicServiceServer
+}
+
+func (*topicServerWithReadSession) StreamRead(stream Ydb_Topic_V1.TopicService_StreamReadServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	if err := stream.Send(&Ydb_Topic.StreamReadMessage_FromServer{
+		Status: Ydb.StatusIds_SUCCESS,
+		ServerMessage: &Ydb_Topic.StreamReadMessage_FromServer_InitResponse{
+			InitResponse: &Ydb_Topic.StreamReadMessage_InitResponse{SessionId: "test-session"},
+		},
+	}); err != nil {
+		return err
+	}
+	for {
+		_, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
