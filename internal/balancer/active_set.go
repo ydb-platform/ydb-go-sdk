@@ -3,8 +3,15 @@ package balancer
 import (
 	"cmp"
 	"slices"
+	"time"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
+)
+
+const (
+	initialActiveTarget = 2
+	activeLoadPerConn   = 25
+	activeGrowthDelay   = time.Second
 )
 
 type activeSelectionRank int
@@ -15,8 +22,8 @@ const (
 	previouslyBannedRank activeSelectionRank = newCandidateRank + 1
 )
 
-func (b *Balancer) activeRanks(state *connectionsState) map[endpoint.Key]activeSelectionRank {
-	if b.policy.MaxConnections() <= 0 || len(state.All()) == 0 {
+func activeRanks(state *connectionsState) map[endpoint.Key]activeSelectionRank {
+	if len(state.All()) == 0 {
 		return nil
 	}
 	snapshot := state.snapshot.Load()
@@ -28,8 +35,8 @@ func (b *Balancer) activeRanks(state *connectionsState) map[endpoint.Key]activeS
 	return ranks
 }
 
-func (b *Balancer) discoveryRanks(previous *connectionsState) map[endpoint.Key]activeSelectionRank {
-	ranks := b.activeRanks(previous)
+func discoveryRanks(previous *connectionsState) map[endpoint.Key]activeSelectionRank {
+	ranks := activeRanks(previous)
 	if ranks == nil {
 		return nil
 	}
@@ -44,24 +51,52 @@ func (b *Balancer) discoveryRanks(previous *connectionsState) map[endpoint.Key]a
 }
 
 func (b *Balancer) refreshActiveSet(current *connectionsState) {
-	active := current.snapshot.Load().active
-	if b.policy.MaxConnections() > 0 {
-		active = b.selectActive(current, b.activeRanks(current))
+	next := *current.snapshot.Load()
+	if len(next.active) < current.eligible {
+		next.active = b.selectActive(current, activeRanks(current), next.activeTarget)
 	}
-	current.Refresh(active)
+	current.Refresh(next)
+}
+
+func (b *Balancer) maybeGrow(current *connectionsState, load int64) {
+	snapshot := current.snapshot.Load()
+	if load <= int64(snapshot.activeTarget)*activeLoadPerConn {
+		return
+	}
+	limit := current.eligible
+	if cap := b.policy.MaxConnections(); cap > 0 {
+		limit = min(limit, cap)
+	}
+	if snapshot.activeTarget >= limit || b.now().Before(snapshot.nextGrowth) || !b.mu.TryLock() {
+		return
+	}
+	defer b.mu.Unlock()
+
+	if b.connections() != current || current.snapshot.Load() != snapshot {
+		return
+	}
+	target := snapshot.activeTarget
+	step := max(2, (3*target+9)/10)
+	target += min(step, limit-target)
+	active := b.selectActive(current, activeRanks(current), target)
+	current.Refresh(electionSnapshot{
+		active:       active,
+		activeTarget: target,
+		nextGrowth:   b.now().Add(activeGrowthDelay),
+	})
 }
 
 func (b *Balancer) selectActive(
 	current *connectionsState,
 	ranks map[endpoint.Key]activeSelectionRank,
+	target int,
 ) []*balancerConn {
-	limit := b.policy.MaxConnections()
 	candidates := current.discovered
-	if limit > 0 || slices.ContainsFunc(candidates, current.excluded) {
+	if len(candidates) != current.eligible || current.eligible > target {
 		// Discovery owns a pool reference for every entry in the original slice.
 		candidates = slices.DeleteFunc(slices.Clone(candidates), current.excluded)
 	}
-	if limit <= 0 {
+	if len(candidates) <= target {
 		return candidates
 	}
 	b.shuffle(len(candidates), func(i, j int) {
@@ -84,5 +119,5 @@ func (b *Balancer) selectActive(
 		return cmp.Compare(ranks[a.priority.Key], ranks[b.priority.Key])
 	})
 
-	return candidates[:min(limit, len(candidates))]
+	return candidates[:target]
 }

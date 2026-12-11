@@ -69,11 +69,11 @@ func TestSelectActiveEndpointsUsesPriorityBeforeStickiness(t *testing.T) {
 
 	selected, selectedPriorities := selectActiveEndpoints(
 		t, makeConnectionsState(previous),
-		endpoints, priorities, 3, noShuffle,
+		endpoints, priorities, 2, noShuffle,
 	)
 
-	require.Equal(t, []endpoint.Endpoint{endpoints[1], endpoints[0], endpoints[2]}, selected)
-	require.Equal(t, []policy.EndpointPriority{priorities[1], priorities[0], priorities[2]}, selectedPriorities)
+	require.Equal(t, []endpoint.Endpoint{endpoints[1], endpoints[0]}, selected)
+	require.Equal(t, []policy.EndpointPriority{priorities[1], priorities[0]}, selectedPriorities)
 }
 
 func TestSelectActiveEndpointsFillsFromFallbackPriority(t *testing.T) {
@@ -134,10 +134,10 @@ func TestSelectActiveEndpointsUsesPriorityBeforePreviousBans(t *testing.T) {
 
 	selected, _ := selectActiveEndpoints(
 		t, makeConnectionsState(previous),
-		endpoints, priorities, 3, noShuffle,
+		endpoints, priorities, 2, noShuffle,
 	)
 
-	require.Equal(t, []endpoint.Endpoint{endpoints[1], endpoints[0], endpoints[2]}, selected)
+	require.Equal(t, []endpoint.Endpoint{endpoints[1], endpoints[0]}, selected)
 }
 
 func TestSelectActiveEndpointsExcludesIneligibleEndpoints(t *testing.T) {

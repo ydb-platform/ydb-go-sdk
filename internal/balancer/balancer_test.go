@@ -148,7 +148,7 @@ func TestApplyDiscoveredEndpoints(t *testing.T) {
 	pin := endpoint.WithNodeID(ctx, 1, endpoint.WithFallback(false))
 	old, err := b.acquireConn(pin)
 	require.NoError(t, err)
-	defer old.InFlight.Add(-1)
+	defer b.releaseConn(old)
 
 	e3 := endpoint.New("e3.example:2135", endpoint.WithIPV6([]string{"2001:db8::3"}), endpoint.WithID(1))
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e2, e3}, ""))
@@ -246,7 +246,7 @@ func TestBanReplacesActiveNode(t *testing.T) {
 
 	pinned, err := b.acquireConn(endpoint.WithNodeID(ctx, 2, endpoint.WithFallback(false)))
 	require.NoError(t, err)
-	defer pinned.InFlight.Add(-1)
+	defer b.releaseConn(pinned)
 
 	first := b.connections().Next()
 	b.ban(ctx, first, errors.New("overloaded"))
@@ -292,7 +292,7 @@ func TestDiscoveryRestoresPreferredActiveNode(t *testing.T) {
 
 			fallback, err := b.acquireConn(ctx)
 			require.NoError(t, err)
-			defer fallback.InFlight.Add(-1)
+			defer b.releaseConn(fallback)
 			require.Equal(t, endpoints[1].Key(), fallback.Endpoint().Key())
 
 			if refresh.full {
@@ -317,9 +317,15 @@ func TestDiscoveryRestoresPreferredActiveNode(t *testing.T) {
 
 func TestAcquireConnDoesNotWaitForDiscoveryLock(t *testing.T) {
 	ctx := t.Context()
-	cfg := config.New(config.WithBalancer(userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 1)))
+	cfg := config.New(config.WithBalancer(userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 4)))
 	b := newTestBalancer(t, cfg)
-	require.NoError(t, b.applyDiscoveredEndpoints(ctx, activeSetEndpoints(1), ""))
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, activeSetEndpoints(1, 2, 3, 4), ""))
+	for range 50 {
+		cc, err := b.acquireConn(ctx)
+		require.NoError(t, err)
+		defer b.releaseConn(cc)
+	}
+	require.Len(t, activeNodeIDs(b), 2)
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -584,6 +590,7 @@ func TestWithNodeIDCountsRPC(t *testing.T) {
 		t.Fatal("pinned RPC did not enter transport")
 	}
 	require.EqualValues(t, 1, target.InFlight.Load())
+	require.EqualValues(t, 1, b.inFlight.Load())
 	candidates := b.connections().snapshot.Load().rpcCandidates
 	require.Len(t, candidates, 2)
 	for _, candidate := range candidates {
@@ -593,6 +600,7 @@ func TestWithNodeIDCountsRPC(t *testing.T) {
 	close(release)
 	require.NoError(t, <-result)
 	require.Zero(t, target.InFlight.Load())
+	require.Zero(t, b.inFlight.Load())
 }
 
 func TestWithNodeIDUnavailable(t *testing.T) {
@@ -1078,7 +1086,7 @@ func TestBalancerSelectsHealthyFallbackAfterBans(t *testing.T) {
 		},
 	)
 	var bannedNodeIDs []uint32
-	cfg := config.New(config.WithTrace(trace.Driver{
+	cfg := config.New(config.WithBalancer(p), config.WithTrace(trace.Driver{
 		OnConnBan: func(info trace.DriverConnBanStartInfo) func(trace.DriverConnBanDoneInfo) {
 			bannedNodeIDs = append(bannedNodeIDs, info.Endpoint.NodeID())
 
@@ -1087,12 +1095,15 @@ func TestBalancerSelectsHealthyFallbackAfterBans(t *testing.T) {
 	}))
 	pool := conn.NewPool(ctx, cfg)
 	defer func() { require.NoError(t, pool.RemoveRef(ctx)) }()
-	balancer := &Balancer{driverConfig: cfg, pool: pool, policy: p}
+	balancer := newBalancer(cfg, pool)
+	balancer.shuffle = noShuffle
 	balancer.connectionsState.Store(balancer.newConnectionsStateWithPolicy(
 		[]*balancerConn{preferred, firstFallback, secondFallback}, policy.Info{},
 	))
+	require.Equal(t, []uint32{1, 2}, activeNodeIDs(balancer))
 
 	balancer.ban(ctx, preferred, errors.New("preferred unavailable"))
+	require.ElementsMatch(t, []uint32{2, 3}, activeNodeIDs(balancer))
 	selected, err := balancer.nextConn(ctx)
 	require.NoError(t, err)
 	require.True(t, selected == firstFallback || selected == secondFallback)
@@ -1268,6 +1279,7 @@ func TestStreamCreationErrorReleasesLoadOnce(t *testing.T) {
 			_, err := b.NewStream(endpoint.WithNodeID(t.Context(), 1), &grpc.StreamDesc{}, "/test")
 			require.ErrorIs(t, err, context.Canceled)
 			require.Zero(t, b.connections().connByNodeID[1].InFlight.Load())
+			require.Zero(t, b.inFlight.Load())
 		})
 	}
 }
@@ -2019,7 +2031,7 @@ func dialWhoAmI(tb testing.TB, balancer *Balancer, nodeID uint32) {
 func (b *Balancer) nextConn(ctx context.Context) (*balancerConn, error) {
 	c, err := b.acquireConn(ctx)
 	if err == nil {
-		c.InFlight.Add(-1)
+		b.releaseConn(c)
 	}
 
 	return c, err
@@ -2207,6 +2219,8 @@ func TestBalancerConnectionTTLParksTransportsAfterNetworkLoss(t *testing.T) {
 	balancer, err := New(ctx, cfg, pool, discoveryConfig.WithInterval(0))
 	require.NoError(t, err)
 
+	discovered := balancer.connections().All()
+	require.Len(t, discovered, len(nodeIDs))
 	dialWhoAmI(t, balancer, nodeIDs[0])
 	server.Close()
 
@@ -2237,9 +2251,11 @@ func TestBalancerConnectionTTLParksTransportsAfterNetworkLoss(t *testing.T) {
 		return true
 	}, 5*time.Second, 10*time.Millisecond)
 
-	require.ElementsMatch(t, nodeIDs, activeNodeIDs(balancer),
-		"parking must keep Discovery wrappers in the balancer",
-	)
+	for _, cc := range discovered {
+		require.Same(t, cc, balancer.connections().connByNodeID[cc.NodeID()],
+			"parking must keep Discovery wrappers in the balancer",
+		)
+	}
 	require.NoError(t, balancer.Close(ctx))
 
 	for _, nodeID := range nodeIDs {
