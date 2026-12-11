@@ -322,14 +322,14 @@ func emitTopicContractEvents(registry Config) {
 	named := trace.TopicWriterInfo{Topic: "orders", WriterName: "billing"}
 	unnamed := trace.TopicWriterInfo{Topic: "/db/./payments/"}
 	for _, n := range []int{0, -1} {
-		gtrace.TopicOnWriterAcceptedMessages(&tr, named, n, n)
+		gtrace.TopicOnWriterAcceptedMessages(&tr, named, n, n, 0)
 		gtrace.TopicOnWriterWrittenMessages(&tr, named, n)
 	}
 	gtrace.TopicOnWriterSessionError(&tr, named, true, nil)
-	gtrace.TopicOnWriterAcceptedMessages(&tr, named, 5, 500)
+	gtrace.TopicOnWriterAcceptedMessages(&tr, named, 5, 500, 0)
 	gtrace.TopicOnWriterWrittenMessages(&tr, named, 4)
 	gtrace.TopicOnWriterSessionError(&tr, named, true, disconnected)
-	gtrace.TopicOnWriterAcceptedMessages(&tr, unnamed, 1, 0)
+	gtrace.TopicOnWriterAcceptedMessages(&tr, unnamed, 1, 0, 0)
 	gtrace.TopicOnWriterSessionError(&tr, unnamed, false, disconnected)
 }
 
@@ -390,7 +390,7 @@ func TestTopicCounterDetails(t *testing.T) {
 			}
 			before := cfg.calls()
 			writer := trace.TopicWriterInfo{Topic: "/orders"}
-			gtrace.TopicOnWriterAcceptedMessages(&tr, writer, 1, 1)
+			gtrace.TopicOnWriterAcceptedMessages(&tr, writer, 1, 1, 0)
 			gtrace.TopicOnWriterWrittenMessages(&tr, writer, 1)
 			gtrace.TopicOnWriterSessionError(&tr, writer, false, errors.New("failure"))
 			after := cfg.calls()

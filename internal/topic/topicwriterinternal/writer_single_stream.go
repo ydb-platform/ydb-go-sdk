@@ -169,6 +169,7 @@ func (w *SingleStreamWriter) initStream() (err error) {
 		w.allowedCodecs,
 		w.cfg.compressorCount,
 		w.cfg.Tracer,
+		w.cfg.TopicWriterInfo,
 		w.cfg.reconnectorInstanceID,
 		w.SessionID,
 	)

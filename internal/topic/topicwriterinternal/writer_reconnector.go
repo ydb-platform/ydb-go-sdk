@@ -408,7 +408,7 @@ func (w *WriterReconnector) writeCommon(
 		for i := range messages {
 			bytes += messages[i].BufUncompressedSize
 		}
-		gtrace.TopicOnWriterAcceptedMessages(w.cfg.Tracer, w.cfg.TopicWriterInfo, len(messages), bytes)
+		gtrace.TopicOnWriterAcceptedMessages(w.cfg.Tracer, w.cfg.TopicWriterInfo, len(messages), bytes, 0)
 	}
 	defer func() {
 		if resErr != nil {
@@ -479,6 +479,7 @@ func (w *WriterReconnector) createMessagesWithContent(messages []PublicMessage) 
 	onCompressDone := gtrace.TopicOnWriterCompressMessages(
 		w.cfg.Tracer,
 		&logCtx,
+		w.cfg.TopicWriterInfo,
 		w.writerInstanceID,
 		sessionID,
 		w.cfg.forceCodec.ToInt32(),

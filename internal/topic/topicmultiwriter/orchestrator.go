@@ -254,7 +254,7 @@ func (o *orchestrator) pushMessage(ctx context.Context, msg message) (err error)
 	}
 	acquired = false
 	if tracer := o.writerCfg.Tracer; tracer != nil {
-		gtrace.TopicOnWriterAcceptedMessages(tracer, o.writerCfg.TopicWriterInfo, 1, msg.BufUncompressedSize)
+		gtrace.TopicOnWriterAcceptedMessages(tracer, o.writerCfg.TopicWriterInfo, 1, msg.BufUncompressedSize, 0)
 	}
 
 	return nil
@@ -407,6 +407,7 @@ func (o *orchestrator) saveMessageContent(msg *message) error {
 	onCompressDone := gtrace.TopicOnWriterCompressMessages(
 		tracer,
 		&logCtx,
+		o.writerCfg.TopicWriterInfo,
 		o.multiWriterCfg.ProducerIDPrefix,
 		"",
 		rawtopiccommon.CodecRaw.ToInt32(),

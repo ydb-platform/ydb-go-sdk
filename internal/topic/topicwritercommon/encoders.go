@@ -217,6 +217,7 @@ type EncoderSelector struct {
 	m *MultiEncoder
 
 	tracer              *trace.Topic
+	writer              trace.TopicWriterInfo
 	writerReconnectorID string
 	sessionID           string
 
@@ -234,6 +235,7 @@ func NewEncoderSelector(
 	allowedCodecs rawtopiccommon.SupportedCodecs,
 	parallelCompressors int,
 	tracer *trace.Topic,
+	writer trace.TopicWriterInfo,
 	writerReconnectorID, sessionID string,
 ) EncoderSelector {
 	if parallelCompressors <= 0 {
@@ -245,6 +247,7 @@ func NewEncoderSelector(
 		parallelCompressors:    parallelCompressors,
 		measureIntervalBatches: CodecMeasureIntervalBatches,
 		tracer:                 tracer,
+		writer:                 writer,
 		writerReconnectorID:    writerReconnectorID,
 		sessionID:              sessionID,
 		logContext:             logContext,
@@ -261,6 +264,7 @@ func (s *EncoderSelector) CompressMessages(messages []MessageWithDataContent) (r
 		onCompressDone := gtrace.TopicOnWriterCompressMessages(
 			s.tracer,
 			&logCtx,
+			s.writer,
 			s.writerReconnectorID,
 			s.sessionID,
 			codec.ToInt32(),
@@ -370,6 +374,7 @@ func (s *EncoderSelector) measureCodecs(messages []MessageWithDataContent) (rawt
 		onCompressDone := gtrace.TopicOnWriterCompressMessages(
 			s.tracer,
 			&logCtx,
+			s.writer,
 			s.writerReconnectorID,
 			s.sessionID,
 			codec.ToInt32(),
