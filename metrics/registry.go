@@ -24,3 +24,13 @@ type Registry interface {
 	// If histogram by args nothing - create and return newest histogram
 	HistogramVec(name string, buckets []float64, labelNames ...string) HistogramVec
 }
+
+// RegistryWithDescriptors is an optional Registry capability for creating
+// counters with a complete instrument name and unit. With on the returned
+// vector may receive a subset of the declared label names. An omitted name
+// means the attribute is absent.
+//
+// Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
+type RegistryWithDescriptors interface {
+	CounterVecWithDescriptor(name, unit string, labelNames ...string) CounterVec
+}

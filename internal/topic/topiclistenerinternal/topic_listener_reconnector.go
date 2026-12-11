@@ -12,6 +12,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/background"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/empty"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/retry"
 )
@@ -92,9 +93,10 @@ func (lr *TopicListenerReconnector) Close(ctx context.Context, reason error) err
 func (lr *TopicListenerReconnector) run(ctx context.Context) {
 	defer close(lr.stopped)
 
+	var stop bool
 	sl, err := lr.connectStream(ctx)
 	if err != nil {
-		sl, err = lr.retryConnect(ctx, err)
+		sl, stop, err = lr.retryConnect(ctx, err)
 	}
 	lr.completeConnection(err)
 
@@ -103,13 +105,11 @@ func (lr *TopicListenerReconnector) run(ctx context.Context) {
 		if !reconnect {
 			return
 		}
-		sl, err = lr.retryConnect(ctx, reason)
+		sl, stop, err = lr.retryConnect(ctx, reason)
 	}
-
-	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
-		return
+	if stop {
+		lr.stopWithError(ctx, err)
 	}
-	lr.stopWithError(ctx, err)
 }
 
 func (lr *TopicListenerReconnector) waitAndRetireStream(
@@ -153,17 +153,20 @@ func (lr *TopicListenerReconnector) stopWithError(ctx context.Context, reason er
 	<-lr.background.Done()
 }
 
-func (lr *TopicListenerReconnector) retryConnect(ctx context.Context, reason error) (*streamListener, error) {
+// The boolean reports a terminal failure. A caller cancellation also returns an error.
+func (lr *TopicListenerReconnector) retryConnect(ctx context.Context, reason error) (*streamListener, bool, error) {
 	firstAttempt := true
 	retryOptions := append(slices.Clip(lr.streamConfig.retryOptions), retry.WithIdempotent(true))
 
-	return retry.RetryWithResult(ctx, func(ctx context.Context) (*streamListener, error) {
+	stream, err := retry.RetryWithResult(ctx, func(ctx context.Context) (*streamListener, error) {
 		if firstAttempt {
 			firstAttempt = false
 
+			// The first invocation feeds the existing failure to the retry policy.
 			return nil, lr.asRetryError(reason)
 		}
 
+		lr.countSessionError(ctx, true, reason)
 		sl, err := lr.connectStream(ctx)
 		if err == nil {
 			return sl, nil
@@ -172,6 +175,30 @@ func (lr *TopicListenerReconnector) retryConnect(ctx context.Context, reason err
 
 		return nil, lr.asRetryError(reason)
 	}, retryOptions...)
+	ctxErr := ctx.Err()
+	stop := err != nil && (ctxErr == nil || !errors.Is(err, ctxErr))
+	if stop {
+		lr.countSessionError(ctx, false, reason)
+	}
+
+	return stream, stop, err
+}
+
+func (lr *TopicListenerReconnector) countSessionError(ctx context.Context, retry bool, reason error) {
+	cfg := lr.streamConfig
+	if cfg.Tracer.OnReaderSessionError == nil || reason == nil {
+		return
+	}
+	if retry && ctx.Err() != nil {
+		return
+	}
+	if !retry && topic.IsLocalSessionCancellation(reason) {
+		return
+	}
+	if xerrors.Is(reason, ErrUserCloseTopic, errTopicListenerClosed, errPartitionQueueClosed) {
+		return
+	}
+	gtrace.TopicOnReaderSessionError(cfg.Tracer, cfg.TopicReaderInfo, retry, reason)
 }
 
 // asRetryError adapts the topic retry policy to the standard retryer. Transport

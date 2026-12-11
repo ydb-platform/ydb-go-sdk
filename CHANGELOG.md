@@ -1,6 +1,7 @@
 * Changed the balancer to start with up to two active endpoints and grow the set with concurrent RPCs. `balancers.WithMaxConnections` sets the upper bound.
 * Changed the balancer to pessimize endpoints that return retryable gRPC `ResourceExhausted`. A strict node pin can still retry its required endpoint after this error. The endpoint stays available when this status reports an oversized message (including after decompression) or a C++ gRPC metadata size limit.
 * Fixed implicit Query session retries getting stuck on endpoints that return `OVERLOADED` or `UNAVAILABLE` while a healthy endpoint is available.
+* Added counters for received and delivered messages and received bytes in topic readers and listeners, plus session errors in listeners. See [METRICS.md](METRICS.md).
 
 ## v3.159.4
 * Fixed unary Topic operations ignoring driver retry settings and Topic trace hooks ignoring the driver's panic callback.
