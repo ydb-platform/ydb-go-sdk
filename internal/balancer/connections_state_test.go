@@ -75,12 +75,16 @@ func TestConnectionsStatePinUsesDiscoveryOrder(t *testing.T) {
 	pin := endpoint.WithNodeID(ctx, a.NodeID(), endpoint.WithFallback(false))
 
 	require.NoError(t, balancer.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{a, b}, ""))
-	active, err := balancer.nextConn(ctx)
-	require.NoError(t, err)
-	require.Equal(t, a.Key(), active.Endpoint().Key())
 	selected, err := balancer.nextConn(pin)
 	require.NoError(t, err)
 	require.Equal(t, b.Key(), selected.Endpoint().Key())
+
+	require.True(t, balancer.markBanned(selected))
+	_, err = balancer.nextConn(pin)
+	require.ErrorIs(t, err, ErrNoEndpoints)
+	active, err := balancer.nextConn(ctx)
+	require.NoError(t, err)
+	require.Equal(t, a.Key(), active.Endpoint().Key())
 
 	require.NoError(t, balancer.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{b, a}, ""))
 	selected, err = balancer.nextConn(pin)

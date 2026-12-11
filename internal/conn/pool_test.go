@@ -368,6 +368,52 @@ func TestPool_ConnectionTTL(t *testing.T) {
 	})
 }
 
+func TestPool_ClosesChannelWithOpeningEndpoint(t *testing.T) {
+	for _, closeBy := range []string{"Put", "RemoveRef"} {
+		t.Run(closeBy, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			var opened atomic.Value
+			var closed trace.EndpointInfo
+			pool := newTestPool(t, &mockConfig{
+				grpcDialOpts: healthDialOptions(t),
+				driverTrace: &trace.Driver{
+					OnConnStateChange: func(info trace.DriverConnStateChangeStartInfo) func(trace.DriverConnStateChangeDoneInfo) {
+						if info.State == state.Created {
+							opened.Store(info.Endpoint)
+						}
+
+						return nil
+					},
+					OnConnClose: func(info trace.DriverConnCloseStartInfo) func(trace.DriverConnCloseDoneInfo) {
+						closed = info.Endpoint
+
+						return nil
+					},
+				},
+			})
+
+			east := endpoint.New("node:2135", endpoint.WithLocation("east"))
+			west := east.Copy(endpoint.WithLocation("west"))
+			eastConn := getTestConn(t, pool, east)
+			westConn := getTestConn(t, pool, west)
+			_, err := healthpb.NewHealthClient(westConn).Check(ctx, &healthpb.HealthCheckRequest{})
+			require.NoError(t, err)
+			require.Same(t, west, opened.Load())
+
+			if closeBy == "Put" {
+				pool.Put(ctx, westConn)
+				require.Nil(t, closed)
+				pool.Put(ctx, eastConn)
+			} else {
+				require.NoError(t, pool.RemoveRef(ctx))
+			}
+			require.Same(t, west, closed)
+		})
+	}
+}
+
 func TestPool_PutClosesChannelAfterLastReference(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -507,7 +553,7 @@ func TestPool_ConcurrentFirstUseAndPut(t *testing.T) {
 		defer close(putDone)
 		pool.Put(t.Context(), c)
 	}()
-	require.Eventually(t, func() bool { return !c.value.inPool() }, time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return !c.inPool() }, time.Second, time.Millisecond)
 	resume()
 	<-putDone
 

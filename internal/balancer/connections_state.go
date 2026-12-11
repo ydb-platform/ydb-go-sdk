@@ -57,8 +57,9 @@ func (b *Balancer) makeConnectionsState(previous *connectionsState, connections 
 			selected = old
 		}
 		s.connByKey[key] = selected
-		// Several addresses can reach the same node. A pin uses the last one
-		// in discovery order and does not try another address if it is banned.
+		// A node pin identifies a YDB process. All addresses advertised for its
+		// NodeID reach that process, so we keep one address per NodeID.
+		// This keeps pin lookup simple at the cost of failover between its ports.
 		s.connByNodeID[key.NodeID] = selected
 	}
 

@@ -1,4 +1,5 @@
 * Changed `WithMaxConnections` and strict endpoint preferences to retain channels for previously used endpoints while discovery still lists them. The active set limit still applies to normal endpoint selection. Duplicate discovery entries now count as one candidate per endpoint key even without a limit. `OnBalancerUpdate` now reports additions and removals across all discovered endpoints.
+* When discovery lists multiple addresses for the same node, direct topic writes can keep retrying if the selected address is unavailable, even while another address for that node is reachable.
 
 ## v3.159.2
 * Fixed excessive goroutine usage in large clusters by creating pooled gRPC channels on the first RPC to each endpoint. Channel configuration errors now surface on that RPC.

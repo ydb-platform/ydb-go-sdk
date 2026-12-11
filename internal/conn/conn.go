@@ -58,7 +58,7 @@ func (c *Conn) Endpoint() endpoint.Endpoint {
 func (c *Conn) State() state.State {
 	cc := c.value.existingChannel()
 	if cc == nil {
-		if !c.value.inPool() {
+		if !c.inPool() {
 			return state.Destroyed
 		}
 
