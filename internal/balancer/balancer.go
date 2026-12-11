@@ -547,7 +547,7 @@ func (b *Balancer) acquireConn(ctx context.Context) (c *balancerConn, err error)
 		return nil, err
 	}
 	c.InFlight.Add(1)
-	if load := b.inFlight.Add(1); load > initialActiveTarget*activeLoadPerConn {
+	if load := b.inFlight.Add(1); load >= initialActiveTarget*activeLoadPerConn {
 		b.maybeGrow(current, load)
 	}
 

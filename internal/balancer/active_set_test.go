@@ -2,6 +2,7 @@ package balancer
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -201,6 +202,29 @@ func TestSelectActiveEndpointsDoesNotTreatPinnedOverflowAsSticky(t *testing.T) {
 	)
 
 	require.Equal(t, []endpoint.Endpoint{endpoints[1]}, selected)
+}
+
+func TestMaybeGrowKeepsNewerSnapshot(t *testing.T) {
+	b := newTestBalancer(t, config.New())
+	require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), activeSetEndpoints(1, 2, 3, 4, 5), ""))
+	current := b.connections()
+	require.Len(t, current.snapshot.Load().active, 2)
+
+	var published *electionSnapshot
+	now := b.now
+	b.now = func() time.Time {
+		b.now = now
+		// Publish a new snapshot while the outer attempt still holds the old one.
+		b.maybeGrow(current, 50)
+		published = current.snapshot.Load()
+
+		return now()
+	}
+
+	b.maybeGrow(current, 50)
+	require.NotNil(t, published)
+	require.Len(t, published.active, 4)
+	require.Same(t, published, current.snapshot.Load())
 }
 
 func selectActiveEndpoints(

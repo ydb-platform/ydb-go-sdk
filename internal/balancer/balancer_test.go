@@ -320,7 +320,7 @@ func TestAcquireConnDoesNotWaitForDiscoveryLock(t *testing.T) {
 	cfg := config.New(config.WithBalancer(userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 4)))
 	b := newTestBalancer(t, cfg)
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, activeSetEndpoints(1, 2, 3, 4), ""))
-	for range 50 {
+	for range 49 {
 		cc, err := b.acquireConn(ctx)
 		require.NoError(t, err)
 		defer b.releaseConn(cc)
@@ -338,6 +338,7 @@ func TestAcquireConnDoesNotWaitForDiscoveryLock(t *testing.T) {
 	select {
 	case err := <-done:
 		require.NoError(t, err)
+		require.Len(t, activeNodeIDs(b), 2)
 	case <-time.After(5 * time.Second):
 		t.Fatal("connection selection blocked by the discovery lock")
 	}

@@ -282,12 +282,12 @@ func TestAdaptiveConnectionsUseLocalLoadWithSharedPool(t *testing.T) {
 	}
 
 	busy := endpoint.WithNodeID(ctx, 1, endpoint.WithFallback(false))
-	for range 50 {
+	for range 49 {
 		cc, err := first.acquireConn(busy)
 		require.NoError(t, err)
 		defer first.releaseConn(cc)
 	}
-	require.EqualValues(t, 50, second.connections().connByNodeID[1].InFlight.Load())
+	require.EqualValues(t, 49, second.connections().connByNodeID[1].InFlight.Load())
 	require.Zero(t, second.inFlight.Load())
 
 	selected, err := second.acquireConn(ctx)

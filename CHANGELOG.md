@@ -1,4 +1,5 @@
 * Changed the balancer to start with up to two active endpoints and grow the set with concurrent RPCs. `balancers.WithMaxConnections` sets the upper bound.
+* Changed the balancer to pessimize endpoints that return retryable gRPC `ResourceExhausted`. Oversized messages leave the endpoint available, including when a response exceeds the limit after decompression.
 
 ## v3.159.3
 * Changed `WithMaxConnections` and strict endpoint preferences to retain channels for previously used endpoints while discovery still lists them. The active set limit still applies to normal endpoint selection. Duplicate discovery entries now count as one candidate per endpoint key even without a limit. `OnBalancerUpdate` now reports additions and removals across all discovered endpoints.

@@ -4,13 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
+	"google.golang.org/grpc"
 	grpcCodes "google.golang.org/grpc/codes"
 	grpcStatus "google.golang.org/grpc/status"
 
+	"github.com/ydb-platform/ydb-go-sdk/v3/config"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 )
@@ -33,7 +37,16 @@ func TestIsBadConn(t *testing.T) {
 		},
 		{
 			err:     xerrors.Transport(grpcStatus.Error(grpcCodes.ResourceExhausted, "")),
-			badConn: false,
+			badConn: true,
+		},
+		{
+			err:     grpcStatus.Error(grpcCodes.ResourceExhausted, "node overloaded"),
+			badConn: true,
+		},
+		{
+			err:           grpcStatus.Error(grpcCodes.ResourceExhausted, "node overloaded"),
+			goodConnCodes: []grpcCodes.Code{grpcCodes.ResourceExhausted},
+			badConn:       false,
 		},
 		{
 			err:     xerrors.Transport(grpcStatus.Error(grpcCodes.Unavailable, "")),
@@ -113,6 +126,47 @@ func TestIsBadConn(t *testing.T) {
 			require.Equal(t, tt.badConn, IsBadConn(ctx, xerrors.Retryable(tt.err), tt.goodConnCodes...))
 		})
 	}
+}
+
+func TestMessageSizeErrorsKeepEndpoint(t *testing.T) {
+	for _, msg := range []string{
+		"trying to send message larger than max (200 vs. 100)",
+		"received message larger than max (200 vs. 100)",
+		"grpc: message after decompression larger than max (200 vs. 100)",
+		"grpc: received message after decompression larger than max 100",
+		"grpc: message too large (4294967296 bytes)",
+	} {
+		err := grpcStatus.Error(grpcCodes.ResourceExhausted, msg)
+		require.False(t, IsBadConn(t.Context(), err), msg)
+		require.False(t, IsBadConn(t.Context(), xerrors.Retryable(xerrors.Transport(err))), msg)
+	}
+}
+
+func TestResourceExhaustedRoutesNextRPCToSpare(t *testing.T) {
+	ctx := t.Context()
+	const spare = "node3:2135"
+	b := newTestBalancer(t, config.New(config.WithGrpcOptions(grpc.WithUnaryInterceptor(func(
+		_ context.Context, _ string, _, _ any, cc *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption,
+	) error {
+		if strings.HasSuffix(cc.Target(), spare) {
+			return nil
+		}
+
+		return grpcStatus.Error(grpcCodes.ResourceExhausted, "node overloaded")
+	}))))
+	b.shuffle = noShuffle
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{
+		endpoint.New("node1:2135", endpoint.WithID(1)),
+		endpoint.New("node2:2135", endpoint.WithID(2)),
+		endpoint.New(spare, endpoint.WithID(3)),
+	}, ""))
+	b.connections().intN = func(int) int { return 0 }
+
+	for range 2 {
+		err := b.Invoke(ctx, "/test", nil, nil)
+		require.True(t, xerrors.IsTransportError(err, grpcCodes.ResourceExhausted), "%v", err)
+	}
+	require.NoError(t, b.Invoke(ctx, "/test", nil, nil))
 }
 
 func TestBanOnOperationError(t *testing.T) {

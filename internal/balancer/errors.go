@@ -2,6 +2,7 @@ package balancer
 
 import (
 	"context"
+	"slices"
 
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 	grpcCodes "google.golang.org/grpc/codes"
@@ -16,34 +17,21 @@ var sessionCreateBanOperationCodes = []Ydb.StatusIds_StatusCode{
 	Ydb.StatusIds_UNAVAILABLE,
 }
 
-var (
-	allCodes = map[grpcCodes.Code]struct{}{
-		grpcCodes.OK:                 {},
-		grpcCodes.Canceled:           {},
-		grpcCodes.Unknown:            {},
-		grpcCodes.InvalidArgument:    {},
-		grpcCodes.DeadlineExceeded:   {},
-		grpcCodes.NotFound:           {},
-		grpcCodes.AlreadyExists:      {},
-		grpcCodes.PermissionDenied:   {},
-		grpcCodes.ResourceExhausted:  {},
-		grpcCodes.FailedPrecondition: {},
-		grpcCodes.Aborted:            {},
-		grpcCodes.OutOfRange:         {},
-		grpcCodes.Unimplemented:      {},
-		grpcCodes.Internal:           {},
-		grpcCodes.Unavailable:        {},
-		grpcCodes.DataLoss:           {},
-		grpcCodes.Unauthenticated:    {},
-	}
-	goodCodes = []grpcCodes.Code{
-		grpcCodes.ResourceExhausted,
-		grpcCodes.OutOfRange,
-		grpcCodes.OK,
-		grpcCodes.Canceled,
-	}
-	badCodes = xslices.Subtract(xslices.Keys(allCodes), goodCodes)
-)
+var badCodes = []grpcCodes.Code{
+	grpcCodes.Unknown,
+	grpcCodes.InvalidArgument,
+	grpcCodes.DeadlineExceeded,
+	grpcCodes.NotFound,
+	grpcCodes.AlreadyExists,
+	grpcCodes.PermissionDenied,
+	grpcCodes.FailedPrecondition,
+	grpcCodes.Aborted,
+	grpcCodes.Unimplemented,
+	grpcCodes.Internal,
+	grpcCodes.Unavailable,
+	grpcCodes.DataLoss,
+	grpcCodes.Unauthenticated,
+}
 
 type (
 	ctxBanOnOperationError          struct{}
@@ -78,8 +66,12 @@ func BanOnSessionCreate(ctx context.Context) context.Context {
 }
 
 func IsBadConn(ctx context.Context, err error, ignoreCodes ...grpcCodes.Code) bool {
-	if xerrors.IsTransportError(err, xslices.Subtract(badCodes, ignoreCodes)...) {
-		return true
+	if transport := xerrors.TransportError(err); transport != nil {
+		code := grpcCodes.Code(transport.Code())
+		retryableOverload := code == grpcCodes.ResourceExhausted && transport.Type() == xerrors.TypeRetryable
+		if (retryableOverload || slices.Contains(badCodes, code)) && !slices.Contains(ignoreCodes, code) {
+			return true
+		}
 	}
 
 	operationErrorCodes, _ := ctx.Value(ctxBanOnOperationError{}).(operationErrorCodesType)
