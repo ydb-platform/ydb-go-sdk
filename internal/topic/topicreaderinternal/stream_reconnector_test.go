@@ -6,8 +6,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jonboulle/clockwork"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/background"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/empty"
@@ -73,7 +76,7 @@ func TestTopicReaderReconnectorReadMessageBatch(t *testing.T) {
 			tracer:    &trace.Topic{},
 		}
 		reader.initChannelsAndClock()
-		reader.background.Start("test-reconnectionLoop", reader.reconnectionLoop)
+		reader.start()
 
 		res, err := reader.ReadMessageBatch(context.Background(), opts)
 		require.NoError(t, err)
@@ -120,7 +123,7 @@ func TestTopicReaderReconnectorReadMessageBatch(t *testing.T) {
 			tracer:    &trace.Topic{},
 		}
 		reader.initChannelsAndClock()
-		reader.background.Start("test-reconnectionLoop", reader.reconnectionLoop)
+		reader.start()
 
 		res, err := reader.ReadMessageBatch(context.Background(), opts)
 		require.NoError(t, err)
@@ -207,10 +210,12 @@ func TestTopicReaderReconnectorCommit(t *testing.T) {
 		reconnector.initChannelsAndClock()
 		require.ErrorIs(t, reconnector.Commit(ctx, expectedCommitRange), testErr)
 	})
-	t.Run("StreamErr", func(t *testing.T) {
-		reconnector := &readerReconnector{streamErr: testErr, tracer: &trace.Topic{}}
+	t.Run("RetryableStreamErr", func(t *testing.T) {
+		reconnector := &readerReconnector{streamErr: xerrors.Retryable(testErr), tracer: &trace.Topic{}}
 		reconnector.initChannelsAndClock()
+		t.Cleanup(func() { _ = reconnector.CloseWithError(ctx, errReaderClosed) })
 		require.ErrorIs(t, reconnector.Commit(ctx, expectedCommitRange), testErr)
+		require.Empty(t, reconnector.reconnectFromBadStream, "the failed connection owns its retry request")
 	})
 	t.Run("CloseErr", func(t *testing.T) {
 		reconnector := &readerReconnector{tracer: &trace.Topic{}}
@@ -313,8 +318,15 @@ func TestTopicReaderReconnectorStart(t *testing.T) {
 
 	ctx := context.Background()
 
+	var attemptErrors []error
 	reconnector := &readerReconnector{
-		tracer: &trace.Topic{},
+		tracer: &trace.Topic{
+			OnReaderReconnect: func(trace.TopicReaderReconnectStartInfo) func(trace.TopicReaderReconnectDoneInfo) {
+				return func(done trace.TopicReaderReconnectDoneInfo) {
+					attemptErrors = append(attemptErrors, done.Error)
+				}
+			},
+		},
 	}
 	reconnector.initChannelsAndClock()
 
@@ -342,7 +354,9 @@ func TestTopicReaderReconnectorStart(t *testing.T) {
 	reconnector.start()
 
 	<-connectionRequested
-	_ = reconnector.CloseWithError(ctx, nil)
+	require.NoError(t, reconnector.WaitInit(ctx))
+	require.NoError(t, reconnector.CloseWithError(ctx, nil))
+	require.Equal(t, []error{nil}, attemptErrors)
 }
 
 func TestTopicReaderReconnectorWaitInit(t *testing.T) {
@@ -520,9 +534,142 @@ func TestTopicReaderReconnectorReconnectWithError(t *testing.T) {
 		tracer:    &trace.Topic{},
 	}
 	reconnector.initChannelsAndClock()
-	err := reconnector.reconnect(ctx, errors.New("test-reconnect"), nil)
+	err := reconnector.reconnect(ctx, newReconnectRequest(nil, errors.New("test-reconnect")))
 	require.ErrorIs(t, err, testErr)
 	require.ErrorIs(t, reconnector.streamErr, testErr)
+}
+
+func TestTopicReaderReconnectorIgnoresStaleRequestBeforePolicy(t *testing.T) {
+	ctx := xtest.ContextWithCommonTimeout(t.Context(), t)
+	controller := gomock.NewController(t)
+	old := NewMockbatchedStreamReader(controller)
+	replacement := NewMockbatchedStreamReader(controller)
+	want := &topicreadercommon.PublicBatch{Messages: []*topicreadercommon.PublicMessage{{}}}
+	replacement.EXPECT().ReadMessageBatch(ctx, ReadMessageBatchOptions{}).Return(want, nil).AnyTimes()
+	replacement.EXPECT().CloseWithError(gomock.Any(), gomock.Any()).Return(nil)
+
+	staleErr := xerrors.Transport(status.Error(codes.Unavailable, "old stream failed"))
+	checked := false
+	result := make(chan error, 1)
+	r := &readerReconnector{
+		streamVal: replacement,
+		retrySettings: topic.RetrySettings{
+			StartTimeout: topic.DefaultStartTimeout,
+			CheckError: func(topic.PublicCheckErrorRetryArgs) topic.PublicCheckRetryResult {
+				checked = true
+
+				return topic.PublicRetryDecisionStop
+			},
+		},
+		tracer: &trace.Topic{
+			OnReaderReconnect: func(trace.TopicReaderReconnectStartInfo) func(trace.TopicReaderReconnectDoneInfo) {
+				return func(done trace.TopicReaderReconnectDoneInfo) { result <- done.Error }
+			},
+		},
+	}
+	r.initChannelsAndClock()
+	t.Cleanup(func() { _ = r.CloseWithError(context.Background(), errReaderClosed) })
+	r.background.Start("reconnect", r.reconnectionLoop)
+	r.reconnectFromBadStream <- newReconnectRequest(old, staleErr)
+
+	traceErr := xtest.Receive(t, result, "pending reconnect request")
+	got, err := r.ReadMessageBatch(ctx, ReadMessageBatchOptions{})
+	require.NoError(t, err, "a stale request must leave the replacement readable")
+	require.Same(t, want, got)
+	require.ErrorIs(t, traceErr, errReconnectRequestOutdated)
+	require.False(t, checked)
+}
+
+func TestTopicReaderReconnectorRetriesFailedReplacementWithLatestCause(t *testing.T) {
+	ctx := xtest.ContextWithCommonTimeout(t.Context(), t)
+	controller := gomock.NewController(t)
+	old := NewMockbatchedStreamReader(controller)
+	old.EXPECT().CloseWithError(gomock.Any(), gomock.Any()).Return(nil).MinTimes(1)
+	replacement := NewMockbatchedStreamReader(controller)
+	replacement.EXPECT().CloseWithError(gomock.Any(), gomock.Any()).Return(nil)
+
+	streamErr := xerrors.Transport(status.Error(codes.Unavailable, "old stream failed"))
+	connectErr := xerrors.Transport(status.Error(codes.Internal, "replacement failed"))
+	var attemptedCauses []error
+	r := &readerReconnector{
+		streamVal:      old,
+		connectTimeout: time.Minute,
+		retrySettings:  topic.RetrySettings{StartTimeout: topic.DefaultStartTimeout},
+		tracer: &trace.Topic{
+			OnReaderReconnect: func(start trace.TopicReaderReconnectStartInfo) func(trace.TopicReaderReconnectDoneInfo) {
+				return func(done trace.TopicReaderReconnectDoneInfo) {
+					if !errors.Is(done.Error, errReconnectRequestOutdated) {
+						attemptedCauses = append(attemptedCauses, start.Reason)
+					}
+				}
+			},
+		},
+	}
+	r.initChannelsAndClock()
+	r.readerConnect = readerConnectFuncMock(
+		readerConnectFuncAnswer{callback: func(context.Context) (batchedStreamReader, error) {
+			// Another operation on the retired stream fails during replacement.
+			r.fireReconnectOnRetryableError(old, streamErr)
+
+			return nil, connectErr
+		}},
+		readerConnectFuncAnswer{stream: replacement},
+	)
+	t.Cleanup(func() { _ = r.CloseWithError(context.Background(), errReaderClosed) })
+	r.background.Start("reconnect", r.reconnectionLoop)
+	r.fireReconnectOnRetryableError(old, streamErr)
+	require.NoError(t, r.WaitInit(ctx))
+	require.NoError(t, r.CloseWithError(ctx, errReaderClosed))
+
+	require.Equal(t, []error{streamErr, connectErr}, attemptedCauses)
+}
+
+func TestTopicReaderReconnectorStopsWhenRetryBudgetExpires(t *testing.T) {
+	ctx := xtest.ContextWithCommonTimeout(t.Context(), t)
+	clock := clockwork.NewFakeClockAt(time.Unix(0, 0))
+	firstErr := xerrors.Transport(status.Error(codes.Unavailable, "first attempt failed"))
+	secondErr := xerrors.Transport(status.Error(codes.Internal, "second attempt failed"))
+	thirdErr := status.Error(codes.PermissionDenied, "attempt after retry budget expired")
+	results := make(chan error, 3)
+	r := &readerReconnector{
+		clock:          clock,
+		connectTimeout: time.Minute,
+		retrySettings:  topic.RetrySettings{StartTimeout: time.Second},
+		readerConnect: readerConnectFuncMock(
+			readerConnectFuncAnswer{err: firstErr},
+			readerConnectFuncAnswer{err: secondErr},
+			readerConnectFuncAnswer{err: thirdErr},
+		),
+		tracer: &trace.Topic{
+			OnReaderReconnect: func(trace.TopicReaderReconnectStartInfo) func(trace.TopicReaderReconnectDoneInfo) {
+				return func(done trace.TopicReaderReconnectDoneInfo) { results <- done.Error }
+			},
+		},
+	}
+	r.initChannelsAndClock()
+	t.Cleanup(func() { _ = r.CloseWithError(context.Background(), errReaderClosed) })
+	r.start()
+
+	require.ErrorIs(t, xtest.Receive(t, results, "first connection"), firstErr)
+	require.NoError(t, clock.BlockUntilContext(ctx, 1))
+	clock.Advance(2 * time.Second)
+	require.ErrorIs(t, xtest.Receive(t, results, "replacement connection"), secondErr)
+
+	// If the loop retries after the deadline, let the extra attempt return its distinct terminal error.
+	waitCtx, cancel := context.WithCancel(ctx)
+	advanced := make(chan struct{})
+	go func() {
+		defer close(advanced)
+		if clock.BlockUntilContext(waitCtx, 1) == nil {
+			clock.Advance(2 * time.Second)
+		}
+	}()
+	err := r.WaitInit(ctx)
+	cancel()
+	<-advanced
+
+	require.ErrorIs(t, err, secondErr)
+	require.ErrorContains(t, err, "reconnection timeout")
 }
 
 // streamWithSessionID is a minimal batchedStreamReader stub that also implements

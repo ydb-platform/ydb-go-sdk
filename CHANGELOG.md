@@ -1,3 +1,7 @@
+* Removed duplicate `OnReaderReconnect` trace events for topic reader connection attempts.
+* Fixed topic readers retrying a previous connection failure or closing a replacement stream because of a delayed reconnect request.
+* Fixed topic reader retry budgets carrying over after a long idle period.
+
 ## v3.159.2
 * Fixed excessive goroutine usage in large clusters by creating pooled gRPC channels on the first RPC to each endpoint. Channel configuration errors now surface on that RPC.
 
