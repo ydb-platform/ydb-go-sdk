@@ -259,6 +259,10 @@ func NewEncoderSelector(
 
 func (s *EncoderSelector) CompressMessages(messages []MessageWithDataContent) (rawtopiccommon.Codec, error) {
 	codec, err := s.selectCodec(messages)
+	if err == nil && s.tracer.OnWriterCompressMessages != nil && encodedWith(messages, codec) {
+		// Messages compressed on write or by an earlier send attempt run no compressor.
+		return codec, CacheMessages(messages, codec, s.parallelCompressors)
+	}
 	if err == nil {
 		logCtx := s.logContext
 		onCompressDone := gtrace.TopicOnWriterCompressMessages(
@@ -286,6 +290,16 @@ func (s *EncoderSelector) CompressMessages(messages []MessageWithDataContent) (r
 	}
 
 	return codec, err
+}
+
+func encodedWith(messages []MessageWithDataContent, codec rawtopiccommon.Codec) bool {
+	for i := range messages {
+		if !messages[i].HasEncodedContent || messages[i].BufCodec != codec {
+			return false
+		}
+	}
+
+	return true
 }
 
 // UncompressedContentSize returns the total uncompressed size in bytes of the messages.

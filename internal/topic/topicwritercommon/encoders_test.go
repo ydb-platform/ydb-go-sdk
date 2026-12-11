@@ -250,6 +250,31 @@ func TestEncoderSelector_CompressMessages(t *testing.T) {
 		require.Zero(t, done.UncompressedSize)
 		require.Zero(t, done.CompressedSize)
 	})
+
+	t.Run("SkipsEncodedMessages", func(t *testing.T) {
+		var compressions int
+		tracer := &trace.Topic{
+			OnWriterCompressMessages: func(
+				trace.TopicWriterCompressMessagesStartInfo,
+			) func(trace.TopicWriterCompressMessagesDoneInfo) {
+				compressions++
+
+				return nil
+			},
+		}
+		s := NewEncoderSelector(t.Context(), testCommonEncoders, rawtopiccommon.SupportedCodecs{rawtopiccommon.CodecGzip},
+			1, tracer, trace.TopicWriterInfo{}, "", "")
+		messages := []MessageWithDataContent{
+			NewMessageDataWithContent(PublicMessage{Data: strings.NewReader("hello world")}, testCommonEncoders),
+		}
+
+		for range 2 {
+			codec, err := s.CompressMessages(messages)
+			require.NoError(t, err)
+			require.Equal(t, rawtopiccommon.CodecGzip, codec)
+		}
+		require.Equal(t, 1, compressions)
+	})
 }
 
 func TestUncompressedContentSize(t *testing.T) {
