@@ -35,7 +35,8 @@ func TestConnectionsStatePolicyGroups(t *testing.T) {
 			return candidate.Location() == info.SelfLocation
 		},
 	)
-	s := newConnectionsStateWithPolicy(connections, p, policy.Info{SelfLocation: "local"})
+	b := &Balancer{policy: p}
+	s := b.newConnectionsStateWithPolicy(connections, policy.Info{SelfLocation: "local"})
 
 	require.Equal(t, []policy.EndpointPriority{
 		{Key: connections[0].Endpoint().Key()},
@@ -68,7 +69,7 @@ func TestConnectionsStatePinUsesDiscoveryOrder(t *testing.T) {
 	ctx := t.Context()
 	cfg := config.New(config.WithBalancer(policy.WithMaxConnections(policy.Policy{}, 1)))
 	balancer := newTestBalancer(t, cfg)
-	balancer.random = noShuffleRand{}
+	balancer.shuffle = noShuffle
 	a := endpoint.New("node-a:2135", endpoint.WithID(1))
 	b := endpoint.New("node-b:2135", endpoint.WithID(1))
 	pin := endpoint.WithNodeID(ctx, a.NodeID(), endpoint.WithFallback(false))
@@ -158,7 +159,7 @@ func TestDiscoveryRetainsActivePinnedStream(t *testing.T) {
 		),
 	)
 	b := newTestBalancer(t, cfg)
-	b.random = noShuffleRand{}
+	b.shuffle = noShuffle
 
 	node1 := endpoint.New("node1:2135", endpoint.WithID(1))
 	node2 := endpoint.New("node2:2135", endpoint.WithID(2))
@@ -580,28 +581,12 @@ func testBalancerConn(t testing.TB, e endpoint.Endpoint, banned bool) *balancerC
 	return c
 }
 
-type filterFunc func(info policy.Info, candidate endpoint.Info) bool
-
 func makeConnectionsState(connections []*balancerConn) *connectionsState {
 	return (&Balancer{}).makeConnectionsState(nil, connections)
 }
 
-func newConnectionsState(
+func (b *Balancer) newConnectionsStateWithPolicy(
 	connections []*balancerConn,
-	filter filterFunc,
-	info policy.Info,
-) *connectionsState {
-	p := policy.Policy{}
-	if filter != nil {
-		p = policy.Prefer(p, "Custom", filter)
-	}
-
-	return newConnectionsStateWithPolicy(connections, p, info)
-}
-
-func newConnectionsStateWithPolicy(
-	connections []*balancerConn,
-	policy policy.Policy,
 	info policy.Info,
 ) *connectionsState {
 	endpoints := make([]endpoint.Endpoint, 0, len(connections))
@@ -609,12 +594,12 @@ func newConnectionsStateWithPolicy(
 		endpoints = append(endpoints, connection.Endpoint())
 	}
 
-	priorities := policy.Prioritize(info, endpoints)
+	priorities := b.policy.Prioritize(info, endpoints)
 	for i, connection := range connections {
 		connection.priority = priorities[i]
 	}
 
-	return makeConnectionsState(connections)
+	return b.makeConnectionsState(nil, connections)
 }
 
 func connectionPriorities(connections []*balancerConn) []policy.EndpointPriority {

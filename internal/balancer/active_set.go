@@ -62,7 +62,7 @@ func (b *Balancer) selectActive(
 			candidates = append(candidates, cc)
 		}
 	}
-	b.random.Shuffle(len(candidates), func(i, j int) {
+	b.shuffle(len(candidates), func(i, j int) {
 		candidates[i], candidates[j] = candidates[j], candidates[i]
 	})
 	slices.SortStableFunc(candidates, func(a, b *balancerConn) int {

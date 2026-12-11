@@ -5,10 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"slices"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/ydb-platform/ydb-go-genproto/Ydb_Discovery_V1"
 	"google.golang.org/grpc"
@@ -29,7 +29,6 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/stack"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xcontext"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xrand"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xresolver"
 	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xslices"
 	"github.com/ydb-platform/ydb-go-sdk/v3/retry"
@@ -79,7 +78,7 @@ type Balancer struct {
 
 	// An empty snapshot means the balancer is open with no endpoints. Nil means closed.
 	connectionsState atomic.Pointer[connectionsState]
-	random           xrand.Rand
+	shuffle          func(int, func(int, int))
 
 	// mu serializes snapshot publication, ban updates and shutdown.
 	mu sync.Mutex
@@ -393,9 +392,7 @@ func newBalancer(driverConfig *config.Config, pool *conn.Pool) *Balancer {
 		pool:            pool,
 		address:         "ydb:///" + driverConfig.Endpoint(),
 		localDCDetector: detectLocalDC,
-	}
-	if b.policy.MaxConnections() > 0 {
-		b.random = xrand.New(xrand.WithSeed(time.Now().UnixNano()))
+		shuffle:         rand.Shuffle,
 	}
 
 	b.connectionsState.Store(&connectionsState{})
