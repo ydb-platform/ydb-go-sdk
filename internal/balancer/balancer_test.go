@@ -199,6 +199,27 @@ func TestApplyDiscoveredEndpointsMaxConnections(t *testing.T) {
 	require.ElementsMatch(t, []uint32{1, 2}, activeNodeIDs(b), "a duplicate must not take two slots when bans clear")
 }
 
+func TestBanExcludedNodeKeepsElection(t *testing.T) {
+	ctx := t.Context()
+	p := userBalancers.PreferLocations(userBalancers.RandomChoice(), "local")
+	b := newTestBalancer(t, config.New(config.WithBalancer(p)))
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, locationEndpoints("local", "remote"), ""))
+
+	pin := endpoint.WithNodeID(ctx, 2, endpoint.WithFallback(false))
+	remote, err := b.nextConn(pin)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, remote.NodeID())
+
+	before := b.connections().snapshot.Load()
+	b.ban(ctx, remote, errors.New("overloaded"))
+	require.Same(t, before, b.connections().snapshot.Load())
+	_, err = b.nextConn(pin)
+	require.ErrorIs(t, err, ErrNoEndpoints)
+	local, err := b.nextConn(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, local.NodeID())
+}
+
 func TestBanReplacesActiveNode(t *testing.T) {
 	ctx := t.Context()
 	nearest := userBalancers.PreferNearestDC(userBalancers.RandomChoice())

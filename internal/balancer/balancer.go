@@ -601,7 +601,8 @@ func (b *Balancer) markBanned(connection *balancerConn) bool {
 	if candidate == nil || candidate.first != connection.first || candidate.banned.Swap(true) {
 		return false
 	}
-	if b.policy.MaxConnections() > 0 && !slices.Contains(current.snapshot.Load().active, candidate) {
+	if candidate.priority.Excluded ||
+		b.policy.MaxConnections() > 0 && !slices.Contains(current.snapshot.Load().active, candidate) {
 		return true
 	}
 	b.refreshActiveSet(current, b.activeRanks(current))
