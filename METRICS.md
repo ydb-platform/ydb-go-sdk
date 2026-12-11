@@ -15,7 +15,7 @@ Pull readers and listeners report three cumulative counters for message counts a
 
 Use stable logical reader names and a bounded set of topics and consumers to limit the number of exported series. The driver bounds its cache of counter bindings. The registry manages the exported series independently.
 
-`metrics.WithTraces` reads the topic detail mask once when the option is created. For pull readers, `trace.TopicReaderMessageEvents` enables messages and bytes. For listeners, `trace.TopicListenerStreamEvents` enables all four counters.
+`metrics.WithTraces` checks the current detail mask for each topic event. Updating the mask takes effect for active readers and listeners. For pull readers, `trace.TopicReaderMessageEvents` enables messages and bytes. For listeners, `trace.TopicListenerStreamEvents` enables all four counters.
 
 The SDK uses `metrics.RegistryWithDescriptors` on the scoped topic reader registry when available, then falls back to the registry passed to `metrics.WithTraces`. Descriptor registries receive the names and units above. When a reader has no consumer, the attribute is omitted. Legacy registries build names through `WithSystem` using their own separator and receive `reader_name`, `error_type`, and an empty `consumer` value for a reader without a consumer.
 

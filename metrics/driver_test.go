@@ -225,11 +225,15 @@ func (v recordingGaugeVec) With(labels map[string]string) Gauge {
 type recordingConfig struct {
 	registry *recordingRegistry
 	system   string
-	details  trace.Details
+	details  trace.Detailer
 }
 
 func (c recordingConfig) Details() trace.Details {
-	return c.details
+	if c.details == nil {
+		return 0
+	}
+
+	return c.details.Details()
 }
 
 func (c recordingConfig) WithSystem(system string) Config {

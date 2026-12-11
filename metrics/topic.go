@@ -17,7 +17,6 @@ import (
 )
 
 const (
-	topicMessageEvents = trace.TopicReaderMessageEvents | trace.TopicListenerStreamEvents
 	consumerLabel      = "consumer"
 	databaseLabel      = "database"
 	transportErrorType = "transport_error"
@@ -72,9 +71,6 @@ func (c *topicCounterCache) bind(key topicCounterKey, counter Counter) func(int6
 
 func withTopicMetrics(config Config, rootDescriptors RegistryWithDescriptors) ydb.Option {
 	vectors := topic(config, rootDescriptors)
-	if vectors == nil {
-		return nil
-	}
 
 	return func(ctx context.Context, d *ydb.Driver) error {
 		return ydb.WithTraceTopic(vectors.bind(d))(ctx, d)
@@ -84,17 +80,13 @@ func withTopicMetrics(config Config, rootDescriptors RegistryWithDescriptors) yd
 // topic captures the registry configuration and binds a separate trace to each driver.
 func topic(config Config, rootDescriptors RegistryWithDescriptors) *topicCounterVectors {
 	reader := config.WithSystem("topic").WithSystem("reader")
-	details := reader.Details() & topicMessageEvents
-	if details == 0 {
-		return nil
-	}
 
 	registry, ok := reader.(RegistryWithDescriptors)
 	if !ok {
 		registry = rootDescriptors
 	}
 	vectors := topicCounterVectors{
-		details: details, descriptors: registry != nil,
+		detailer: reader, descriptors: registry != nil,
 		readerName: "reader_name", errorType: "error_type",
 	}
 	if registry != nil {
@@ -111,16 +103,14 @@ func topic(config Config, rootDescriptors RegistryWithDescriptors) *topicCounter
 	vectors.received = counter("received", "messages", "{message}", names...)
 	vectors.delivered = counter("delivered", "messages", "{message}", names...)
 	vectors.bytes = counter("received", "bytes", "By", endpointLabel, databaseLabel, consumerLabel, vectors.readerName)
-	if details&trace.TopicListenerStreamEvents != 0 {
-		vectors.sessionErrors = counter("session", "errors", "{error}", endpointLabel, databaseLabel, consumerLabel,
-			vectors.readerName, "retry_decision", "status_code", vectors.errorType)
-	}
+	vectors.sessionErrors = counter("session", "errors", "{error}", endpointLabel, databaseLabel, consumerLabel,
+		vectors.readerName, "retry_decision", "status_code", vectors.errorType)
 
 	return &vectors
 }
 
 type topicCounterVectors struct {
-	details                                   trace.Details
+	detailer                                  trace.Detailer
 	descriptors                               bool
 	readerName, errorType                     string
 	received, delivered, bytes, sessionErrors CounterVec
@@ -135,7 +125,7 @@ func (v *topicCounterVectors) bind(driver topicDriver) (t trace.Topic) {
 			if info.Listener {
 				events = trace.TopicListenerStreamEvents
 			}
-			if count <= 0 || v.details&events == 0 {
+			if count <= 0 || v.detailer.Details()&events == 0 {
 				return
 			}
 			key := topicCounterKey{consumer: info.Consumer, readerName: normalizeTopicReaderName(info.ReaderName), topic: topic}
@@ -168,7 +158,7 @@ func (v *topicCounterVectors) bind(driver topicDriver) (t trace.Topic) {
 	}
 	if v.sessionErrors != nil {
 		t.OnReaderSessionError = func(info trace.TopicReaderSessionErrorInfo) {
-			if !info.Reader.Listener || info.Error == nil {
+			if !info.Reader.Listener || info.Error == nil || v.detailer.Details()&trace.TopicListenerStreamEvents == 0 {
 				return
 			}
 			values := v.labels(driver, info.Reader)

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/rekby/fixenv"
@@ -58,6 +59,27 @@ func TestTopicSessionErrorsUseDriverLabels(t *testing.T) {
 			require.Equalf(t, float64(1), got, "registry %d, database %s", i+1, db.Name())
 		}
 	}
+}
+
+func TestListenerSessionErrorsFollowDetailChanges(t *testing.T) {
+	ctx := t.Context()
+	var details atomicDetails
+	registry := newRecordingRegistry()
+	server := &topicDeniedServer{denyAfterInit: make(chan struct{})}
+	dsn := topicmock.GrpcMockTopicConnString(fixenv.New(t), server)
+	db, err := ydb.Open(ctx, dsn, WithTraces(recordingConfig{registry: registry, details: &details}))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close(context.Background()) })
+
+	listener, err := db.Topic().StartListener("workers", topiclistener.BaseHandler{}, topicoptions.ReadTopic("orders"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close(context.Background()) })
+	require.NoError(t, listener.WaitInit(ctx))
+
+	details.Store(uint64(trace.TopicListenerStreamEvents))
+	close(server.denyAfterInit)
+	require.Equal(t, grpcCodes.PermissionDenied, grpcStatus.Code(listener.WaitStop(ctx)))
+	require.Equal(t, float64(1), topicSessionErrorValue(registry, db, "default", "stop", grpcCodes.PermissionDenied))
 }
 
 func TestTopicPullReaderReturnsTerminalErrorWithoutCountingIt(t *testing.T) {
@@ -223,31 +245,23 @@ func topicLabels(base map[string]string, pairs ...string) map[string]string {
 }
 
 func TestTopicCounterDetails(t *testing.T) {
+	details := trace.DetailsAll
+	cfg := newTopicTestConfig(&details)
+	tr := topic(cfg, nil).bind(topicTestDriver(""))
+
 	for _, tc := range []struct {
 		name                   string
 		details                trace.Details
 		pullMessages, listener bool
-		vectors                int
 	}{
-		{"disabled", trace.TopicReaderCustomerEvents, false, false, 0},
-		{"pull messages", trace.TopicReaderMessageEvents, true, false, 3},
-		{"pull stream events", trace.TopicReaderStreamEvents, false, false, 0},
-		{"listener", trace.TopicListenerStreamEvents, false, true, 4},
-		{"all", trace.DetailsAll, true, true, 4},
+		{"disabled", trace.TopicReaderCustomerEvents, false, false},
+		{"pull messages", trace.TopicReaderMessageEvents, true, false},
+		{"pull stream events", trace.TopicReaderStreamEvents, false, false},
+		{"listener", trace.TopicListenerStreamEvents, false, true},
+		{"all", trace.DetailsAll, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			details := tc.details
-			cfg := newTopicTestConfig(&details)
-			vectors := topic(cfg, nil)
-			details = ^details
-			if tc.vectors == 0 {
-				require.Nil(t, vectors)
-				require.Empty(t, cfg.vectors)
-
-				return
-			}
-			tr := vectors.bind(topicTestDriver(""))
-			require.Len(t, cfg.vectors, tc.vectors)
+			details = tc.details
 			for _, listener := range []bool{false, true} {
 				messages := tc.pullMessages
 				if listener {
@@ -342,7 +356,7 @@ func TestTopicCounterAddCapabilities(t *testing.T) {
 	counters := map[string]Counter{"/inc": &incOnly, "/float": &batched}
 	bindings := map[string]int{}
 	vectors := topicCounterVectors{
-		details: trace.TopicReaderMessageEvents,
+		detailer: trace.TopicReaderMessageEvents,
 		received: topicTestCounterVec(func(labels map[string]string) Counter {
 			topic := labels["topic"]
 			bindings[topic]++
@@ -396,6 +410,10 @@ func TestTopicSessionErrorLabels(t *testing.T) {
 		require.Equal(t, tc.errorType, errorType)
 	}
 }
+
+type atomicDetails struct{ atomic.Uint64 }
+
+func (d *atomicDetails) Details() trace.Details { return trace.Details(d.Load()) }
 
 type topicTestConfig struct {
 	fuzzConfig
