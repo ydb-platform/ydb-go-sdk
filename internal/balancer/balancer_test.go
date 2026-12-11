@@ -202,7 +202,14 @@ func TestApplyDiscoveredEndpointsMaxConnections(t *testing.T) {
 func TestBanExcludedNodeKeepsElection(t *testing.T) {
 	ctx := t.Context()
 	p := userBalancers.PreferLocations(userBalancers.RandomChoice(), "local")
-	b := newTestBalancer(t, config.New(config.WithBalancer(p)))
+	var allowed []uint32
+	b := newTestBalancer(t, config.New(config.WithBalancer(p), config.WithTrace(trace.Driver{
+		OnConnAllow: func(info trace.DriverConnAllowStartInfo) func(trace.DriverConnAllowDoneInfo) {
+			allowed = append(allowed, info.Endpoint.NodeID())
+
+			return nil
+		},
+	})))
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, locationEndpoints("local", "remote"), ""))
 
 	pin := endpoint.WithNodeID(ctx, 2, endpoint.WithFallback(false))
@@ -218,6 +225,13 @@ func TestBanExcludedNodeKeepsElection(t *testing.T) {
 	local, err := b.nextConn(ctx)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, local.NodeID())
+
+	b.clearBans(ctx)
+	require.Same(t, before, b.connections().snapshot.Load())
+	require.Equal(t, []uint32{2}, allowed)
+	selected, err := b.nextConn(pin)
+	require.NoError(t, err)
+	require.Same(t, remote, selected)
 }
 
 func TestBanReplacesActiveNode(t *testing.T) {
@@ -624,7 +638,7 @@ func TestDiscoveryUpdateTracesDuplicateEndpoints(t *testing.T) {
 	sameAddress := second.Copy(endpoint.WithID(3))
 	otherAddress := endpoint.New("node-3:2135")
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{
-		otherAddress, sameAddress, sameNodeID, second, first,
+		otherAddress, second, sameAddress, sameNodeID, second, first,
 	}, ""))
 	require.Equal(t, []trace.EndpointInfo{first, second, sameNodeID, sameAddress, otherAddress}, update.Added)
 	b.ban(ctx, connByNodeID(b, 1), errors.New("overloaded"))
@@ -645,6 +659,20 @@ func TestDiscoveryUpdateTracesDuplicateEndpoints(t *testing.T) {
 	b.ban(ctx, connByNodeID(b, 1), errors.New("overloaded"))
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
 	require.Equal(t, []trace.EndpointInfo{moved, moved}, allowed)
+}
+
+func TestDiscoveryUpdateCompletesOneShotTrace(t *testing.T) {
+	cfg := config.New()
+	tr := cfg.Trace()
+	var completed bool
+	tr.OnBalancerUpdate = func(trace.DriverBalancerUpdateStartInfo) func(trace.DriverBalancerUpdateDoneInfo) {
+		tr.OnBalancerUpdate = nil
+
+		return func(trace.DriverBalancerUpdateDoneInfo) { completed = true }
+	}
+	b := newTestBalancer(t, cfg)
+	require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), nil, ""))
+	require.True(t, completed)
 }
 
 func TestDiscoveryUpdateWithClosedPoolKeepsPreviousSnapshot(t *testing.T) {

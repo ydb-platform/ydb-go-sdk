@@ -249,6 +249,7 @@ func (b *Balancer) applyDiscoveredEndpoints(
 	}
 
 	tr := b.driverConfig.Trace()
+	traceUpdate := tr.OnBalancerUpdate != nil
 	onDone := gtrace.DriverOnBalancerUpdate(
 		tr, &ctx,
 		stack.FunctionID(
@@ -264,7 +265,7 @@ func (b *Balancer) applyDiscoveredEndpoints(
 			}
 		}
 	}
-	if tr.OnBalancerUpdate != nil {
+	if traceUpdate {
 		onDone(
 			endpointInfos(endpoints),
 			next.endpointsMissingFrom(previous),
@@ -302,7 +303,7 @@ func (b *Balancer) clearBans(ctx context.Context) {
 			allowed = append(allowed, cc)
 		}
 	}
-	if len(allowed) > 0 {
+	if slices.ContainsFunc(allowed, func(cc *balancerConn) bool { return !cc.priority.Excluded }) {
 		b.refreshActiveSet(current, b.activeRanks(current))
 	}
 	b.mu.Unlock()
