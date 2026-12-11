@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/ydb-platform/ydb-go-genproto/Ydb_Topic_V1"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
+	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Issue"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Topic"
 	grpcCodes "google.golang.org/grpc/codes"
 	grpcStatus "google.golang.org/grpc/status"
@@ -25,6 +26,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topiclistener"
 	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topicoptions"
+	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topicwriter"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
@@ -103,6 +105,62 @@ func TestTopicPullReaderReturnsTerminalErrorWithoutCountingIt(t *testing.T) {
 	require.Empty(t, registry.series("ydb.topic.reader.session.errors"))
 }
 
+func TestTopicWriterCountersUseDriverLabels(t *testing.T) {
+	const payload = "payload"
+	ctx := t.Context()
+	registry := newRecordingRegistry()
+	dsn := topicmock.GrpcMockTopicConnString(fixenv.New(t), &topicWriterTestServer{})
+	db, err := ydb.Open(ctx, dsn, WithTraces(recordingConfig{
+		registry: registry, details: trace.TopicWriterStreamEvents | trace.TopicWriterStreamLifeCycleEvents,
+	}))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close(context.Background()) })
+
+	writer, err := db.Topic().StartWriter("orders", topicoptions.WithWriterWaitServerAck(true))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = writer.Close(context.Background()) })
+	for range 3 {
+		require.NoError(t, writer.Write(ctx, topicwriter.Message{Data: strings.NewReader(payload)}))
+	}
+	require.NoError(t, writer.Close(ctx))
+
+	labels := map[string]string{
+		"endpoint": db.Endpoint(), "database": db.Name(), "topic": "/local/orders", "writer_name": "default",
+	}
+	require.Equal(t, float64(3), registry.value("ydb.topic.writer.sending.messages", labels))
+	require.Equal(t, float64(3*len(payload)), registry.value("ydb.topic.writer.sending.bytes", labels))
+	require.Equal(t, float64(3), registry.value("ydb.topic.writer.written.messages", labels))
+	require.Len(t, registry.series("ydb.topic.writer.session.errors"), 1)
+	require.Equal(t, float64(1), registry.value("ydb.topic.writer.session.errors", topicLabels(labels,
+		"retry_decision", "retry", "status_code", "UNAVAILABLE", "error_type", "ydb_error")))
+}
+
+func TestTopicWriterSessionErrorsFollowDetailChanges(t *testing.T) {
+	ctx := t.Context()
+	var details atomicDetails
+	registry := newRecordingRegistry()
+	dsn := topicmock.GrpcMockTopicConnString(fixenv.New(t), &topicWriterTestServer{})
+	db, err := ydb.Open(ctx, dsn, WithTraces(recordingConfig{registry: registry, details: &details}))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close(context.Background()) })
+
+	writer, err := db.Topic().StartWriter("orders", topicoptions.WithWriterWaitServerAck(true))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = writer.Close(context.Background()) })
+
+	details.Store(uint64(trace.TopicWriterStreamLifeCycleEvents))
+	require.NoError(t, writer.Write(ctx, topicwriter.Message{Data: strings.NewReader("payload")}))
+	require.NoError(t, writer.Close(ctx))
+
+	labels := map[string]string{
+		"endpoint": db.Endpoint(), "database": db.Name(), "topic": "/local/orders", "writer_name": "default",
+		"retry_decision": "retry", "status_code": "UNAVAILABLE", "error_type": "ydb_error",
+	}
+	require.Equal(t, float64(1), registry.value("ydb.topic.writer.session.errors", labels))
+	require.Empty(t, registry.series("ydb.topic.writer.sending.messages"))
+	require.Empty(t, registry.series("ydb.topic.writer.written.messages"))
+}
+
 func TestWithTracesSelectsTopicDescriptorRegistry(t *testing.T) {
 	type rootConfig struct {
 		Config
@@ -115,7 +173,7 @@ func TestWithTracesSelectsTopicDescriptorRegistry(t *testing.T) {
 	t.Run("root descriptors with legacy scopes", func(t *testing.T) {
 		root := topicTestDescriptors{newTopicTestConfig(&details)}
 		WithTraces(rootConfig{Config: newTopicTestConfig(&details), RegistryWithDescriptors: root})
-		require.Len(t, root.vectors, 4)
+		require.Len(t, root.vectors, 8)
 		require.Contains(t, root.vectors, name)
 		require.Equal(t, "{error}", root.vectors[name].unit)
 	})
@@ -132,27 +190,36 @@ func TestWithTracesSelectsTopicDescriptorRegistry(t *testing.T) {
 
 func TestTopicCounterRegistryContract(t *testing.T) {
 	for _, tc := range []struct {
-		name                                      string
-		received, delivered, bytes, sessionErrors string
-		readerNameLabel, errorTypeLabel           string
-		messageUnit, bytesUnit, errorUnit         string
-		descriptors                               bool
+		name                                                string
+		received, delivered, bytes, sessionErrors           string
+		sending, sendingBytes, written, writerSessionErrors string
+		readerNameLabel, writerNameLabel, errorTypeLabel    string
+		messageUnit, bytesUnit, errorUnit                   string
+		descriptors                                         bool
 	}{
 		{
-			name:            "legacy",
-			received:        "custom_ydb_topic_reader_received_messages",
-			delivered:       "custom_ydb_topic_reader_delivered_messages",
-			bytes:           "custom_ydb_topic_reader_received_bytes",
-			sessionErrors:   "custom_ydb_topic_reader_session_errors",
-			readerNameLabel: "reader_name", errorTypeLabel: "error_type",
+			name:                "legacy",
+			received:            "custom_ydb_topic_reader_received_messages",
+			delivered:           "custom_ydb_topic_reader_delivered_messages",
+			bytes:               "custom_ydb_topic_reader_received_bytes",
+			sessionErrors:       "custom_ydb_topic_reader_session_errors",
+			sending:             "custom_ydb_topic_writer_sending_messages",
+			sendingBytes:        "custom_ydb_topic_writer_sending_bytes",
+			written:             "custom_ydb_topic_writer_written_messages",
+			writerSessionErrors: "custom_ydb_topic_writer_session_errors",
+			readerNameLabel:     "reader_name", writerNameLabel: "writer_name", errorTypeLabel: "error_type",
 		},
 		{
-			name:            "descriptor",
-			received:        "ydb.topic.reader.received.messages",
-			delivered:       "ydb.topic.reader.delivered.messages",
-			bytes:           "ydb.topic.reader.received.bytes",
-			sessionErrors:   "ydb.topic.reader.session.errors",
-			readerNameLabel: "reader.name", errorTypeLabel: "error.type",
+			name:                "descriptor",
+			received:            "ydb.topic.reader.received.messages",
+			delivered:           "ydb.topic.reader.delivered.messages",
+			bytes:               "ydb.topic.reader.received.bytes",
+			sessionErrors:       "ydb.topic.reader.session.errors",
+			sending:             "ydb.topic.writer.sending.messages",
+			sendingBytes:        "ydb.topic.writer.sending.bytes",
+			written:             "ydb.topic.writer.written.messages",
+			writerSessionErrors: "ydb.topic.writer.session.errors",
+			readerNameLabel:     "reader.name", writerNameLabel: "writer.name", errorTypeLabel: "error.type",
 			messageUnit: "{message}", bytesUnit: "By", errorUnit: "{error}",
 			descriptors: true,
 		},
@@ -173,7 +240,7 @@ func TestTopicCounterRegistryContract(t *testing.T) {
 				listener["consumer"] = ""
 			}
 			emitTopicContractEvents(registry)
-			require.Len(t, cfg.vectors, 4)
+			require.Len(t, cfg.vectors, 8)
 
 			messageLabelNames := []string{"endpoint", "database", "topic", "consumer", tc.readerNameLabel}
 			pullMessages := topicLabels(pull, "topic", "/orders")
@@ -200,12 +267,38 @@ func TestTopicCounterRegistryContract(t *testing.T) {
 				},
 				&topicTestCounter{labels: listenerError, incs: 1},
 			)
+
+			writerLabelNames := []string{"endpoint", "database", "topic", tc.writerNameLabel}
+			named := map[string]string{
+				"endpoint": "node:2135", "database": "/db", "topic": "/db/orders", tc.writerNameLabel: "billing",
+			}
+			unnamed := map[string]string{
+				"endpoint": "node:2135", "database": "/db", "topic": "/db/payments", tc.writerNameLabel: "default",
+			}
+			requireTopicCounter(t, cfg, tc.sending, tc.messageUnit, writerLabelNames,
+				&topicTestCounter{labels: named, adds: []int64{5}},
+				&topicTestCounter{labels: unnamed, adds: []int64{1}},
+			)
+			requireTopicCounter(t, cfg, tc.sendingBytes, tc.bytesUnit, writerLabelNames,
+				&topicTestCounter{labels: named, adds: []int64{500}},
+			)
+			requireTopicCounter(t, cfg, tc.written, tc.messageUnit, writerLabelNames,
+				&topicTestCounter{labels: named, adds: []int64{4}},
+			)
+			requireTopicCounter(t, cfg, tc.writerSessionErrors, tc.errorUnit,
+				append(writerLabelNames, "retry_decision", "status_code", tc.errorTypeLabel),
+				&topicTestCounter{labels: topicLabels(named, "retry_decision", "retry",
+					"status_code", "Unavailable", tc.errorTypeLabel, "transport_error"), incs: 1},
+				&topicTestCounter{labels: topicLabels(unnamed, "retry_decision", "stop",
+					"status_code", "Unavailable", tc.errorTypeLabel, "transport_error"), incs: 1},
+			)
 		})
 	}
 }
 
 // emitTopicContractEvents reports volume for a named pull reader and for an unnamed listener.
 // Only the listener's terminal failure contributes to the session error counter.
+// It reports the same for a named writer with a relative topic and an unnamed writer with an absolute one.
 func emitTopicContractEvents(registry Config) {
 	tr := topic(registry, nil).bind(topicTestDriver("a/../db"))
 	pull := trace.TopicReaderInfo{Consumer: "workers", ReaderName: "orders"}
@@ -225,6 +318,19 @@ func emitTopicContractEvents(registry Config) {
 	gtrace.TopicOnReaderDeliveredMessages(&tr, listener, "/payments", 2)
 	gtrace.TopicOnReaderReceivedBytes(&tr, listener, 40)
 	gtrace.TopicOnReaderSessionError(&tr, listener, false, disconnected)
+
+	named := trace.TopicWriterInfo{Topic: "orders", WriterName: "billing"}
+	unnamed := trace.TopicWriterInfo{Topic: "/db/./payments/"}
+	for _, n := range []int{0, -1} {
+		gtrace.TopicOnWriterAcceptedMessages(&tr, named, n, n)
+		gtrace.TopicOnWriterWrittenMessages(&tr, named, n)
+	}
+	gtrace.TopicOnWriterSessionError(&tr, named, true, nil)
+	gtrace.TopicOnWriterAcceptedMessages(&tr, named, 5, 500)
+	gtrace.TopicOnWriterWrittenMessages(&tr, named, 4)
+	gtrace.TopicOnWriterSessionError(&tr, named, true, disconnected)
+	gtrace.TopicOnWriterAcceptedMessages(&tr, unnamed, 1, 0)
+	gtrace.TopicOnWriterSessionError(&tr, unnamed, false, disconnected)
 }
 
 func requireTopicCounter(
@@ -250,15 +356,18 @@ func TestTopicCounterDetails(t *testing.T) {
 	tr := topic(cfg, nil).bind(topicTestDriver(""))
 
 	for _, tc := range []struct {
-		name                   string
-		details                trace.Details
-		pullMessages, listener bool
+		name                         string
+		details                      trace.Details
+		pullMessages, listener       bool
+		writerMessages, writerErrors bool
 	}{
-		{"disabled", trace.TopicReaderCustomerEvents, false, false},
-		{"pull messages", trace.TopicReaderMessageEvents, true, false},
-		{"pull stream events", trace.TopicReaderStreamEvents, false, false},
-		{"listener", trace.TopicListenerStreamEvents, false, true},
-		{"all", trace.DetailsAll, true, true},
+		{"disabled", trace.TopicReaderCustomerEvents, false, false, false, false},
+		{"pull messages", trace.TopicReaderMessageEvents, true, false, false, false},
+		{"pull stream events", trace.TopicReaderStreamEvents, false, false, false, false},
+		{"listener", trace.TopicListenerStreamEvents, false, true, false, false},
+		{"writer messages", trace.TopicWriterStreamEvents, false, false, true, false},
+		{"writer errors", trace.TopicWriterStreamLifeCycleEvents, false, false, false, true},
+		{"all", trace.DetailsAll, true, true, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			details = tc.details
@@ -279,6 +388,18 @@ func TestTopicCounterDetails(t *testing.T) {
 				}
 				require.Equal(t, listener && tc.listener, after["session_errors"] > before["session_errors"])
 			}
+			before := cfg.calls()
+			writer := trace.TopicWriterInfo{Topic: "/orders"}
+			gtrace.TopicOnWriterAcceptedMessages(&tr, writer, 1, 1)
+			gtrace.TopicOnWriterWrittenMessages(&tr, writer, 1)
+			gtrace.TopicOnWriterSessionError(&tr, writer, false, errors.New("failure"))
+			after := cfg.calls()
+			for _, name := range []string{"sending_messages", "sending_bytes", "written_messages"} {
+				name = "custom_ydb_topic_writer_" + name
+				require.Equal(t, tc.writerMessages, after[name] > before[name], name)
+			}
+			name := "custom_ydb_topic_writer_session_errors"
+			require.Equal(t, tc.writerErrors, after[name] > before[name], name)
 		})
 	}
 }
@@ -289,7 +410,7 @@ func TestTopicDriversShareVectorsAndBindSeparateLabels(t *testing.T) {
 	vectors := topic(cfg, nil)
 	first := vectors.bind(topicTestDriver("/first"))
 	second := vectors.bind(topicTestDriver("/second"))
-	require.Len(t, cfg.vectors, 4)
+	require.Len(t, cfg.vectors, 8)
 	for name, vec := range cfg.vectors {
 		require.Equal(t, 1, vec.registrations, name)
 	}
@@ -549,6 +670,64 @@ func (s *topicDeniedServer) StreamRead(stream Ydb_Topic_V1.TopicService_StreamRe
 	}
 
 	return grpcStatus.Error(grpcCodes.PermissionDenied, "access denied")
+}
+
+// topicWriterTestServer fails the first write session on its first write request
+// and acknowledges every message afterwards.
+type topicWriterTestServer struct {
+	Ydb_Topic_V1.UnimplementedTopicServiceServer
+
+	failed atomic.Bool
+}
+
+func (s *topicWriterTestServer) StreamWrite(stream Ydb_Topic_V1.TopicService_StreamWriteServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	if err := stream.Send(&Ydb_Topic.StreamWriteMessage_FromServer{
+		Status: Ydb.StatusIds_SUCCESS,
+		ServerMessage: &Ydb_Topic.StreamWriteMessage_FromServer_InitResponse{
+			InitResponse: &Ydb_Topic.StreamWriteMessage_InitResponse{SessionId: "test"},
+		},
+	}); err != nil {
+		return err
+	}
+	if s.failed.CompareAndSwap(false, true) {
+		if _, err := stream.Recv(); err != nil {
+			return err
+		}
+
+		return stream.Send(&Ydb_Topic.StreamWriteMessage_FromServer{
+			Status: Ydb.StatusIds_UNAVAILABLE,
+			Issues: []*Ydb_Issue.IssueMessage{{Message: "first session is unavailable"}},
+		})
+	}
+	for {
+		msg, err := stream.Recv()
+		if err != nil {
+			return err
+		}
+		response := &Ydb_Topic.StreamWriteMessage_WriteResponse{
+			WriteStatistics: &Ydb_Topic.StreamWriteMessage_WriteResponse_WriteStatistics{},
+		}
+		for _, message := range msg.GetWriteRequest().GetMessages() {
+			response.Acks = append(response.Acks, &Ydb_Topic.StreamWriteMessage_WriteResponse_WriteAck{
+				SeqNo: message.GetSeqNo(),
+				MessageWriteStatus: &Ydb_Topic.StreamWriteMessage_WriteResponse_WriteAck_Written_{
+					Written: &Ydb_Topic.StreamWriteMessage_WriteResponse_WriteAck_Written{Offset: message.GetSeqNo()},
+				},
+			})
+		}
+		if len(response.GetAcks()) == 0 {
+			continue
+		}
+		if err := stream.Send(&Ydb_Topic.StreamWriteMessage_FromServer{
+			Status:        Ydb.StatusIds_SUCCESS,
+			ServerMessage: &Ydb_Topic.StreamWriteMessage_FromServer_WriteResponse{WriteResponse: response},
+		}); err != nil {
+			return err
+		}
+	}
 }
 
 func sendTopicTestInit(stream Ydb_Topic_V1.TopicService_StreamReadServer) error {
