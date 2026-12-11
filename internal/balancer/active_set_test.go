@@ -5,23 +5,52 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	userBalancers "github.com/ydb-platform/ydb-go-sdk/v3/balancers"
+	"github.com/ydb-platform/ydb-go-sdk/v3/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer/policy"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 )
 
 func TestSelectActiveEndpointsUnlimited(t *testing.T) {
-	endpoints := activeSetEndpoints(1, 2)
-	connections := []*balancerConn{
-		testBalancerConn(t, endpoints[0], false),
-		testBalancerConn(t, endpoints[1], false),
-	}
-	connections[1].priority.Excluded = true
+	preferred := endpoint.New("preferred", endpoint.WithID(1), endpoint.WithLocation("local"))
+	duplicate := preferred.Copy(endpoint.WithLocation("remote"))
+	fallback := endpoint.New("fallback", endpoint.WithID(2), endpoint.WithLocation("remote"))
+	excluded := endpoint.New("excluded", endpoint.WithID(3), endpoint.WithLocation("excluded"))
+	endpoints := []endpoint.Endpoint{preferred, duplicate, fallback, excluded}
 
+	p := userBalancers.PreferLocations(userBalancers.RandomChoice(), "local", "remote")
+	p = userBalancers.PreferNearestDCWithFallBack(p)
+
+	ctx := t.Context()
 	for _, limit := range []int{0, -1} {
-		b := &Balancer{policy: policy.WithMaxConnections(policy.Policy{}, limit)}
-		snapshot := b.makeConnectionsState(nil, connections).snapshot.Load()
-		require.Equal(t, connections, snapshot.active)
-		require.Equal(t, connections[:1], snapshot.rpcCandidates)
+		b := newTestBalancer(t, config.New(config.WithBalancer(policy.WithMaxConnections(p, limit))))
+		require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, "local"))
+		current := b.connections()
+		all := current.All()
+		require.Len(t, all, len(endpoints))
+		for i, e := range endpoints {
+			require.Same(t, e, all[i].Endpoint())
+		}
+		active := current.snapshot.Load().active
+		require.Len(t, active, 2)
+		require.Same(t, all[0], active[0])
+		require.Same(t, all[2], active[1])
+		require.Same(t, all[0], current.Next())
+
+		require.True(t, b.markBanned(all[0]))
+		require.Same(t, all[2], current.Next())
+		require.Same(t, &active[0], &current.snapshot.Load().active[0])
+
+		b.clearBans(ctx)
+		require.Same(t, all[0], current.Next())
+
+		require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{fallback, excluded}, "local"))
+		next := b.connections()
+		require.Len(t, next.All(), 2)
+		active = next.snapshot.Load().active
+		require.Len(t, active, 1)
+		require.Same(t, fallback, active[0].Endpoint())
+		require.Same(t, active[0], next.Next())
 	}
 }
 

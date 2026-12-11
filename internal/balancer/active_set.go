@@ -43,10 +43,10 @@ func (b *Balancer) discoveryRanks(previous *connectionsState) map[endpoint.Key]a
 	return ranks
 }
 
-func (b *Balancer) refreshActiveSet(current *connectionsState, ranks map[endpoint.Key]activeSelectionRank) {
-	active := current.discovered
-	if limit := b.policy.MaxConnections(); limit > 0 {
-		active = b.selectActive(current, ranks, limit)
+func (b *Balancer) refreshActiveSet(current *connectionsState) {
+	active := current.snapshot.Load().active
+	if b.policy.MaxConnections() > 0 {
+		active = b.selectActive(current, b.activeRanks(current))
 	}
 	current.Refresh(active)
 }
@@ -54,13 +54,15 @@ func (b *Balancer) refreshActiveSet(current *connectionsState, ranks map[endpoin
 func (b *Balancer) selectActive(
 	current *connectionsState,
 	ranks map[endpoint.Key]activeSelectionRank,
-	limit int,
 ) []*balancerConn {
-	candidates := make([]*balancerConn, 0, len(current.discovered))
-	for _, cc := range current.discovered {
-		if current.eligible(cc) {
-			candidates = append(candidates, cc)
-		}
+	limit := b.policy.MaxConnections()
+	candidates := current.discovered
+	if limit > 0 || slices.ContainsFunc(candidates, current.excluded) {
+		// Discovery owns a pool reference for every entry in the original slice.
+		candidates = slices.DeleteFunc(slices.Clone(candidates), current.excluded)
+	}
+	if limit <= 0 {
+		return candidates
 	}
 	b.shuffle(len(candidates), func(i, j int) {
 		candidates[i], candidates[j] = candidates[j], candidates[i]

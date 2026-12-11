@@ -304,7 +304,7 @@ func (b *Balancer) clearBans(ctx context.Context) {
 		}
 	}
 	if slices.ContainsFunc(allowed, func(cc *balancerConn) bool { return !cc.priority.Excluded }) {
-		b.refreshActiveSet(current, b.activeRanks(current))
+		b.refreshActiveSet(current)
 	}
 	b.mu.Unlock()
 
@@ -603,7 +603,7 @@ func (b *Balancer) markBanned(connection *balancerConn) bool {
 		b.policy.MaxConnections() > 0 && !slices.Contains(current.snapshot.Load().active, candidate) {
 		return true
 	}
-	b.refreshActiveSet(current, b.activeRanks(current))
+	b.refreshActiveSet(current)
 
 	return true
 }

@@ -1787,7 +1787,7 @@ func benchmarkNextConn(b *testing.B, nodeCount, bannedCount int, balancerOption 
 		connections[i].banned.Store(true)
 	}
 	current := balancer.connections()
-	balancer.refreshActiveSet(current, balancer.activeRanks(current))
+	balancer.refreshActiveSet(current)
 	for range nodeCount {
 		if _, err = balancer.nextConn(ctx); err != nil {
 			b.Fatal(err)
@@ -2045,9 +2045,7 @@ func activeNodeIDs(balancer *Balancer) []uint32 {
 	connections := balancer.connections().snapshot.Load().active
 	ids := make([]uint32, 0, len(connections))
 	for _, connection := range connections {
-		if !connection.priority.Excluded {
-			ids = append(ids, connection.Endpoint().NodeID())
-		}
+		ids = append(ids, connection.Endpoint().NodeID())
 	}
 
 	return ids

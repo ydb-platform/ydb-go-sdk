@@ -38,7 +38,6 @@ type connectionsState struct {
 }
 
 type electionSnapshot struct {
-	// Without a limit, active includes all discovery entries, even excluded ones.
 	active        []*balancerConn
 	rpcCandidates []*balancerConn
 }
@@ -63,7 +62,7 @@ func (b *Balancer) makeConnectionsState(previous *connectionsState, connections 
 		s.connByNodeID[key.NodeID] = selected
 	}
 
-	b.refreshActiveSet(s, b.discoveryRanks(previous))
+	s.Refresh(b.selectActive(s, b.discoveryRanks(previous)))
 
 	return s
 }
@@ -85,8 +84,8 @@ func (s *connectionsState) byKey(key endpoint.Key) *balancerConn {
 	return s.connByKey[key]
 }
 
-func (s *connectionsState) eligible(cc *balancerConn) bool {
-	return !cc.priority.Excluded && s.connByKey[cc.priority.Key] == cc
+func (s *connectionsState) excluded(cc *balancerConn) bool {
+	return cc.priority.Excluded || s.connByKey[cc.priority.Key] != cc
 }
 
 func (s *connectionsState) Next() *balancerConn {
@@ -122,9 +121,6 @@ func (s *connectionsState) Refresh(active []*balancerConn) {
 	banned := make([]*balancerConn, 0, len(active))
 	minimumHealthyPriority := uint64(math.MaxUint64)
 	for _, connection := range active {
-		if !s.eligible(connection) {
-			continue
-		}
 		if connection.banned.Load() {
 			banned = append(banned, connection)
 
