@@ -243,6 +243,7 @@ func TestBanReplacesActiveNode(t *testing.T) {
 	endpoints := activeSetEndpoints(1, 2, 3, 4)
 	endpoints[3] = endpoints[3].Copy(endpoint.WithLocation("remote"))
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, endpoints[0].Location()))
+	b.connections().intN = func(int) int { return 0 }
 
 	pinned, err := b.acquireConn(endpoint.WithNodeID(ctx, 2, endpoint.WithFallback(false)))
 	require.NoError(t, err)
@@ -265,6 +266,34 @@ func TestBanReplacesActiveNode(t *testing.T) {
 	require.Equal(t, []uint32{3}, activeNodeIDs(b))
 	b.ban(ctx, third, banFailure, errors.New("overloaded"))
 	require.Same(t, first, b.connections().Next())
+}
+
+func TestBanReplacesActiveNodeByPriority(t *testing.T) {
+	ctx := t.Context()
+	p := userBalancers.Prefer(
+		userBalancers.PreferLocationsWithFallback(userBalancers.RandomChoice(), "local"),
+		func(candidate userBalancers.Endpoint) bool { return candidate.NodeID() != 1 },
+	)
+	b := newTestBalancer(t, config.New(config.WithBalancer(userBalancers.WithMaxConnections(p, 2))))
+	b.shuffle = noShuffle
+
+	endpoints := activeSetEndpoints(1, 2, 3, 4, 5)
+	for _, i := range []int{0, 2, 3, 4} {
+		endpoints[i] = endpoints[i].Copy(endpoint.WithLocation("local"))
+	}
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
+	require.ElementsMatch(t, []uint32{3, 4}, activeNodeIDs(b))
+
+	cause := errors.New("unavailable")
+	b.ban(ctx, b.connections().byKey(endpoints[2].Key()), banFailure, cause)
+	require.ElementsMatch(t, []uint32{4, 5}, activeNodeIDs(b))
+
+	b.ban(ctx, b.connections().byKey(endpoints[3].Key()), banFailure, cause)
+	require.ElementsMatch(t, []uint32{2, 5}, activeNodeIDs(b))
+	require.EqualValues(t, 5, b.connections().Next().NodeID())
+
+	b.ban(ctx, b.connections().byKey(endpoints[4].Key()), banFailure, cause)
+	require.EqualValues(t, 2, b.connections().Next().NodeID())
 }
 
 func TestRPCReachesRecoveredNodeBeforeDiscovery(t *testing.T) {
@@ -1785,6 +1814,43 @@ func userBalancerConnWithPileState(
 	return testBalancerConn(t, e, banned)
 }
 
+func BenchmarkBanSeries(b *testing.B) {
+	const nodeCount = 1000
+	endpoints := make([]endpoint.Endpoint, nodeCount)
+	for i := range endpoints {
+		endpoints[i] = endpoint.New(fmt.Sprintf("node-%d:2135", i+1), endpoint.WithID(uint32(i+1)))
+	}
+	unavailable := status.Error(codes.Unavailable, "unavailable")
+	for _, maxConnections := range []int{0, 9} {
+		b.Run(fmt.Sprintf("%d/cap=%d", nodeCount, maxConnections), func(b *testing.B) {
+			ctx := b.Context()
+			p := userBalancers.WithMaxConnections(userBalancers.RandomChoice(), maxConnections)
+			balancer := newTestBalancer(b, config.New(config.WithBalancer(p)))
+			seen := make([]bool, nodeCount+1)
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				b.StopTimer()
+				clear(seen)
+				require.NoError(b, balancer.applyDiscoveredEndpoints(ctx, endpoints, ""))
+				b.StartTimer()
+				for range nodeCount {
+					cc, err := balancer.nextConn(ctx)
+					if err != nil {
+						b.Fatal(err)
+					}
+					if seen[cc.NodeID()] {
+						b.Fatalf("node %d selected after ban", cc.NodeID())
+					}
+					seen[cc.NodeID()] = true
+					balancer.banOnError(ctx, cc, unavailable)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkNextConn(b *testing.B) {
 	tests := []struct {
 		name        string
@@ -2113,7 +2179,7 @@ func (b *Balancer) nextConn(ctx context.Context) (*balancerConn, error) {
 	return c, err
 }
 
-func newTestBalancer(t *testing.T, cfg *config.Config) *Balancer {
+func newTestBalancer(t testing.TB, cfg *config.Config) *Balancer {
 	t.Helper()
 
 	b := newBalancer(cfg, conn.NewPool(t.Context(), cfg))

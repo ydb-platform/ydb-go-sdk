@@ -61,6 +61,44 @@ func (b *Balancer) refreshActiveSet(current *connectionsState) {
 	current.Refresh(next, candidates)
 }
 
+func (b *Balancer) replaceBanned(current *connectionsState, index int) {
+	next := *current.snapshot.Load()
+	active := next.active
+	if len(active) < current.eligible {
+		if spare := current.bestSpare(); spare != nil {
+			active = slices.Clone(active)
+			active = append(slices.Delete(active, index, index+1), spare)
+		} else if !slices.ContainsFunc(active, func(cc *balancerConn) bool { return !cc.isBanned() }) {
+			// The last-resort set also includes previously evicted endpoints.
+			active = b.selectCandidates(current, activeRanks(current), next.activeTarget)
+		}
+	}
+	current.Refresh(next, active)
+}
+
+func (s *connectionsState) bestSpare() *balancerConn {
+	ranks := activeRanks(s)
+	var best *balancerConn
+	peers := 0
+	for _, cc := range s.discovered {
+		if cc.isBanned() || s.excluded(cc) || ranks[cc.priority.Key] == previouslyActiveRank {
+			continue
+		}
+		switch {
+		case best == nil || cc.priority.Priority < best.priority.Priority:
+			best, peers = cc, 1
+		case cc.priority.Priority == best.priority.Priority:
+			peers++
+			// Reservoir sampling gives each peer an equal chance without storing them all.
+			if s.intN(peers) == peers-1 {
+				best = cc
+			}
+		}
+	}
+
+	return best
+}
+
 func (b *Balancer) maybeGrow(current *connectionsState, load int64) {
 	snapshot := current.snapshot.Load()
 	if load < int64(snapshot.activeTarget)*activeLoadPerConn {
