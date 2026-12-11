@@ -221,12 +221,12 @@ func TestDiscoveryPollErrorRecovery(t *testing.T) {
 	unavailable := status.Error(codes.Unavailable, "discovery unavailable")
 	first := d.next("A")
 	banned := d.balancer.connections().connByNodeID[1]
-	d.balancer.ban(t.Context(), banned, unavailable)
+	d.balancer.ban(t.Context(), banned, banFailure, unavailable)
 	first.reply <- discoveryReply{err: status.Error(codes.DeadlineExceeded, "server deadline")}
 
 	d.advance(time.Second)
 	full := d.next("")
-	require.True(t, banned.banned.Load())
+	require.True(t, banned.isBanned())
 	require.Equal(t, []uint32{1}, activeNodeIDs(d.balancer))
 	full.reply <- discoveryReply{hash: "B", node: 2}
 	poll := d.next("B")
@@ -347,8 +347,8 @@ func TestDiscoveryPollDeadlineKeepsSnapshot(t *testing.T) {
 	second.InFlight.Store(4)
 	previousState := first.State()
 
-	d.balancer.ban(t.Context(), first, errors.New("temporary failure"))
-	require.True(t, first.banned.Load())
+	d.balancer.ban(t.Context(), first, banFailure, errors.New("temporary failure"))
+	require.True(t, first.isBanned())
 	require.Same(t, second, connections.Next())
 
 	for range 2 {
@@ -357,7 +357,7 @@ func TestDiscoveryPollDeadlineKeepsSnapshot(t *testing.T) {
 		require.Same(t, connections, d.balancer.connections())
 		require.Same(t, first, d.balancer.connections().connByNodeID[1])
 		require.Same(t, first, connections.Next())
-		require.False(t, first.banned.Load())
+		require.False(t, first.isBanned())
 		require.Equal(t, previousState, first.State())
 		require.EqualValues(t, 3, first.InFlight.Load())
 	}

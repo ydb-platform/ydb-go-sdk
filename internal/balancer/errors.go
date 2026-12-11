@@ -33,6 +33,14 @@ var badCodes = []grpcCodes.Code{
 	grpcCodes.Unauthenticated,
 }
 
+type banReason uint32
+
+const (
+	banNone banReason = iota
+	banOverload
+	banFailure
+)
+
 type (
 	ctxBanOnOperationError          struct{}
 	ctxBanOnContextDeadlineExceeded struct{}
@@ -65,25 +73,29 @@ func BanOnSessionCreate(ctx context.Context) context.Context {
 	return BanOnContextDeadlineExceeded(ctx)
 }
 
-func IsBadConn(ctx context.Context, err error, ignoreCodes ...grpcCodes.Code) bool {
+func classifyBan(ctx context.Context, err error, ignoreCodes ...grpcCodes.Code) banReason {
 	if transport := xerrors.TransportError(err); transport != nil {
 		code := grpcCodes.Code(transport.Code())
-		retryableOverload := code == grpcCodes.ResourceExhausted && transport.Type() == xerrors.TypeRetryable
-		if (retryableOverload || slices.Contains(badCodes, code)) && !slices.Contains(ignoreCodes, code) {
-			return true
+		if !slices.Contains(ignoreCodes, code) {
+			switch {
+			case code == grpcCodes.ResourceExhausted && transport.Type() == xerrors.TypeRetryable:
+				return banOverload
+			case slices.Contains(badCodes, code):
+				return banFailure
+			}
 		}
 	}
 
 	operationErrorCodes, _ := ctx.Value(ctxBanOnOperationError{}).(operationErrorCodesType)
 
 	if len(operationErrorCodes) > 0 && xerrors.IsOperationError(err, operationErrorCodes...) {
-		return true
+		return banFailure
 	}
 
 	banOnContextDeadlineExceeded, has := ctx.Value(ctxBanOnContextDeadlineExceeded{}).(bool)
 	if has && banOnContextDeadlineExceeded && xerrors.Is(err, context.DeadlineExceeded) {
-		return true
+		return banFailure
 	}
 
-	return false
+	return banNone
 }
