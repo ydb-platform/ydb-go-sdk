@@ -623,8 +623,8 @@ func (b *Balancer) markBanned(connection *balancerConn, reason banReason) bool {
 	if previous != banNone {
 		return false
 	}
-	if slices.Contains(current.snapshot.Load().active, candidate) {
-		b.refreshActiveSet(current)
+	if index := slices.Index(current.snapshot.Load().active, candidate); index >= 0 {
+		b.replaceBanned(current, index)
 	}
 
 	return true
