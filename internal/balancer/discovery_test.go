@@ -125,30 +125,9 @@ func TestAdaptiveConnectionsGrowDuringDiscoveryPoll(t *testing.T) {
 
 	initial := activeNodeIDs(b)
 	require.Len(t, initial, 2)
+	reserve(49)
+	require.Equal(t, initial, activeNodeIDs(b))
 	reserve(50)
-	require.Len(t, activeNodeIDs(b), 2)
-
-	start := make(chan struct{})
-	results := make(chan error, 16)
-	for range cap(results) {
-		go func() {
-			<-start
-			cc, err := b.acquireConn(ctx)
-			if err == nil {
-				b.releaseConn(cc)
-			}
-			results <- err
-		}()
-	}
-	close(start)
-	for range cap(results) {
-		select {
-		case err := <-results:
-			require.NoError(t, err)
-		case <-ctx.Done():
-			t.Fatal("connection acquisition waited for the discovery poll")
-		}
-	}
 	grown := activeNodeIDs(b)
 	require.Len(t, grown, 4)
 	require.Subset(t, grown, initial)
@@ -166,22 +145,35 @@ func TestAdaptiveConnectionsGrowDuringDiscoveryPoll(t *testing.T) {
 	require.Len(t, activeNodeIDs(b), 4)
 
 	d.clock.Advance(time.Second - time.Nanosecond)
-	reserve(101)
+	reserve(100)
 	require.Len(t, activeNodeIDs(b), 4)
+	for _, cc := range held[98:] {
+		b.releaseConn(cc)
+	}
+	held = held[:98]
 	d.clock.Advance(time.Nanosecond)
 	// A reservation made before discovery can finish selecting after the new state is published.
-	b.maybeGrow(previous, 101)
+	b.maybeGrow(previous, 100)
 	require.Same(t, previousElection, previous.snapshot.Load())
-	reserve(102)
+	reserve(99)
+	require.Len(t, activeNodeIDs(b), 4)
+	reserve(100)
 	require.Len(t, activeNodeIDs(b), 6)
 
-	for _, step := range []struct{ load, active int }{
-		{151, 8}, {201, 11}, {276, 12}, {301, 12},
+	for _, step := range []struct{ load, before, after int }{
+		{150, 6, 8}, {200, 8, 11}, {275, 11, 12},
 	} {
 		d.clock.Advance(time.Second)
+		reserve(step.load - 1)
+		require.Len(t, activeNodeIDs(b), step.before)
 		reserve(step.load)
-		require.Len(t, activeNodeIDs(b), step.active)
+		require.Len(t, activeNodeIDs(b), step.after)
 	}
+
+	capped := b.connections().snapshot.Load()
+	d.clock.Advance(time.Second)
+	reserve(300)
+	require.Same(t, capped, b.connections().snapshot.Load())
 
 	d.close()
 	d.waitCanceled(poll)

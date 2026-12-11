@@ -60,7 +60,7 @@ func (b *Balancer) refreshActiveSet(current *connectionsState) {
 
 func (b *Balancer) maybeGrow(current *connectionsState, load int64) {
 	snapshot := current.snapshot.Load()
-	if load <= int64(snapshot.activeTarget)*activeLoadPerConn {
+	if load < int64(snapshot.activeTarget)*activeLoadPerConn {
 		return
 	}
 	limit := current.eligible

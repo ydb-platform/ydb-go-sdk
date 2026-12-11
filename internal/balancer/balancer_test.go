@@ -341,6 +341,7 @@ func TestAcquireConnDoesNotWaitForDiscoveryLock(t *testing.T) {
 	select {
 	case err := <-done:
 		require.NoError(t, err)
+		require.Len(t, activeNodeIDs(b), 2)
 	case <-time.After(5 * time.Second):
 		t.Fatal("connection selection blocked by the discovery lock")
 	}
