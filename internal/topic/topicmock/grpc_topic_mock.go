@@ -2,10 +2,14 @@ package topicmock
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"reflect"
+	"slices"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/rekby/fixenv"
@@ -15,6 +19,7 @@ import (
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Discovery"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Operations"
+	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Topic"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/anypb"
 )
@@ -161,4 +166,49 @@ func (m mockDiscoveryService) WhoAmI(
 	request *Ydb_Discovery.WhoAmIRequest,
 ) (*Ydb_Discovery.WhoAmIResponse, error) {
 	panic("unimplemented")
+}
+
+// ReaderRetryServer fails successive reader initializations with the configured errors, then accepts them.
+type ReaderRetryServer struct {
+	Ydb_Topic_V1.UnimplementedTopicServiceServer
+
+	failures []error
+	attempts atomic.Int32
+}
+
+// NewReaderRetryServer creates a reader server that returns one configured error per initialization attempt.
+func NewReaderRetryServer(failures ...error) *ReaderRetryServer {
+	return &ReaderRetryServer{failures: slices.Clone(failures)}
+}
+
+// Attempts returns the number of reader initialization requests the server received.
+func (s *ReaderRetryServer) Attempts() int {
+	return int(s.attempts.Load())
+}
+
+func (s *ReaderRetryServer) StreamRead(stream Ydb_Topic_V1.TopicService_StreamReadServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	if attempt := s.attempts.Add(1); int(attempt) <= len(s.failures) {
+		return s.failures[attempt-1]
+	}
+	if err := stream.Send(&Ydb_Topic.StreamReadMessage_FromServer{
+		Status: Ydb.StatusIds_SUCCESS,
+		ServerMessage: &Ydb_Topic.StreamReadMessage_FromServer_InitResponse{
+			InitResponse: &Ydb_Topic.StreamReadMessage_InitResponse{SessionId: "test"},
+		},
+	}); err != nil {
+		return err
+	}
+
+	for {
+		if _, err := stream.Recv(); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+
+			return err
+		}
+	}
 }
