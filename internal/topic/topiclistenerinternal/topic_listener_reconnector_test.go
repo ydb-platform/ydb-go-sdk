@@ -191,9 +191,10 @@ func TestTopicListenerReconnectorRetryCallbackReceivesFullError(t *testing.T) {
 	}
 	listener := &TopicListenerReconnector{streamConfig: &cfg}
 
-	_, err := listener.retryConnect(ctx, reason)
+	_, _, err := listener.retryConnect(ctx, reason)
 	require.ErrorIs(t, err, reason)
 	require.ErrorIs(t, seen, reason)
+	require.NoError(t, listener.background.CloseReason())
 }
 
 func TestTopicListenerReconnectorRetryCallbackCanRetryPermanentError(t *testing.T) {
@@ -211,10 +212,59 @@ func TestTopicListenerReconnectorRetryCallbackCanRetryPermanentError(t *testing.
 		client:       freshStreamTopicClient{},
 	}
 
-	stream, err := listener.retryConnect(ctx, reason)
+	stream, _, err := listener.retryConnect(ctx, reason)
 	require.NoError(t, err)
 	require.NotNil(t, stream)
 	require.NoError(t, stream.Close(ctx, ErrUserCloseTopic))
+}
+
+func TestTopicListenerReconnectorReportsLocalDeadlineRetryAndServerStop(t *testing.T) {
+	ctx := xtest.ContextWithCommonTimeout(xtest.Context(t), t)
+	first := xerrors.WithStackTrace(context.DeadlineExceeded)
+	last := errors.Join(xerrors.Transport(context.Canceled), status.Error(codes.DeadlineExceeded, "session timed out"))
+	cfg := NewStreamListenerConfig()
+	setListenerRetryBackoff(&cfg, listenerTestBackoff{})
+	var checks, failures []error
+	var retries []bool
+	cfg.CheckError = func(args topic.PublicCheckErrorRetryArgs) topic.PublicCheckRetryResult {
+		checks = append(checks, args.Error)
+		if errors.Is(args.Error, first) {
+			return topic.PublicRetryDecisionRetry
+		}
+
+		return topic.PublicRetryDecisionStop
+	}
+	cfg.Tracer.OnReaderSessionError = func(info trace.TopicReaderSessionErrorInfo) {
+		retries = append(retries, info.Retry)
+		failures = append(failures, info.Error)
+	}
+	lr := &TopicListenerReconnector{streamConfig: &cfg, client: freshStreamTopicClient{openError: last}}
+	_, _, err := lr.retryConnect(ctx, first)
+	require.ErrorIs(t, err, last)
+	require.Equal(t, []bool{true, false}, retries)
+	require.Equal(t, checks, failures)
+	require.ErrorIs(t, failures[0], first)
+	require.ErrorIs(t, failures[1], last)
+}
+
+func TestTopicListenerReconnectorSkipsLocalDeadlineStop(t *testing.T) {
+	ctx := xtest.ContextWithCommonTimeout(xtest.Context(t), t)
+	cfg := NewStreamListenerConfig()
+	cfg.CheckError = func(topic.PublicCheckErrorRetryArgs) topic.PublicCheckRetryResult {
+		return topic.PublicRetryDecisionStop
+	}
+	var events []trace.TopicReaderSessionErrorInfo
+	cfg.Tracer.OnReaderSessionError = func(info trace.TopicReaderSessionErrorInfo) {
+		events = append(events, info)
+	}
+	local := xerrors.WithStackTrace(context.DeadlineExceeded)
+	lr, err := NewTopicListenerReconnector(freshStreamTopicClient{openError: local}, &cfg, nil)
+	require.NoError(t, err)
+	defer func() { _ = lr.Close(ctx, ErrUserCloseTopic) }()
+
+	require.ErrorIs(t, lr.WaitInit(ctx), local)
+	require.ErrorIs(t, lr.WaitStop(ctx), local)
+	require.Empty(t, events)
 }
 
 func TestTopicListenerReconnectorResetsBackoffAfterStatusCodeChange(t *testing.T) {
@@ -229,7 +279,7 @@ func TestTopicListenerReconnectorResetsBackoffAfterStatusCodeChange(t *testing.T
 		},
 	}
 
-	stream, err := listener.retryConnect(ctx, status.Error(codes.Unavailable, "stream interrupted"))
+	stream, _, err := listener.retryConnect(ctx, status.Error(codes.Unavailable, "stream interrupted"))
 	require.NoError(t, err)
 	require.NotNil(t, stream)
 	require.NoError(t, stream.Close(ctx, ErrUserCloseTopic))
@@ -255,7 +305,7 @@ func TestTopicListenerReconnectorUsesStandardInstantBackoff(t *testing.T) {
 	}
 	result := make(chan connectResult, 1)
 	go func() {
-		stream, err := listener.retryConnect(ctx, instantListenerRetryError{})
+		stream, _, err := listener.retryConnect(ctx, instantListenerRetryError{})
 		result <- connectResult{stream: stream, err: err}
 	}()
 
@@ -292,7 +342,7 @@ func TestTopicListenerReconnectorRetryCallbackPreservesInstantBackoff(t *testing
 	}
 	result := make(chan connectResult, 1)
 	go func() {
-		stream, err := listener.retryConnect(ctx, instantListenerRetryError{})
+		stream, _, err := listener.retryConnect(ctx, instantListenerRetryError{})
 		result <- connectResult{stream: stream, err: err}
 	}()
 
@@ -319,7 +369,7 @@ func TestTopicListenerReconnectorRetriesEOF(t *testing.T) {
 		client:       freshStreamTopicClient{},
 	}
 
-	stream, err := listener.retryConnect(ctx, io.EOF)
+	stream, _, err := listener.retryConnect(ctx, io.EOF)
 	require.NoError(t, err)
 	require.NotNil(t, stream)
 	require.NoError(t, stream.Close(ctx, ErrUserCloseTopic))
@@ -383,34 +433,37 @@ func TestTopicListenerReconnectorWaitStopWaitsAfterCloseDeadline(t *testing.T) {
 	require.NoError(t, listener.WaitStop(xtest.ContextWithCommonTimeout(ctx, t)))
 }
 
-func TestTopicListenerReconnectorKeepsTerminalErrorWhenCloseWins(t *testing.T) {
-	ctx := xtest.Context(t)
-	started := make(chan struct{})
+func TestTopicListenerReconnectorCountsTerminalFailureDuringClose(t *testing.T) {
+	ctx := xtest.ContextWithCommonTimeout(xtest.Context(t), t)
+	cfg := NewStreamListenerConfig()
+	checking := make(chan error, 1)
 	release := make(chan struct{})
-	listener := &TopicListenerReconnector{stopped: make(chan struct{})}
-	listener.background.Start("blocked connection", func(context.Context) {
-		defer close(listener.stopped)
-		close(started)
+	cfg.CheckError = func(args topic.PublicCheckErrorRetryArgs) topic.PublicCheckRetryResult {
+		checking <- args.Error
 		<-release
-	})
-	<-started
 
-	closeResult := make(chan error, 1)
-	go func() {
-		closeResult <- listener.Close(ctx, ErrUserCloseTopic)
-	}()
-	<-listener.background.Done()
-
-	terminalErr := errors.New("terminal reconnect error")
-	stopResult := make(chan struct{})
-	go func() {
-		listener.stopWithError(context.Background(), terminalErr)
-		close(stopResult)
-	}()
+		return topic.PublicRetryDecisionStop
+	}
+	var events []trace.TopicReaderSessionErrorInfo
+	cfg.Tracer.OnReaderSessionError = func(info trace.TopicReaderSessionErrorInfo) {
+		events = append(events, info)
+	}
+	cause := status.Error(codes.PermissionDenied, "access revoked")
+	lr, err := NewTopicListenerReconnector(
+		freshStreamTopicClient{openError: cause}, &cfg, NewMockEventHandler(gomock.NewController(t)),
+	)
+	require.NoError(t, err)
+	checked := xtest.Receive(t, checking, "terminal retry decision")
+	closed := make(chan error, 1)
+	go func() { closed <- lr.Close(ctx, ErrUserCloseTopic) }()
+	xtest.WaitChannelClosed(t, lr.background.Done())
 	close(release)
-	require.NoError(t, <-closeResult)
-	<-stopResult
-	require.ErrorIs(t, listener.WaitStop(ctx), terminalErr)
+
+	require.NoError(t, <-closed)
+	require.ErrorIs(t, lr.WaitStop(ctx), cause)
+	require.Len(t, events, 1)
+	require.False(t, events[0].Retry)
+	require.Same(t, checked, events[0].Error)
 }
 
 func TestTopicListenerReconnectorWaitStopWaitsForReadHandler(t *testing.T) {
@@ -589,7 +642,7 @@ func TestTopicListenerReconnectorPreservesStreamErrorContext(t *testing.T) {
 	reason := xerrors.WithStackTrace(xerrors.Wrap(fmt.Errorf("read stream failed: %w", xerrors.TransportError(streamErr))))
 	listener := &TopicListenerReconnector{streamConfig: &cfg}
 
-	_, err := listener.retryConnect(ctx, reason)
+	_, _, err := listener.retryConnect(ctx, reason)
 
 	require.ErrorIs(t, err, reason)
 	require.ErrorIs(t, err, streamErr)
@@ -673,20 +726,35 @@ func TestTopicListenerReconnectorRetriesTransientInitialStatus(t *testing.T) {
 }
 
 func TestTopicListenerReconnectorCloseDuringInitialBackoff(t *testing.T) {
-	ctx := xtest.Context(t)
-	backoffCalls := make(chan int, 1)
-	cfg := NewStreamListenerConfig()
-	setListenerRetryBackoff(&cfg, listenerTestBackoff{delay: time.Hour, calls: backoffCalls})
-	listener, err := NewTopicListenerReconnector(
-		freshStreamTopicClient{openError: status.Error(codes.Canceled, "initial stream interrupted")},
-		&cfg, NewMockEventHandler(gomock.NewController(t)),
-	)
-	require.NoError(t, err)
-	_ = xtest.Receive(t, backoffCalls, "the initial reconnect backoff")
+	for _, tc := range []struct {
+		name             string
+		observeDecisions bool
+	}{
+		{name: "without session error hook"},
+		{name: "with session error hook", observeDecisions: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := xtest.Context(t)
+			backoffCalls := make(chan int, 1)
+			cfg := NewStreamListenerConfig()
+			var sessionErrors atomic.Int32
+			if tc.observeDecisions {
+				cfg.Tracer.OnReaderSessionError = func(trace.TopicReaderSessionErrorInfo) { sessionErrors.Add(1) }
+			}
+			setListenerRetryBackoff(&cfg, listenerTestBackoff{delay: time.Hour, calls: backoffCalls})
+			listener, err := NewTopicListenerReconnector(
+				freshStreamTopicClient{openError: status.Error(codes.Canceled, "initial stream interrupted")},
+				&cfg, NewMockEventHandler(gomock.NewController(t)),
+			)
+			require.NoError(t, err)
+			_ = xtest.Receive(t, backoffCalls, "the initial reconnect backoff")
 
-	require.NoError(t, listener.Close(ctx, ErrUserCloseTopic))
-	require.ErrorIs(t, listener.WaitInit(ctx), context.Canceled)
-	require.NoError(t, listener.WaitStop(ctx))
+			require.NoError(t, listener.Close(ctx, ErrUserCloseTopic))
+			require.ErrorIs(t, listener.WaitInit(ctx), context.Canceled)
+			require.NoError(t, listener.WaitStop(ctx))
+			require.Zero(t, sessionErrors.Load())
+		})
+	}
 }
 
 func TestTopicListenerReconnectorStopsOnInitialPermanentError(t *testing.T) {

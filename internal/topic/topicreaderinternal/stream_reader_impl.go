@@ -67,13 +67,14 @@ type topicStreamReaderImpl struct {
 }
 
 type topicStreamReaderConfig struct {
+	trace.TopicReaderInfo
+
 	CommitterBatchTimeLag           time.Duration
 	CommitterBatchCounterTrigger    int
 	BaseContext                     context.Context //nolint:containedctx
 	BufferSizeProtoBytes            int
 	Cred                            credentials.Credentials
 	CredUpdateInterval              time.Duration
-	Consumer                        string
 	ReadWithoutConsumer             bool
 	ReadSelectors                   []*topicreadercommon.PublicReadSelector
 	Trace                           *trace.Topic
@@ -162,7 +163,7 @@ func newTopicStreamReaderStopped(
 		ctx:                   stopPump,
 		topicClient:           client,
 		freeBytes:             make(chan int, 1),
-		stream:                topicreadercommon.NewSyncedStream(stream),
+		stream:                topicreadercommon.NewSyncedStream(stream, cfg.Trace, cfg.TopicReaderInfo),
 		cancel:                cancel,
 		batcher:               newBatcher(),
 		readConnectionID:      "preinitID-" + readerConnectionID.String(),
@@ -821,9 +822,13 @@ func (r *topicStreamReaderImpl) onReadResponse(msg *rawtopicreader.ReadResponse)
 		return err2
 	}
 
-	for i := range batches {
-		if err := r.batcher.PushBatches(batches[i]); err != nil {
+	for _, batch := range batches {
+		topic, count := topicreadercommon.BatchMetricSnapshot(batch, r.cfg.Trace.OnReaderReceivedMessages != nil)
+		if err := r.batcher.PushBatches(batch); err != nil {
 			return err
+		}
+		if count > 0 {
+			gtrace.TopicOnReaderReceivedMessages(r.cfg.Trace, r.cfg.TopicReaderInfo, topic, count)
 		}
 	}
 
