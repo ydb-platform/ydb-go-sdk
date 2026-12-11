@@ -145,16 +145,23 @@ func TestMessageSizeErrorsKeepEndpoint(t *testing.T) {
 }
 
 func TestServerMessageSizeErrorsKeepEndpoint(t *testing.T) {
-	for _, msg := range []string{
-		"SERVER: Received message larger than max (200 vs. 100)",
-		"SERVER: Sent message larger than max (200 vs. 100)",
+	for _, tt := range []struct {
+		message string
+		errType xerrors.Type
+	}{
+		{"SERVER: Received message larger than max (200 vs. 100)", xerrors.TypeNonRetryable},
+		{"SERVER: Sent message larger than max (200 vs. 100)", xerrors.TypeNonRetryable},
+		{"received metadata size exceeds soft limit (9800 vs. 8192);  x-test:9500B", xerrors.TypeRetryable},
+		{"received metadata size exceeds hard limit (20000 vs. 16384)", xerrors.TypeRetryable},
+		{"received metadata size exceeds hard limit (key length 20000 vs. 16384)", xerrors.TypeRetryable},
+		{"received metadata size exceeds hard limit (value length 20000 vs. 16384)", xerrors.TypeRetryable},
 	} {
-		t.Run(msg, func(t *testing.T) {
+		t.Run(tt.message, func(t *testing.T) {
 			b := newRPCBalancer(t, grpc.WithUnaryInterceptor(func(
 				_ context.Context, method string, _, _ any, _ *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption,
 			) error {
 				if method == "/test/oversized" {
-					return grpcStatus.Error(grpcCodes.ResourceExhausted, msg)
+					return grpcStatus.Error(grpcCodes.ResourceExhausted, tt.message)
 				}
 
 				return nil
@@ -163,6 +170,7 @@ func TestServerMessageSizeErrorsKeepEndpoint(t *testing.T) {
 
 			err := b.Invoke(ctx, "/test/oversized", nil, nil)
 			require.True(t, xerrors.IsTransportError(err, grpcCodes.ResourceExhausted), "%v", err)
+			require.Equal(t, tt.errType, xerrors.TransportError(err).Type())
 			selected, err := b.nextConn(endpoint.WithNodeID(t.Context(), 1))
 			require.NoError(t, err)
 			require.EqualValues(t, 1, selected.NodeID())

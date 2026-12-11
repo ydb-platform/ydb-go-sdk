@@ -3,9 +3,11 @@ package balancer
 import (
 	"context"
 	"slices"
+	"strings"
 
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 	grpcCodes "google.golang.org/grpc/codes"
+	grpcStatus "google.golang.org/grpc/status"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xslices"
@@ -79,7 +81,10 @@ func classifyBan(ctx context.Context, err error, ignoreCodes ...grpcCodes.Code) 
 		if !slices.Contains(ignoreCodes, code) {
 			switch {
 			case code == grpcCodes.ResourceExhausted && transport.Type() == xerrors.TypeRetryable:
-				return banOverload
+				// A metadata size rejection can be retryable even on the same healthy endpoint.
+				if !strings.Contains(grpcStatus.Convert(transport).Message(), "received metadata size exceeds ") {
+					return banOverload
+				}
 			case slices.Contains(badCodes, code):
 				return banFailure
 			}
