@@ -14,8 +14,9 @@ import (
 )
 
 type WritersCommonConfig struct {
+	trace.TopicWriterInfo
+
 	producerID         string
-	topic              string
 	writerMeta         map[string]string
 	partitioning       rawtopicwriter.Partitioning
 	compressorCount    int
@@ -28,10 +29,6 @@ type WritersCommonConfig struct {
 	credUpdateInterval time.Duration
 	clock              clockwork.Clock
 	forceCodec         rawtopiccommon.Codec
-}
-
-func (c *WritersCommonConfig) Topic() string {
-	return c.topic
 }
 
 func (c *WritersCommonConfig) PartitionID() (int64, bool) {

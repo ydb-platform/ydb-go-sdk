@@ -149,7 +149,7 @@ func (o *orchestrator) sleepOrDone(delay time.Duration) error {
 func (o *orchestrator) init() (err error) {
 	defer close(o.initDone)
 
-	describeResult, err := o.topicDescriber(o.ctx, o.writerCfg.Topic())
+	describeResult, err := o.topicDescriber(o.ctx, o.writerCfg.Topic)
 	if err != nil {
 		o.stopWithError(err)
 
@@ -608,7 +608,7 @@ func (o *orchestrator) describeTopicWithRetries(splitPartitionID int64) (topicty
 	)
 
 	for range maxRetries {
-		describeResult, err := o.topicDescriber(o.ctx, o.writerCfg.Topic())
+		describeResult, err := o.topicDescriber(o.ctx, o.writerCfg.Topic)
 		if err == nil {
 			var needRetry bool
 			for _, partition := range describeResult.Partitions {

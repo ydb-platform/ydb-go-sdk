@@ -126,7 +126,7 @@ func (cfg *WriterReconnectorConfig) probeWriterPartition(ctx context.Context) (i
 	}()
 
 	req := rawtopicwriter.InitRequest{
-		Path:             cfg.topic,
+		Path:             cfg.Topic,
 		ProducerID:       cfg.producerID,
 		WriteSessionMeta: cfg.writerMeta,
 		Partitioning:     cfg.partitioning,
@@ -294,7 +294,7 @@ func (w *WriterReconnector) fillFields(messages []messageWithDataContent, preser
 }
 
 func (w *WriterReconnector) start() {
-	name := fmt.Sprintf("writer %q", w.cfg.topic)
+	name := fmt.Sprintf("writer %q", w.cfg.Topic)
 	w.background.Start(name+", connectionLoop", w.connectionLoop)
 }
 
@@ -582,7 +582,7 @@ func (w *WriterReconnector) connectionLoop(ctx context.Context) {
 			w.cfg.Tracer,
 			&logCtx,
 			w.writerInstanceID,
-			w.cfg.topic,
+			w.cfg.Topic,
 			w.cfg.producerID,
 			attempt,
 		)
@@ -639,7 +639,7 @@ func (w *WriterReconnector) lookupPartitionLocation(
 	partitionID int64,
 ) (rawtopic.PartitionLocation, error) {
 	res, err := w.cfg.rawTopicClient.DescribeTopic(ctx, rawtopic.DescribeTopicRequest{
-		Path:            w.cfg.topic,
+		Path:            w.cfg.Topic,
 		IncludeLocation: true,
 	})
 	if err != nil {
@@ -652,7 +652,7 @@ func (w *WriterReconnector) lookupPartitionLocation(
 	if !ok {
 		return rawtopic.PartitionLocation{}, xerrors.WithStackTrace(fmt.Errorf(
 			"%w: topic=%q partition_id=%d",
-			errDirectWritePartitionNotFound, w.cfg.topic, partitionID,
+			errDirectWritePartitionNotFound, w.cfg.Topic, partitionID,
 		))
 	}
 

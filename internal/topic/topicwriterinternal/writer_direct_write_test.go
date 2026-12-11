@@ -14,6 +14,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicwriter"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicwritetest"
+	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
 func TestDirectWriteConfig(t *testing.T) {
@@ -21,9 +22,9 @@ func TestDirectWriteConfig(t *testing.T) {
 		cfg := WriterReconnectorConfig{
 			directWriteEnabled: true,
 			WritersCommonConfig: WritersCommonConfig{
-				topic:        "test-topic",
-				partitioning: rawtopicwriter.Partitioning{Type: rawtopicwriter.PartitioningUndefined},
-				producerID:   "",
+				TopicWriterInfo: trace.TopicWriterInfo{Topic: "test-topic"},
+				partitioning:    rawtopicwriter.Partitioning{Type: rawtopicwriter.PartitioningUndefined},
+				producerID:      "",
 			},
 		}
 
@@ -180,8 +181,8 @@ func TestLookupPartitionLocation(t *testing.T) {
 			writer := &WriterReconnector{
 				cfg: WriterReconnectorConfig{
 					WritersCommonConfig: WritersCommonConfig{
-						topic:          topicPath,
-						rawTopicClient: &rawClient,
+						TopicWriterInfo: trace.TopicWriterInfo{Topic: topicPath},
+						rawTopicClient:  &rawClient,
 					},
 				},
 			}

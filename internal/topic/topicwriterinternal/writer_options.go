@@ -200,7 +200,7 @@ func WithTrace(tracer *trace.Topic) PublicWriterOption {
 
 func WithTopic(topic string) PublicWriterOption {
 	return func(cfg *WriterReconnectorConfig) {
-		cfg.topic = topic
+		cfg.Topic = topic
 	}
 }
 

@@ -136,7 +136,7 @@ func (w *SingleStreamWriter) initStream() (err error) {
 		w.cfg.Tracer,
 		&logCtx,
 		w.cfg.reconnectorInstanceID,
-		w.cfg.topic,
+		w.cfg.Topic,
 		w.cfg.producerID,
 	)
 	defer func() {
@@ -184,7 +184,7 @@ func (w *SingleStreamWriter) initStream() (err error) {
 
 func (w *SingleStreamWriter) createInitRequest() rawtopicwriter.InitRequest {
 	return rawtopicwriter.InitRequest{
-		Path:             w.cfg.topic,
+		Path:             w.cfg.Topic,
 		ProducerID:       w.cfg.producerID,
 		WriteSessionMeta: w.cfg.writerMeta,
 		Partitioning:     w.cfg.partitioning,
