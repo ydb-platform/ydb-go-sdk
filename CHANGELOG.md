@@ -1,5 +1,5 @@
 * Changed the balancer to start with up to two active endpoints and grow the set with concurrent RPCs. `balancers.WithMaxConnections` sets the upper bound.
-* Changed the balancer to pessimize endpoints that return retryable gRPC `ResourceExhausted`. A strict node pin can still retry its required endpoint after this error. Oversized messages leave the endpoint available, including when a response exceeds the limit after decompression.
+* Changed the balancer to pessimize endpoints that return retryable gRPC `ResourceExhausted`. A strict node pin can still retry its required endpoint after this error. The endpoint stays available when this status reports an oversized message (including after decompression) or a C++ gRPC metadata size limit.
 * Fixed implicit Query session retries getting stuck on endpoints that return `OVERLOADED` or `UNAVAILABLE` while a healthy endpoint is available.
 
 ## v3.159.4
