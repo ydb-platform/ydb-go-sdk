@@ -20,16 +20,22 @@ func TestTopicReaderTracesEachReconnectAttemptOnce(t *testing.T) {
 	server := topicmock.NewReaderRetryServer(status.Error(codes.Unavailable, "first attempt failed"))
 	dsn := topicmock.GrpcMockTopicConnString(fixenv.New(t), server)
 	type attemptResult struct {
-		reason codes.Code
-		result codes.Code
+		reason          codes.Code
+		result          codes.Code
+		attemptsAtStart int
+		attemptsAtDone  int
 	}
 	var attempts []attemptResult
 	db, err := ydb.Open(ctx, dsn, ydb.WithTraceTopic(trace.Topic{
 		OnReaderReconnect: func(start trace.TopicReaderReconnectStartInfo) func(trace.TopicReaderReconnectDoneInfo) {
+			attemptsAtStart := server.Attempts()
+
 			return func(done trace.TopicReaderReconnectDoneInfo) {
 				attempts = append(attempts, attemptResult{
-					reason: status.Code(start.Reason),
-					result: status.Code(done.Error),
+					reason:          status.Code(start.Reason),
+					result:          status.Code(done.Error),
+					attemptsAtStart: attemptsAtStart,
+					attemptsAtDone:  server.Attempts(),
 				})
 			}
 		},
@@ -45,7 +51,7 @@ func TestTopicReaderTracesEachReconnectAttemptOnce(t *testing.T) {
 
 	require.Equal(t, 2, server.Attempts())
 	require.Equal(t, []attemptResult{
-		{reason: codes.OK, result: codes.Unavailable},
-		{reason: codes.Unavailable, result: codes.OK},
+		{reason: codes.OK, result: codes.Unavailable, attemptsAtStart: 0, attemptsAtDone: 1},
+		{reason: codes.Unavailable, result: codes.OK, attemptsAtStart: 1, attemptsAtDone: 2},
 	}, attempts)
 }

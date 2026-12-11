@@ -318,15 +318,8 @@ func TestTopicReaderReconnectorStart(t *testing.T) {
 
 	ctx := context.Background()
 
-	var attemptErrors []error
 	reconnector := &readerReconnector{
-		tracer: &trace.Topic{
-			OnReaderReconnect: func(trace.TopicReaderReconnectStartInfo) func(trace.TopicReaderReconnectDoneInfo) {
-				return func(done trace.TopicReaderReconnectDoneInfo) {
-					attemptErrors = append(attemptErrors, done.Error)
-				}
-			},
-		},
+		tracer: &trace.Topic{},
 	}
 	reconnector.initChannelsAndClock()
 
@@ -356,7 +349,6 @@ func TestTopicReaderReconnectorStart(t *testing.T) {
 	<-connectionRequested
 	require.NoError(t, reconnector.WaitInit(ctx))
 	require.NoError(t, reconnector.CloseWithError(ctx, nil))
-	require.Equal(t, []error{nil}, attemptErrors)
 }
 
 func TestTopicReaderReconnectorWaitInit(t *testing.T) {

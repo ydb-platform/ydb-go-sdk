@@ -1,4 +1,4 @@
-* Removed duplicate `OnReaderReconnect` trace events for topic reader connection attempts.
+* Fixed `OnReaderReconnect` tracing to report one start before each topic reader connection attempt and one completion after it.
 * Fixed topic readers retrying a previous connection failure or closing a replacement stream because of a delayed reconnect request.
 * Fixed topic reader retry budgets carrying over after a long idle period.
 

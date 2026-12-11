@@ -295,7 +295,7 @@ func (r *readerReconnector) reconnectionLoop(ctx context.Context) {
 		}
 
 		if request.oldReader != r.currentStream() {
-			r.traceReconnect(request.reason, errReconnectRequestOutdated)
+			r.startReconnectTrace(request.reason)(errReconnectRequestOutdated)
 
 			continue
 		}
@@ -328,7 +328,7 @@ func (r *readerReconnector) reconnectionLoop(ctx context.Context) {
 				}
 			} else {
 				_ = r.CloseWithError(ctx, stopRetryReason)
-				r.traceReconnect(request.reason, stopRetryReason)
+				r.startReconnectTrace(request.reason)(stopRetryReason)
 
 				return
 			}
@@ -349,15 +349,15 @@ func (r *readerReconnector) currentStream() batchedStreamReader {
 	return r.streamVal
 }
 
-func (r *readerReconnector) traceReconnect(reason, err error) {
+func (r *readerReconnector) startReconnectTrace(reason error) func(error) {
 	logCtx := r.logContext
-	gtrace.TopicOnReaderReconnect(r.tracer, &logCtx, reason)(err)
+
+	return gtrace.TopicOnReaderReconnect(r.tracer, &logCtx, reason)
 }
 
 func (r *readerReconnector) reconnect(ctx context.Context, request reconnectRequest) (err error) {
-	defer func() {
-		r.traceReconnect(request.reason, err)
-	}()
+	onDone := r.startReconnectTrace(request.reason)
+	defer func() { onDone(err) }()
 
 	if err = ctx.Err(); err != nil {
 		return err
