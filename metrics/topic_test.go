@@ -23,6 +23,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicmock"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
+	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topiclistener"
 	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topicoptions"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
@@ -670,4 +671,155 @@ func sendTopicTestInit(stream Ydb_Topic_V1.TopicService_StreamReadServer) error 
 			InitResponse: &Ydb_Topic.StreamReadMessage_InitResponse{SessionId: "test"},
 		},
 	})
+}
+
+func TestTopicPartitionSessionGaugeSharesReaderNameWithCounters(t *testing.T) {
+	const readerName = "orders-reader"
+	for _, listener := range []bool{false, true} {
+		t.Run(map[bool]string{false: "pull", true: "listener"}[listener], func(t *testing.T) {
+			ctx := t.Context()
+			registry := newRecordingRegistry()
+			server := &topicSessionServer{breakFirst: make(chan struct{})}
+			counted := make(chan struct{}, 2)
+			db, err := ydb.Open(ctx, topicmock.GrpcMockTopicConnString(fixenv.New(t), server),
+				WithTraces(recordingConfig{registry: registry, details: trace.TopicReaderMessageEvents |
+					trace.TopicReaderPartitionEvents | trace.TopicListenerStreamEvents}),
+				// Composed after the metrics hook, so it runs once the counter is updated.
+				ydb.WithTraceTopic(trace.Topic{OnReaderReceivedMessages: func(trace.TopicReaderMessagesInfo) {
+					counted <- struct{}{}
+				}}),
+			)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close(context.Background()) })
+			labels := map[string]string{
+				"endpoint": db.Endpoint(), "database": db.Name(), "topic": "orders",
+				"consumer": "workers", "reader_name": readerName,
+			}
+			value := func(name string) float64 { return registry.value("ydb.topic.reader."+name, labels) }
+
+			read, closeReader := startTopicSessionReader(t, db, listener, readerName)
+			read()
+			xtest.Receive(t, counted, "first message counted")
+			require.Equal(t, float64(1), value("partition_session.count"))
+			require.Equal(t, float64(1), value("received.messages"))
+
+			close(server.breakFirst)
+			read()
+			xtest.Receive(t, counted, "second message counted")
+			require.Equal(t, float64(1), value("partition_session.count"), "the lost stream ends its session")
+			require.Equal(t, float64(2), value("received.messages"))
+
+			closeReader()
+			require.Equal(t, map[string]float64{
+				registry.key("ydb.topic.reader.partition_session.count", labels): 0,
+			}, registry.series("ydb.topic.reader.partition_session.count"))
+		})
+	}
+}
+
+func startTopicSessionReader(t *testing.T, db *ydb.Driver, listener bool, name string) (read, closeReader func()) {
+	t.Helper()
+	ctx := t.Context()
+	if listener {
+		messages := make(chan struct{}, 2)
+		l, err := db.Topic().StartListener("workers", topicSessionHandler{messages: messages},
+			topicoptions.ReadTopic("orders"), topicoptions.WithListenerReaderName(name),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = l.Close(context.Background()) })
+
+		return func() { xtest.Receive(t, messages, "listener message") }, func() { require.NoError(t, l.Close(ctx)) }
+	}
+	reader, err := db.Topic().StartReader("workers", topicoptions.ReadTopic("orders"), topicoptions.WithReaderName(name))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = reader.Close(context.Background()) })
+
+	return func() {
+			_, err := reader.ReadMessage(ctx)
+			require.NoError(t, err)
+		}, func() {
+			require.NoError(t, reader.Close(ctx))
+		}
+}
+
+type topicSessionHandler struct {
+	topiclistener.BaseHandler
+
+	messages chan<- struct{}
+}
+
+func (h topicSessionHandler) OnReadMessages(context.Context, *topiclistener.ReadMessages) error {
+	h.messages <- struct{}{}
+
+	return nil
+}
+
+// topicSessionServer opens one partition session with one message per stream and breaks the first stream
+// when breakFirst is closed.
+type topicSessionServer struct {
+	Ydb_Topic_V1.UnimplementedTopicServiceServer
+
+	breakFirst chan struct{}
+	attempts   atomic.Int64
+}
+
+func (s *topicSessionServer) StreamRead(stream Ydb_Topic_V1.TopicService_StreamReadServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	session := s.attempts.Add(1)
+	for _, message := range []*Ydb_Topic.StreamReadMessage_FromServer{
+		{ServerMessage: &Ydb_Topic.StreamReadMessage_FromServer_InitResponse{
+			InitResponse: &Ydb_Topic.StreamReadMessage_InitResponse{SessionId: "test"},
+		}},
+		{ServerMessage: &Ydb_Topic.StreamReadMessage_FromServer_StartPartitionSessionRequest{
+			StartPartitionSessionRequest: &Ydb_Topic.StreamReadMessage_StartPartitionSessionRequest{
+				PartitionSession: &Ydb_Topic.StreamReadMessage_PartitionSession{PartitionSessionId: session, Path: "orders"},
+				PartitionOffsets: &Ydb_Topic.OffsetsRange{End: 1},
+			},
+		}},
+		{ServerMessage: &Ydb_Topic.StreamReadMessage_FromServer_ReadResponse{
+			ReadResponse: &Ydb_Topic.StreamReadMessage_ReadResponse{
+				BytesSize: 1,
+				PartitionData: []*Ydb_Topic.StreamReadMessage_ReadResponse_PartitionData{{
+					PartitionSessionId: session,
+					Batches: []*Ydb_Topic.StreamReadMessage_ReadResponse_Batch{{
+						Codec: int32(Ydb_Topic.Codec_CODEC_RAW),
+						MessageData: []*Ydb_Topic.StreamReadMessage_ReadResponse_MessageData{
+							{Data: []byte("m"), UncompressedSize: 1},
+						},
+					}},
+				}},
+			},
+		}},
+	} {
+		message.Status = Ydb.StatusIds_SUCCESS
+		if err := stream.Send(message); err != nil {
+			return err
+		}
+	}
+	closed := make(chan error, 1)
+	go func() {
+		for {
+			if _, err := stream.Recv(); err != nil {
+				closed <- err
+
+				return
+			}
+		}
+	}()
+	breakStream := s.breakFirst
+	if session != 1 {
+		breakStream = nil
+	}
+	select {
+	case <-breakStream:
+		return grpcStatus.Error(grpcCodes.Unavailable, "stream lost")
+	case err := <-closed:
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+
+		return err
+	}
 }
