@@ -82,7 +82,7 @@ func TestConnectionsStatePinUsesDiscoveryOrder(t *testing.T) {
 	require.Equal(t, b.Key(), selected.Endpoint().Key())
 	require.NotContains(t, balancer.connections().snapshot.Load().active, selected)
 
-	require.True(t, balancer.markBanned(selected))
+	require.True(t, balancer.markBanned(selected, banFailure))
 	_, err = balancer.nextConn(pin)
 	require.ErrorIs(t, err, ErrNoEndpoints)
 	active, err := balancer.nextConn(ctx)
@@ -246,16 +246,16 @@ func TestBalancersShareConnectionLoadAndKeepBansLocal(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, idle.Key(), selected.Endpoint().Key())
 
-	first.ban(ctx, old, errors.New("RPC failed"))
-	require.True(t, old.banned.Load())
-	require.False(t, other.banned.Load())
+	first.ban(ctx, old, banFailure, errors.New("RPC failed"))
+	require.True(t, old.isBanned())
+	require.False(t, other.isBanned())
 
 	require.NoError(t, first.applyDiscoveredEndpoints(ctx, endpoints, ""))
 	current := first.connections().connByNodeID[busy.NodeID()]
-	require.False(t, current.banned.Load())
-	first.ban(ctx, old, errors.New("old RPC failed after discovery"))
-	require.True(t, current.banned.Load())
-	require.False(t, other.banned.Load())
+	require.False(t, current.isBanned())
+	first.ban(ctx, old, banFailure, errors.New("old RPC failed after discovery"))
+	require.True(t, current.isBanned())
+	require.False(t, other.isBanned())
 
 	require.NoError(t, first.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{idle}, ""))
 	require.Nil(t, first.connections().connByNodeID[busy.NodeID()])
@@ -263,9 +263,9 @@ func TestBalancersShareConnectionLoadAndKeepBansLocal(t *testing.T) {
 	require.NoError(t, first.applyDiscoveredEndpoints(ctx, endpoints, ""))
 	rejoined := first.connections().connByNodeID[busy.NodeID()]
 	require.EqualValues(t, 1, rejoined.InFlight.Load())
-	first.ban(ctx, old, errors.New("old RPC failed after endpoint rejoined"))
-	require.False(t, rejoined.banned.Load())
-	require.False(t, other.banned.Load())
+	first.ban(ctx, old, banFailure, errors.New("old RPC failed after endpoint rejoined"))
+	require.False(t, rejoined.isBanned())
+	require.False(t, other.isBanned())
 }
 
 func TestAdaptiveConnectionsUseLocalLoadWithSharedPool(t *testing.T) {
@@ -343,7 +343,7 @@ func TestConnectionsStatePessimizationPromotesNextPriority(t *testing.T) {
 	selected := s.Next()
 	require.Same(t, local, selected)
 
-	local.banned.Store(true)
+	local.banReason.Store(uint32(banFailure))
 	snapshot := *s.snapshot.Load()
 	s.Refresh(snapshot, snapshot.active)
 	selected = s.Next()
@@ -378,13 +378,13 @@ func TestConnectionsStatePessimizeAndLastResort(t *testing.T) {
 
 	s.intN = func(int) int { return 0 }
 
-	first.banned.Store(true)
+	first.banReason.Store(uint32(banFailure))
 	snapshot := *s.snapshot.Load()
 	s.Refresh(snapshot, snapshot.active)
 	selected := s.Next()
 	require.Same(t, second, selected)
 
-	second.banned.Store(true)
+	second.banReason.Store(uint32(banFailure))
 	snapshot = *s.snapshot.Load()
 	s.Refresh(snapshot, snapshot.active)
 	selected = s.Next()
@@ -402,7 +402,7 @@ func TestConnectionsStateRefreshRestoresUnbannedConnection(t *testing.T) {
 	selected := s.Next()
 	require.Same(t, fallback, selected)
 
-	preferred.banned.Store(false)
+	preferred.banReason.Store(uint32(banNone))
 	snapshot := *s.snapshot.Load()
 	s.Refresh(snapshot, snapshot.active)
 	selected = s.Next()
@@ -421,7 +421,7 @@ func TestConnectionsStateUsesOneWrapperForDuplicateKeys(t *testing.T) {
 	require.Len(t, s.snapshot.Load().rpcCandidates, 1)
 	require.Same(t, preferred, s.Next())
 
-	preferred.banned.Store(true)
+	preferred.banReason.Store(uint32(banFailure))
 	snapshot := *s.snapshot.Load()
 	s.Refresh(snapshot, snapshot.active)
 	require.Same(t, fallback, s.Next())
@@ -447,7 +447,7 @@ func TestConnectionsStateBannedPriorityDoesNotCollideWithHealthyMaxPriority(t *t
 	selected := s.Next()
 	require.Same(t, healthy, selected)
 
-	healthy.banned.Store(true)
+	healthy.banReason.Store(uint32(banFailure))
 	snapshot := *s.snapshot.Load()
 	s.Refresh(snapshot, snapshot.active)
 	selected = s.Next()
@@ -640,7 +640,9 @@ func testBalancerConn(t testing.TB, e endpoint.Endpoint, banned bool) *balancerC
 	cc, err := pool.Get(e)
 	require.NoError(t, err)
 	c := newBalancerConn(cc, policy.EndpointPriority{Key: e.Key()}, nil)
-	c.banned.Store(banned)
+	if banned {
+		c.banReason.Store(uint32(banFailure))
+	}
 
 	return c
 }

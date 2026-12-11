@@ -9,12 +9,14 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
+	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
 	grpcCodes "google.golang.org/grpc/codes"
 	grpcStatus "google.golang.org/grpc/status"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/mock"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 )
@@ -121,9 +123,9 @@ func TestIsBadConn(t *testing.T) {
 		},
 	} {
 		t.Run(fmt.Sprintf("%d. %v", i, tt.err), func(t *testing.T) {
-			require.Equal(t, tt.badConn, IsBadConn(ctx, tt.err, tt.goodConnCodes...))
-			require.Equal(t, tt.badConn, IsBadConn(ctx, xerrors.WithStackTrace(tt.err), tt.goodConnCodes...))
-			require.Equal(t, tt.badConn, IsBadConn(ctx, xerrors.Retryable(tt.err), tt.goodConnCodes...))
+			require.Equal(t, tt.badConn, isBadConn(ctx, tt.err, tt.goodConnCodes...))
+			require.Equal(t, tt.badConn, isBadConn(ctx, xerrors.WithStackTrace(tt.err), tt.goodConnCodes...))
+			require.Equal(t, tt.badConn, isBadConn(ctx, xerrors.Retryable(tt.err), tt.goodConnCodes...))
 		})
 	}
 }
@@ -137,8 +139,8 @@ func TestMessageSizeErrorsKeepEndpoint(t *testing.T) {
 		"grpc: message too large (4294967296 bytes)",
 	} {
 		err := grpcStatus.Error(grpcCodes.ResourceExhausted, msg)
-		require.False(t, IsBadConn(t.Context(), err), msg)
-		require.False(t, IsBadConn(t.Context(), xerrors.Retryable(xerrors.Transport(err))), msg)
+		require.False(t, isBadConn(t.Context(), err), msg)
+		require.False(t, isBadConn(t.Context(), xerrors.Retryable(xerrors.Transport(err))), msg)
 	}
 }
 
@@ -161,6 +163,9 @@ func TestServerMessageSizeErrorsKeepEndpoint(t *testing.T) {
 
 			err := b.Invoke(ctx, "/test/oversized", nil, nil)
 			require.True(t, xerrors.IsTransportError(err, grpcCodes.ResourceExhausted), "%v", err)
+			selected, err := b.nextConn(endpoint.WithNodeID(t.Context(), 1))
+			require.NoError(t, err)
+			require.EqualValues(t, 1, selected.NodeID())
 			require.NoError(t, b.Invoke(ctx, "/test/valid", nil, nil))
 		})
 	}
@@ -193,27 +198,88 @@ func TestResourceExhaustedRoutesNextRPCToSpare(t *testing.T) {
 	require.NoError(t, b.Invoke(ctx, "/test", nil, nil))
 }
 
+func TestStrictNodeIDStreamCanRetryOverloadedOwner(t *testing.T) {
+	const owner = "node1:2135"
+	const spare = "node2:2135"
+	ctx := t.Context()
+	preferred := endpoint.WithNodeID(ctx, 1)
+	required := endpoint.WithNodeID(ctx, 1, endpoint.WithFallback(false))
+	controller := gomock.NewController(t)
+	var inner *mock.MockClientStream
+	var target string
+	b := newRPCBalancer(t, grpc.WithStreamInterceptor(func(
+		_ context.Context, _ *grpc.StreamDesc, cc *grpc.ClientConn, _ string, _ grpc.Streamer, _ ...grpc.CallOption,
+	) (grpc.ClientStream, error) {
+		target = cc.Target()
+
+		return inner, nil
+	}))
+	desc := &grpc.StreamDesc{ServerStreams: true, ClientStreams: true}
+	openStream := func(ctx context.Context, address string) (grpc.ClientStream, *mock.MockClientStream) {
+		t.Helper()
+		inner = mock.NewMockClientStream(controller)
+		stream, err := b.NewStream(ctx, desc, "/test")
+		require.NoError(t, err)
+		require.True(t, strings.HasSuffix(target, address), "selected %s, want %s", target, address)
+
+		return stream, inner
+	}
+	failStream := func(stream grpc.ClientStream, inner *mock.MockClientStream, code grpcCodes.Code) {
+		t.Helper()
+		inner.EXPECT().RecvMsg(nil).Return(grpcStatus.Error(code, "test"))
+		inner.EXPECT().Trailer().Return(nil)
+		err := stream.RecvMsg(nil)
+		require.True(t, xerrors.IsTransportError(err, code), "%v", err)
+	}
+
+	failed, failedInner := openStream(required, owner)
+	late, lateInner := openStream(required, owner)
+	failStream(failed, failedInner, grpcCodes.ResourceExhausted)
+
+	openStream(ctx, spare)
+	openStream(preferred, spare)
+
+	reopened, reopenedInner := openStream(required, owner)
+	reopenedInner.EXPECT().RecvMsg(nil).Return(nil)
+	require.NoError(t, reopened.RecvMsg(nil))
+
+	failStream(reopened, reopenedInner, grpcCodes.Unavailable)
+	_, err := b.NewStream(required, desc, "/test")
+	require.ErrorIs(t, err, ErrNoEndpoints)
+	failStream(late, lateInner, grpcCodes.ResourceExhausted)
+	_, err = b.NewStream(required, desc, "/test")
+	require.ErrorIs(t, err, ErrNoEndpoints)
+
+	b.clearBans(ctx)
+	cleared, clearedInner := openStream(required, owner)
+	failStream(cleared, clearedInner, grpcCodes.ResourceExhausted)
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{
+		endpoint.New(owner, endpoint.WithID(1)), endpoint.New(spare, endpoint.WithID(2)),
+	}, ""))
+	openStream(preferred, owner)
+}
+
 func TestBanOnOperationError(t *testing.T) {
 	ctx := xtest.Context(t)
 	// Ban on operation error ABORTED only
 	ctx = BanOnOperationError(ctx, Ydb.StatusIds_ABORTED)
-	require.False(t, IsBadConn(ctx, nil))
-	require.False(t, IsBadConn(ctx, errors.New("test")))
-	require.False(t, IsBadConn(ctx, xerrors.WithStackTrace(
+	require.False(t, isBadConn(ctx, nil))
+	require.False(t, isBadConn(ctx, errors.New("test")))
+	require.False(t, isBadConn(ctx, xerrors.WithStackTrace(
 		xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_OVERLOADED))),
 	))
-	require.True(t, IsBadConn(ctx, xerrors.WithStackTrace(
+	require.True(t, isBadConn(ctx, xerrors.WithStackTrace(
 		xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_ABORTED))),
 	))
 
 	// Add OVERLOADED to operation error codes
 	ctx = BanOnOperationError(ctx, Ydb.StatusIds_OVERLOADED)
-	require.False(t, IsBadConn(ctx, nil))
-	require.False(t, IsBadConn(ctx, errors.New("test")))
-	require.True(t, IsBadConn(ctx, xerrors.WithStackTrace(
+	require.False(t, isBadConn(ctx, nil))
+	require.False(t, isBadConn(ctx, errors.New("test")))
+	require.True(t, isBadConn(ctx, xerrors.WithStackTrace(
 		xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_OVERLOADED))),
 	))
-	require.True(t, IsBadConn(ctx, xerrors.WithStackTrace(
+	require.True(t, isBadConn(ctx, xerrors.WithStackTrace(
 		xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_ABORTED))),
 	))
 }
@@ -221,27 +287,31 @@ func TestBanOnOperationError(t *testing.T) {
 func TestBanOnContextDeadlineExceeded(t *testing.T) {
 	ctx := xtest.Context(t)
 
-	require.False(t, IsBadConn(ctx, context.DeadlineExceeded))
-	require.False(t, IsBadConn(ctx, xerrors.WithStackTrace(context.DeadlineExceeded)))
+	require.False(t, isBadConn(ctx, context.DeadlineExceeded))
+	require.False(t, isBadConn(ctx, xerrors.WithStackTrace(context.DeadlineExceeded)))
 
 	ctx = BanOnContextDeadlineExceeded(ctx)
-	require.False(t, IsBadConn(ctx, context.Canceled))
-	require.True(t, IsBadConn(ctx, context.DeadlineExceeded))
-	require.True(t, IsBadConn(ctx, xerrors.WithStackTrace(context.DeadlineExceeded)))
+	require.False(t, isBadConn(ctx, context.Canceled))
+	require.True(t, isBadConn(ctx, context.DeadlineExceeded))
+	require.True(t, isBadConn(ctx, xerrors.WithStackTrace(context.DeadlineExceeded)))
 }
 
 func TestBanOnSessionCreate(t *testing.T) {
 	ctx := BanOnSessionCreate(xtest.Context(t))
 
-	require.True(t, IsBadConn(ctx, xerrors.WithStackTrace(
+	require.True(t, isBadConn(ctx, xerrors.WithStackTrace(
 		xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_OVERLOADED))),
 	))
-	require.True(t, IsBadConn(ctx, xerrors.WithStackTrace(
+	require.True(t, isBadConn(ctx, xerrors.WithStackTrace(
 		xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_UNAVAILABLE))),
 	))
-	require.False(t, IsBadConn(ctx, xerrors.WithStackTrace(
+	require.False(t, isBadConn(ctx, xerrors.WithStackTrace(
 		xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_NOT_FOUND))),
 	))
-	require.True(t, IsBadConn(ctx, context.DeadlineExceeded))
-	require.False(t, IsBadConn(ctx, context.Canceled))
+	require.True(t, isBadConn(ctx, context.DeadlineExceeded))
+	require.False(t, isBadConn(ctx, context.Canceled))
+}
+
+func isBadConn(ctx context.Context, err error, goodConnCodes ...grpcCodes.Code) bool {
+	return classifyBan(ctx, err, goodConnCodes...) != banNone
 }
