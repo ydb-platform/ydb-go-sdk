@@ -187,14 +187,14 @@ func TestApplyDiscoveredEndpointsMaxConnections(t *testing.T) {
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{endpoints[2], endpoints[1], endpoints[0]}, ""))
 	require.ElementsMatch(t, []uint32{1, 2}, activeNodeIDs(b), "healthy active set must remain sticky")
 
-	banned := connByNodeID(b, 1)
+	banned := b.connections().byKey(endpoints[0].Key())
 	b.ban(ctx, banned, errors.New("overloaded"))
 	require.ElementsMatch(t, []uint32{2, 3}, activeNodeIDs(b))
 
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, duplicate, ""))
 	require.Equal(t, []uint32{2, 3}, activeNodeIDs(b), "a banned connection must free its active-set slot")
 
-	b.ban(ctx, connByNodeID(b, 3), errors.New("overloaded"))
+	b.ban(ctx, b.connections().byKey(endpoints[2].Key()), errors.New("overloaded"))
 	b.clearBans(ctx)
 	require.ElementsMatch(t, []uint32{1, 2}, activeNodeIDs(b), "a duplicate must not take two slots when bans clear")
 }
@@ -306,7 +306,7 @@ func TestDiscoveryRestoresPreferredActiveNode(t *testing.T) {
 			require.Equal(t, endpoints[0].Key(), selected.Endpoint().Key())
 			require.Equal(t, []uint32{preferred.NodeID()}, activeNodeIDs(b))
 
-			retained := connByNodeID(b, fallback.NodeID())
+			retained := b.connections().byKey(fallback.Endpoint().Key())
 			require.NotNil(t, retained)
 			require.Same(t, fallback.InFlight, retained.InFlight)
 			require.EqualValues(t, 1, retained.InFlight.Load())
@@ -345,7 +345,10 @@ func TestDiscoveryKeepsConnectionSelectedForRPC(t *testing.T) {
 		userBalancers.PreferLocationsWithFallback(userBalancers.RandomChoice(), "local"), 1,
 	)
 	strict := userBalancers.PreferLocations(userBalancers.RandomChoice(), "local")
+	alternate := first.Copy(endpoint.WithLocation("remote"), endpoint.WithSslTargetNameOverride("alternate"))
+	discovered := []endpoint.Endpoint{first, second, alternate}
 	swapped := []endpoint.Endpoint{
+		alternate,
 		first.Copy(endpoint.WithLocation("remote")),
 		second.Copy(endpoint.WithLocation("local")),
 	}
@@ -356,9 +359,9 @@ func TestDiscoveryKeepsConnectionSelectedForRPC(t *testing.T) {
 		afterChoose []endpoint.Endpoint
 	}{
 		{"capped unary", capped, 1, swapped},
-		{"capped pinned stream", capped, 2, []endpoint.Endpoint{first, second}},
+		{"capped pinned stream", capped, 2, discovered},
 		{"strict unary", strict, 1, swapped},
-		{"strict pinned stream", strict, 2, []endpoint.Endpoint{first, second}},
+		{"strict pinned stream", strict, 2, discovered},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -373,10 +376,14 @@ func TestDiscoveryKeepsConnectionSelectedForRPC(t *testing.T) {
 						trace.DriverBalancerChooseEndpointStartInfo,
 					) func(trace.DriverBalancerChooseEndpointDoneInfo) {
 						return func(info trace.DriverBalancerChooseEndpointDoneInfo) {
-							require.EqualValues(t, tt.nodeID, info.Endpoint.NodeID())
-							selected = connByNodeID(b, tt.nodeID)
+							chosen, ok := info.Endpoint.(endpoint.Endpoint)
+							require.True(t, ok)
+							require.EqualValues(t, tt.nodeID, chosen.NodeID())
+							key := chosen.Key()
+							selected = b.connections().byKey(key)
+							require.NotNil(t, selected)
 							require.NoError(t, b.applyDiscoveredEndpoints(ctx, tt.afterChoose, ""))
-							retained := connByNodeID(b, tt.nodeID)
+							retained := b.connections().byKey(key)
 							require.NotNil(t, retained)
 							require.NotContains(t, activeNodeIDs(b), tt.nodeID)
 							require.Same(t, selected.InFlight, retained.InFlight)
@@ -386,7 +393,7 @@ func TestDiscoveryKeepsConnectionSelectedForRPC(t *testing.T) {
 			)
 			b = newTestBalancer(t, cfg)
 			b.shuffle = noShuffle
-			require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{first, second}, ""))
+			require.NoError(t, b.applyDiscoveredEndpoints(ctx, discovered, ""))
 			require.Equal(t, []uint32{1}, activeNodeIDs(b))
 
 			client := healthpb.NewHealthClient(b)
@@ -641,7 +648,7 @@ func TestDiscoveryUpdateTracesDuplicateEndpoints(t *testing.T) {
 		otherAddress, second, sameAddress, sameNodeID, second, first,
 	}, ""))
 	require.Equal(t, []trace.EndpointInfo{first, second, sameNodeID, sameAddress, otherAddress}, update.Added)
-	b.ban(ctx, connByNodeID(b, 1), errors.New("overloaded"))
+	b.ban(ctx, b.connections().byKey(first.Key()), errors.New("overloaded"))
 
 	moved := first.Copy(endpoint.WithLocation("local"))
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{moved, moved}, ""))
@@ -656,7 +663,7 @@ func TestDiscoveryUpdateTracesDuplicateEndpoints(t *testing.T) {
 	require.Empty(t, update.Dropped)
 
 	cfg.Trace().OnBalancerUpdate = nil
-	b.ban(ctx, connByNodeID(b, 1), errors.New("overloaded"))
+	b.ban(ctx, b.connections().byKey(moved.Key()), errors.New("overloaded"))
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
 	require.Equal(t, []trace.EndpointInfo{moved, moved}, allowed)
 }
@@ -1162,7 +1169,7 @@ func TestPessimizationOnOverloaded(t *testing.T) {
 				default:
 					require.True(t, xerrors.IsOperationError(err, tt.status))
 				}
-				cc := connByNodeID(b, id)
+				cc := b.connections().connByNodeID[id]
 				require.Equal(t, tt.banned, cc.banned.Load())
 				require.Zero(t, cc.InFlight.Load())
 				selected, err := b.nextConn(t.Context())
@@ -1205,7 +1212,7 @@ func TestBanCallbackSurvivesSuccessfulRPC(t *testing.T) {
 		return nil
 	}))
 	require.NoError(t, b.Invoke(endpoint.WithNodeID(t.Context(), 1), "/test", nil, nil))
-	require.True(t, connByNodeID(b, 1).banned.Load())
+	require.True(t, b.connections().connByNodeID[1].banned.Load())
 	selected, err := b.nextConn(t.Context())
 	require.NoError(t, err)
 	require.EqualValues(t, 2, selected.NodeID())
@@ -1233,7 +1240,7 @@ func TestStreamErrorsBanConnection(t *testing.T) {
 				err = stream.RecvMsg(nil)
 			}
 			require.ErrorIs(t, err, overloaded)
-			require.True(t, connByNodeID(b, 1).banned.Load())
+			require.True(t, b.connections().connByNodeID[1].banned.Load())
 			selected, err := b.nextConn(t.Context())
 			require.NoError(t, err)
 			require.EqualValues(t, 2, selected.NodeID())
@@ -1260,7 +1267,7 @@ func TestStreamCreationErrorReleasesLoadOnce(t *testing.T) {
 			}))
 			_, err := b.NewStream(endpoint.WithNodeID(t.Context(), 1), &grpc.StreamDesc{}, "/test")
 			require.ErrorIs(t, err, context.Canceled)
-			require.Zero(t, connByNodeID(b, 1).InFlight.Load())
+			require.Zero(t, b.connections().connByNodeID[1].InFlight.Load())
 		})
 	}
 }
@@ -2009,16 +2016,6 @@ func dialWhoAmI(tb testing.TB, balancer *Balancer, nodeID uint32) {
 	require.NoError(tb, err)
 }
 
-func connByNodeID(balancer *Balancer, nodeID uint32) *balancerConn {
-	for _, connection := range balancer.connections().All() {
-		if connection.Endpoint().NodeID() == nodeID {
-			return connection
-		}
-	}
-
-	return nil
-}
-
 func (b *Balancer) nextConn(ctx context.Context) (*balancerConn, error) {
 	c, err := b.acquireConn(ctx)
 	if err == nil {
@@ -2091,7 +2088,7 @@ func TestBalancerDiscoveryDropClosesGRPC(t *testing.T) {
 	require.NotSame(t, node1Channel, node2Channel)
 	require.GreaterOrEqual(t, server.activeGRPCConns(), int64(2))
 
-	node2Conn := connByNodeID(balancer, node2)
+	node2Conn := balancer.connections().connByNodeID[node2]
 	require.NotNil(t, node2Conn)
 	require.Equal(t, state.Online, node2Conn.State())
 
@@ -2105,7 +2102,7 @@ func TestBalancerDiscoveryDropClosesGRPC(t *testing.T) {
 	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, nil)
 	require.NoError(t, err)
 	require.NotSame(t, previous, balancer.connections())
-	require.EqualValues(t, 1, connByNodeID(balancer, node2).InFlight.Load())
+	require.EqualValues(t, 1, balancer.connections().byKey(node2Conn.Endpoint().Key()).InFlight.Load())
 	server.setNodeIDs([]uint32{node1})
 	_, err = balancer.clusterDiscoveryAttemptWithDial(ctx, nil)
 	require.NoError(t, err)
@@ -2155,7 +2152,7 @@ func TestBalancerDiscoveryDropDestroysParkedConnection(t *testing.T) {
 	dialWhoAmI(t, balancer, node2)
 	node2Channel := channels[node2]
 	require.NotNil(t, node2Channel)
-	node2Conn := connByNodeID(balancer, node2)
+	node2Conn := balancer.connections().connByNodeID[node2]
 	require.NotNil(t, node2Conn)
 
 	isParked := func() bool {

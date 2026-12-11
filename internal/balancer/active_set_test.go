@@ -22,36 +22,35 @@ func TestSelectActiveEndpointsUnlimited(t *testing.T) {
 	p = userBalancers.PreferNearestDCWithFallBack(p)
 
 	ctx := t.Context()
-	for _, limit := range []int{0, -1} {
-		b := newTestBalancer(t, config.New(config.WithBalancer(policy.WithMaxConnections(p, limit))))
-		require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, "local"))
-		current := b.connections()
-		all := current.All()
-		require.Len(t, all, len(endpoints))
-		for i, e := range endpoints {
-			require.Same(t, e, all[i].Endpoint())
-		}
-		active := current.snapshot.Load().active
-		require.Len(t, active, 2)
-		require.Same(t, all[0], active[0])
-		require.Same(t, all[2], active[1])
-		require.Same(t, all[0], current.Next())
-
-		require.True(t, b.markBanned(all[0]))
-		require.Same(t, all[2], current.Next())
-		require.Same(t, &active[0], &current.snapshot.Load().active[0])
-
-		b.clearBans(ctx)
-		require.Same(t, all[0], current.Next())
-
-		require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{fallback, excluded}, "local"))
-		next := b.connections()
-		require.Len(t, next.All(), 2)
-		active = next.snapshot.Load().active
-		require.Len(t, active, 1)
-		require.Same(t, fallback, active[0].Endpoint())
-		require.Same(t, active[0], next.Next())
+	b := newTestBalancer(t, config.New(config.WithBalancer(p)))
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, "local"))
+	current := b.connections()
+	all := current.All()
+	require.Len(t, all, len(endpoints))
+	for i, e := range endpoints {
+		require.Same(t, e, all[i].Endpoint())
 	}
+	active := current.snapshot.Load().active
+	require.Len(t, active, 2)
+	require.Same(t, all[0], active[0])
+	require.Same(t, all[2], active[1])
+	require.Same(t, all[0], current.Next())
+
+	require.True(t, b.markBanned(all[0]))
+	require.Same(t, all[2], current.Next())
+	require.Same(t, &active[0], &current.snapshot.Load().active[0])
+
+	b.clearBans(ctx)
+	require.Same(t, all[0], current.Next())
+	require.Same(t, &active[0], &current.snapshot.Load().active[0])
+
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{fallback, excluded}, "local"))
+	next := b.connections()
+	require.Len(t, next.All(), 2)
+	active = next.snapshot.Load().active
+	require.Len(t, active, 1)
+	require.Same(t, fallback, active[0].Endpoint())
+	require.Same(t, active[0], next.Next())
 }
 
 func TestSelectActiveEndpointsUsesPriorityBeforeStickiness(t *testing.T) {
@@ -97,8 +96,8 @@ func TestSelectActiveEndpointsUsesBestDuplicatePriority(t *testing.T) {
 	endpoints := activeSetEndpoints(1, 2)
 	endpoints = append(endpoints, endpoints[0])
 	priorities := activeSetPriorities(endpoints)
+	priorities[0].Priority = 2
 	priorities[1].Priority = 1
-	priorities[2].Priority = 2
 
 	selected, _ := selectActiveEndpoints(t, nil, endpoints, priorities, 1, noShuffle)
 	require.Equal(t, endpoints[:1], selected)

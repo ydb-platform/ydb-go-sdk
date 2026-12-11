@@ -118,12 +118,9 @@ func (s *connectionsState) Refresh(active []*balancerConn) {
 		active:        active,
 		rpcCandidates: make([]*balancerConn, 0, len(active)),
 	}
-	banned := make([]*balancerConn, 0, len(active))
 	minimumHealthyPriority := uint64(math.MaxUint64)
 	for _, connection := range active {
 		if connection.banned.Load() {
-			banned = append(banned, connection)
-
 			continue
 		}
 
@@ -137,7 +134,7 @@ func (s *connectionsState) Refresh(active []*balancerConn) {
 		}
 	}
 	if len(snapshot.rpcCandidates) == 0 {
-		snapshot.rpcCandidates = banned
+		snapshot.rpcCandidates = active
 	}
 	s.snapshot.Store(snapshot)
 }

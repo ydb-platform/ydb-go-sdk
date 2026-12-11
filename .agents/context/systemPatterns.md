@@ -138,7 +138,7 @@ composed pipeline wins immediately. `balancers.WithNodeID` still bypasses these 
 ### RPC selection, load and bans
 
 1. `balancers.WithNodeID` tries the requested unbanned node first, bypassing policy and P2C. If unavailable, it falls back to normal selection. Internal callers can request a strict pin with `endpoint.WithFallback(false)`, which returns `ErrNoEndpoints` when the node is missing or banned.
-2. `connectionsState.Refresh` selects the best priority group with unbanned candidates. If all eligible nodes are banned, it uses all eligible banned nodes. An empty set returns `ErrNoEndpoints`.
+2. `connectionsState.Refresh` selects the best priority group with unbanned candidates. If every node in the active set is banned, the entire active set remains available as a fallback. An empty set returns `ErrNoEndpoints`.
 3. With multiple candidates, power of two choices (P2C) samples two distinct endpoint keys at random and picks the one with fewer in-flight RPCs. A stream counts until it finishes.
 4. Balancers sharing a pooled gRPC channel share its load counter. Each balancer tracks its own bans. A successful refresh clears bans and preserves load counters for retained endpoints. Bans change local selection without interrupting discovery. With a connection limit, the balancer immediately tries to replace a banned active node using the priorities from the last successful discovery. If no eligible spare is available, the active set stays unchanged. Clearing bans restores higher-priority nodes and keeps active nodes among equal candidates. `SingleConn` skips bans and periodic discovery.
 

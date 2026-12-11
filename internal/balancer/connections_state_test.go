@@ -330,6 +330,8 @@ func TestConnectionsStatePessimizeAndLastResort(t *testing.T) {
 	s.Refresh(s.snapshot.Load().active)
 	selected = s.Next()
 	require.Same(t, first, selected)
+	first.InFlight.Store(1)
+	require.Same(t, second, s.Next())
 }
 
 func TestConnectionsStateRefreshRestoresUnbannedConnection(t *testing.T) {
