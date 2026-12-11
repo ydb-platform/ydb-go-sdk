@@ -57,6 +57,7 @@ type topicStreamReaderImpl struct {
 	stream           topicreadercommon.RawTopicReaderStream
 	readConnectionID string
 	readerID         int64
+	balance          topicreadercommon.ReaderBalance
 
 	m       xsync.RWMutex
 	err     error
@@ -376,6 +377,7 @@ func (r *topicStreamReaderImpl) ReadMessageBatch(
 
 	defer func() {
 		if err == nil {
+			r.changeBalance(-len(batch.Messages), 0)
 			r.freeBufferFromMessages(batch)
 		}
 	}()
@@ -775,6 +777,7 @@ func (r *topicStreamReaderImpl) dataRequestLoop(ctx context.Context) {
 			if err := r.sendDataRequest(sum); err != nil {
 				return
 			}
+			r.changeBalance(0, sum)
 		}
 	}
 }
@@ -809,7 +812,16 @@ func (r *topicStreamReaderImpl) updateTokenLoop(ctx context.Context) {
 	}
 }
 
+func (r *topicStreamReaderImpl) changeBalance(bufferedMessages, creditBytes int) {
+	if r.cfg.Trace.OnReaderBalanceChanged != nil {
+		r.balance.Change(r.cfg.Trace, trace.TopicReaderBalanceInfo{
+			Reader: r.cfg.TopicReaderInfo, BufferedMessages: int64(bufferedMessages), CreditBytes: int64(creditBytes),
+		})
+	}
+}
+
 func (r *topicStreamReaderImpl) onReadResponse(msg *rawtopicreader.ReadResponse) (err error) {
+	r.changeBalance(0, -msg.BytesSize)
 	resCapacity := r.addRestBufferBytes(-msg.BytesSize)
 
 	logCtx := r.cfg.BaseContext
@@ -825,7 +837,12 @@ func (r *topicStreamReaderImpl) onReadResponse(msg *rawtopicreader.ReadResponse)
 
 	for _, batch := range batches {
 		topic, count := topicreadercommon.BatchMetricSnapshot(batch, r.cfg.Trace.OnReaderReceivedMessages != nil)
+		// Reserve before the batch becomes readable, so its release cannot come first.
+		buffered := len(batch.Messages)
+		r.changeBalance(buffered, 0)
 		if err := r.batcher.PushBatches(batch); err != nil {
+			r.changeBalance(-buffered, 0)
+
 			return err
 		}
 		if count > 0 {
@@ -875,6 +892,9 @@ func (r *topicStreamReaderImpl) CloseWithError(ctx context.Context, reason error
 	bgCloseErr := r.backgroundWorkers.Close(ctx, reason)
 	if closeErr == nil {
 		closeErr = bgCloseErr
+	}
+	if r.cfg.Trace.OnReaderBalanceChanged != nil {
+		r.balance.Close(r.cfg.Trace, r.cfg.TopicReaderInfo)
 	}
 
 	return closeErr

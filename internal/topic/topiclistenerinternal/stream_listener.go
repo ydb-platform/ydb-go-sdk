@@ -54,6 +54,7 @@ type streamListener struct {
 	syncCommitter        *topicreadercommon.Committer
 
 	freeBytes chan int
+	balance   topicreadercommon.ReaderBalance
 
 	closing      atomic.Bool
 	tracer       *trace.Topic
@@ -169,6 +170,9 @@ func (l *streamListener) finishClose(cleanupCtx context.Context, reason error, d
 	// Canceling the listener also stops each partition worker. Its callback
 	// closes the worker asynchronously, because it may run in the worker itself.
 	l.workerCloseWG.Wait()
+	if l.tracer.OnReaderBalanceChanged != nil {
+		l.balance.Close(l.tracer, l.cfg.TopicReaderInfo)
+	}
 
 	if l.syncCommitter != nil {
 		if err := l.syncCommitter.Close(cleanupCtx, reason); err != nil &&
@@ -340,6 +344,10 @@ func (l *streamListener) flushPendingMessages(ctx context.Context) {
 			return
 		}
 
+		if request, ok := m.(*rawtopicreader.ReadRequest); ok {
+			l.changeCreditBytes(request.BytesSize)
+		}
+
 		// Trace successful send
 		l.traceMessageSend(&logCtx, messageType, nil)
 	}
@@ -398,6 +406,7 @@ func (l *streamListener) receiveMessagesLoop(ctx context.Context) {
 		bytesSize := 0
 		if mess, ok := mess.(*rawtopicreader.ReadResponse); ok {
 			bytesSize = mess.BytesSize
+			l.changeCreditBytes(-bytesSize)
 		}
 
 		gtrace.TopicOnListenerReceiveMessage(l.tracer, &logCtx, l.listenerID, l.sessionID, messageType, bytesSize, nil)
@@ -406,6 +415,12 @@ func (l *streamListener) receiveMessagesLoop(ctx context.Context) {
 			gtrace.TopicOnListenerError(l.tracer, &logCtx, l.listenerID, l.sessionID, err)
 			l.goClose(ctx, err)
 		}
+	}
+}
+
+func (l *streamListener) changeCreditBytes(delta int) {
+	if l.tracer.OnReaderBalanceChanged != nil {
+		l.balance.Change(l.tracer, trace.TopicReaderBalanceInfo{Reader: l.cfg.TopicReaderInfo, CreditBytes: int64(delta)})
 	}
 }
 
@@ -687,6 +702,7 @@ func (l *streamListener) createWorkerForPartition(session *topicreadercommon.Par
 			l.listenerID,
 			l.cfg.TopicReaderInfo,
 		)
+		worker.balance = &l.balance
 		l.workers[key] = worker
 		l.workerCloseWG.Add(1)
 		worker.Start(l.background.Context())
