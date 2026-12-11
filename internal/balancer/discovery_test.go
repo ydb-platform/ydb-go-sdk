@@ -23,6 +23,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/state"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery"
 	discoveryConfig "github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery/config"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/mock"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
@@ -91,6 +92,99 @@ func TestAdaptiveDiscovery(t *testing.T) {
 	require.Equal(t, []uint32{6}, activeNodeIDs(d.balancer))
 	d.close()
 	d.waitCanceled(pollD)
+}
+
+func TestAdaptiveConnectionsGrowDuringDiscoveryPoll(t *testing.T) {
+	nodeIDs := make([]uint32, 13)
+	for i := range nodeIDs {
+		nodeIDs[i] = uint32(i + 1)
+	}
+	d := newDiscoveryTestWithNodes(t, time.Minute, "A", nodeIDs,
+		config.WithBalancer(userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 12)),
+	)
+	b := d.balancer
+	b.now = d.clock.Now
+	poll := d.next("A")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	var held []*balancerConn
+	defer func() {
+		for _, cc := range held {
+			b.releaseConn(cc)
+		}
+	}()
+	reserve := func(total int) {
+		t.Helper()
+		for len(held) < total {
+			cc, err := b.acquireConn(ctx)
+			require.NoError(t, err)
+			held = append(held, cc)
+		}
+	}
+
+	initial := activeNodeIDs(b)
+	require.Len(t, initial, 2)
+	reserve(50)
+	require.Len(t, activeNodeIDs(b), 2)
+
+	start := make(chan struct{})
+	results := make(chan error, 16)
+	for range cap(results) {
+		go func() {
+			<-start
+			cc, err := b.acquireConn(ctx)
+			if err == nil {
+				b.releaseConn(cc)
+			}
+			results <- err
+		}()
+	}
+	close(start)
+	for range cap(results) {
+		select {
+		case err := <-results:
+			require.NoError(t, err)
+		case <-ctx.Done():
+			t.Fatal("connection acquisition waited for the discovery poll")
+		}
+	}
+	grown := activeNodeIDs(b)
+	require.Len(t, grown, 4)
+	require.Subset(t, grown, initial)
+
+	previous := b.connections()
+	previousElection := previous.snapshot.Load()
+	discovered := previous.All()
+	endpoints := make([]endpoint.Endpoint, 0, len(discovered))
+	for _, cc := range discovered {
+		endpoints = append(endpoints, cc.Endpoint())
+	}
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints[:1], ""))
+	require.Len(t, activeNodeIDs(b), 1)
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
+	require.Len(t, activeNodeIDs(b), 4)
+
+	d.clock.Advance(time.Second - time.Nanosecond)
+	reserve(101)
+	require.Len(t, activeNodeIDs(b), 4)
+	d.clock.Advance(time.Nanosecond)
+	// A reservation made before discovery can finish selecting after the new state is published.
+	b.maybeGrow(previous, 101)
+	require.Same(t, previousElection, previous.snapshot.Load())
+	reserve(102)
+	require.Len(t, activeNodeIDs(b), 6)
+
+	for _, step := range []struct{ load, active int }{
+		{151, 8}, {201, 11}, {276, 12}, {301, 12},
+	} {
+		d.clock.Advance(time.Second)
+		reserve(step.load)
+		require.Len(t, activeNodeIDs(b), step.active)
+	}
+
+	d.close()
+	d.waitCanceled(poll)
 }
 
 func TestDiscoveryRateLimitsFastPolls(t *testing.T) {
