@@ -162,6 +162,9 @@ func (l *streamListener) finishClose(cleanupCtx context.Context, reason error, d
 		!errors.Is(err, background.ErrAlreadyClosed) {
 		resErrors = append(resErrors, err)
 	}
+	if l.sessions != nil {
+		l.sessions.ReleasePendingCommits()
+	}
 
 	// Canceling the listener also stops each partition worker. Its callback
 	// closes the worker asynchronously, because it may run in the worker itself.
@@ -419,7 +422,7 @@ func (l *streamListener) routeMessage(ctx context.Context, mess rawtopicreader.S
 		if session, err := l.sessions.Get(m.PartitionSessionID); err == nil {
 			session.SetNoMoreMessages()
 			if !m.Graceful {
-				session.Close()
+				session.ForceStop(m.CommittedOffset, l.listenerID)
 			}
 			l.routeToWorker(session, func(worker *PartitionWorker) {
 				worker.AddRawServerMessage(session, m)
@@ -452,6 +455,7 @@ func (l *streamListener) handleStartPartition(
 		l.sessionIDCounter.Add(1),
 		m.CommittedOffset,
 	)
+	session.SetupCommitMetrics(l.tracer, l.cfg.TopicReaderInfo)
 	if err := l.sessions.Add(session); err != nil {
 		return xerrors.WithStackTrace(xerrors.Wrap(fmt.Errorf("ydb: failed to add partition session: %w", err)))
 	}
@@ -508,7 +512,7 @@ func (l *streamListener) onCommitResponse(msg *rawtopicreader.CommitOffsetRespon
 		}
 
 		// Update committed offset in the session
-		session.SetCommittedOffsetForward(commit.CommittedOffset)
+		messagesCount := topicreadercommon.RegisterCommitAcknowledged(session, commit.CommittedOffset)
 
 		// Notify the syncCommitter about the commit
 		l.syncCommitter.OnCommitNotify(session, commit.CommittedOffset)
@@ -523,6 +527,8 @@ func (l *streamListener) onCommitResponse(msg *rawtopicreader.CommitOffsetRespon
 			session.PartitionID,
 			session.StreamPartitionSessionID.ToInt64(),
 			commit.CommittedOffset.ToInt64(),
+			l.cfg.TopicReaderInfo,
+			messagesCount,
 		)
 	}
 

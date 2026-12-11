@@ -676,6 +676,7 @@ func (r *topicStreamReaderImpl) getRestBufferBytes() int {
 func (r *topicStreamReaderImpl) readMessagesLoop(ctx context.Context) {
 	ctx, cancel := xcontext.WithCancel(ctx)
 	defer cancel()
+	defer r.sessionController.ReleasePendingCommits()
 
 	for {
 		serverMessage, err := r.stream.Recv()
@@ -886,7 +887,7 @@ func (r *topicStreamReaderImpl) onCommitResponse(msg *rawtopicreader.CommitOffse
 		if err != nil {
 			return fmt.Errorf("ydb: can't found session on commit response: %w", err)
 		}
-		partition.SetCommittedOffsetForward(commit.CommittedOffset)
+		messagesCount := topicreadercommon.RegisterCommitAcknowledged(partition, commit.CommittedOffset)
 
 		logCtx := r.cfg.BaseContext
 		gtrace.TopicOnReaderCommittedNotify(
@@ -897,6 +898,8 @@ func (r *topicStreamReaderImpl) onCommitResponse(msg *rawtopicreader.CommitOffse
 			partition.PartitionID,
 			partition.StreamPartitionSessionID.ToInt64(),
 			commit.CommittedOffset.ToInt64(),
+			r.cfg.TopicReaderInfo,
+			messagesCount,
 		)
 
 		r.committer.OnCommitNotify(partition, commit.CommittedOffset)
@@ -933,6 +936,7 @@ func (r *topicStreamReaderImpl) onStartPartitionSessionRequest(m *rawtopicreader
 		clientSessionCounter.Add(1),
 		m.CommittedOffset,
 	)
+	session.SetupCommitMetrics(r.cfg.Trace, r.cfg.TopicReaderInfo)
 	if err := r.sessionController.Add(session); err != nil {
 		return err
 	}
@@ -1006,7 +1010,7 @@ func (r *topicStreamReaderImpl) onStopPartitionSessionRequest(m *rawtopicreader.
 
 	session.SetNoMoreMessages()
 	if !m.Graceful {
-		session.Close()
+		session.ForceStop(m.CommittedOffset, r.readConnectionID)
 	}
 
 	return r.batcher.PushRawMessage(session, m)
