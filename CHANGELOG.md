@@ -1,6 +1,8 @@
 * Changed the balancer to start with up to two active endpoints and grow the set with concurrent RPCs. `balancers.WithMaxConnections` sets the upper bound.
 * Changed the balancer to pessimize endpoints that return retryable gRPC `ResourceExhausted`. Oversized messages leave the endpoint available, including when a response exceeds the limit after decompression.
 * Fixed implicit Query session retries getting stuck on endpoints that return `OVERLOADED` or `UNAVAILABLE` while a healthy endpoint is available.
+
+## v3.159.4
 * Fixed unary Topic operations ignoring driver retry settings and Topic trace hooks ignoring the driver's panic callback.
 
 ## v3.159.3
