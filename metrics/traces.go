@@ -10,11 +10,13 @@ func WithTraces(config Config) ydb.Option {
 	if config == nil {
 		return nil
 	}
+	rootDescriptors, _ := config.(RegistryWithDescriptors)
 	config = config.WithSystem("ydb")
 
 	return ydb.MergeOptions(
 		ydb.With(configPkg.WithBuildInfo(observability.MetricsChainName, observability.MetricsChainVersion)),
 		ydb.WithTraceDriver(driver(config)),
+		withTopicMetrics(config, rootDescriptors),
 		ydb.WithTraceTable(table(config)),
 		ydb.WithTraceQuery(query(config)),
 		ydb.WithTraceScripting(scripting(config)),

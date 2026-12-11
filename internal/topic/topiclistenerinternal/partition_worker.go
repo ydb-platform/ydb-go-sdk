@@ -83,6 +83,7 @@ type PartitionWorker struct {
 	// Tracing and logging fields
 	tracer     *trace.Topic
 	listenerID string
+	reader     trace.TopicReaderInfo
 
 	messageQueue *xsync.UnboundedChan[unifiedMessage]
 	bgWorker     *background.Worker
@@ -101,6 +102,7 @@ func NewPartitionWorker[T interface {
 	onStopped WorkerStoppedCallback,
 	tracer *trace.Topic,
 	listenerID string,
+	reader trace.TopicReaderInfo,
 ) *PartitionWorker {
 	// Validate required parameters
 	if userHandler == nil {
@@ -116,6 +118,7 @@ func NewPartitionWorker[T interface {
 		onStopped:          onStopped,
 		tracer:             tracer,
 		listenerID:         listenerID,
+		reader:             reader,
 		messageQueue:       xsync.NewUnboundedChan[unifiedMessage](),
 	}
 }
@@ -142,6 +145,12 @@ func (w *PartitionWorker) Start(ctx context.Context) {
 
 // AddUnifiedMessage adds a unified message to the processing queue
 func (w *PartitionWorker) AddUnifiedMessage(msg unifiedMessage) {
+	var topic string
+	var count int
+	if msg.BatchMessage != nil {
+		// Snapshot before the queue can merge or hand the batch to the handler.
+		topic, count = topicreadercommon.BatchMetricSnapshot(msg.BatchMessage.Batch, w.tracer.OnReaderReceivedMessages != nil)
+	}
 	// Merge adjacent batches from the same server message without reordering control messages.
 	accepted := w.messageQueue.SendWithMerge(msg, func(last, next unifiedMessage) (unifiedMessage, bool) {
 		if last.BatchMessage == nil || next.BatchMessage == nil ||
@@ -161,6 +170,8 @@ func (w *PartitionWorker) AddUnifiedMessage(msg unifiedMessage) {
 	})
 	if !accepted {
 		w.freeBatchCredit(msg)
+	} else if count > 0 {
+		gtrace.TopicOnReaderReceivedMessages(w.tracer, w.reader, topic, count)
 	}
 }
 
@@ -357,6 +368,9 @@ func (w *PartitionWorker) callUserHandler(
 		messagesCount,
 	)
 
+	if messagesCount > 0 {
+		gtrace.TopicOnReaderDeliveredMessages(w.tracer, w.reader, session.Topic, messagesCount)
+	}
 	if err := w.userHandler.OnReadMessages(ctx, event); err != nil {
 		handlerErr := xerrors.WithStackTrace(err)
 		handlerTraceDone(handlerErr)

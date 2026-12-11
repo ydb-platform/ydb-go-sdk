@@ -1,3 +1,5 @@
+* Added counters for received and delivered messages and received bytes in topic readers and listeners, plus session errors in listeners. See [METRICS.md](METRICS.md).
+
 ## v3.159.4
 * Fixed unary Topic operations ignoring driver retry settings and Topic trace hooks ignoring the driver's panic callback.
 

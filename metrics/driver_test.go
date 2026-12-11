@@ -166,6 +166,20 @@ func (r *recordingRegistry) value(path string, labels map[string]string) float64
 	return r.values[r.key(path, labels)]
 }
 
+func (r *recordingRegistry) series(path string) map[string]float64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	series := make(map[string]float64)
+	for key, value := range r.values {
+		if key == path || strings.HasPrefix(key, path+",") {
+			series[key] = value
+		}
+	}
+
+	return series
+}
+
 type recordingCounter struct {
 	registry *recordingRegistry
 	path     string
@@ -211,11 +225,15 @@ func (v recordingGaugeVec) With(labels map[string]string) Gauge {
 type recordingConfig struct {
 	registry *recordingRegistry
 	system   string
-	details  trace.Details
+	details  trace.Detailer
 }
 
 func (c recordingConfig) Details() trace.Details {
-	return c.details
+	if c.details == nil {
+		return 0
+	}
+
+	return c.details.Details()
 }
 
 func (c recordingConfig) WithSystem(system string) Config {
