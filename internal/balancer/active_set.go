@@ -4,168 +4,85 @@ import (
 	"cmp"
 	"slices"
 
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer/policy"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xrand"
 )
 
-type activeEndpointCandidate struct {
-	endpoint endpoint.Endpoint
-	priority policy.EndpointPriority
-	previous *balancerConn
-	sticky   bool
-	usable   bool
-	inFlight bool
+type activeSelectionRank int
+
+const (
+	newCandidateRank     activeSelectionRank = 0
+	previouslyActiveRank activeSelectionRank = newCandidateRank - 1
+	previouslyBannedRank activeSelectionRank = newCandidateRank + 1
+)
+
+func (b *Balancer) activeRanks(state *connectionsState) map[endpoint.Key]activeSelectionRank {
+	if b.policy.MaxConnections() <= 0 || len(state.All()) == 0 {
+		return nil
+	}
+	snapshot := state.snapshot.Load()
+	ranks := make(map[endpoint.Key]activeSelectionRank, len(snapshot.active))
+	for _, cc := range snapshot.active {
+		ranks[cc.priority.Key] = previouslyActiveRank
+	}
+
+	return ranks
 }
 
-func (b *Balancer) acquireDiscoveredConnections(
-	previous *connectionsState,
-	endpoints []endpoint.Endpoint,
-	priorities []policy.EndpointPriority,
-) ([]*balancerConn, error) {
+func (b *Balancer) discoveryRanks(previous *connectionsState) map[endpoint.Key]activeSelectionRank {
+	ranks := b.activeRanks(previous)
+	if ranks == nil {
+		return nil
+	}
+	// Discovery clears bans. Previously banned nodes rank last among peers.
+	for key, cc := range previous.connByKey {
+		if cc.banned.Load() {
+			ranks[key] = previouslyBannedRank
+		}
+	}
+
+	return ranks
+}
+
+func (b *Balancer) refreshActiveSet(current *connectionsState) {
+	active := current.snapshot.Load().active
+	if b.policy.MaxConnections() > 0 {
+		active = b.selectActive(current, b.activeRanks(current))
+	}
+	current.Refresh(active)
+}
+
+func (b *Balancer) selectActive(
+	current *connectionsState,
+	ranks map[endpoint.Key]activeSelectionRank,
+) []*balancerConn {
 	limit := b.policy.MaxConnections()
-	candidates := rankActiveEndpoints(previous, endpoints, priorities, limit, b.random)
-	capacity := len(candidates)
-	if limit > 0 {
-		capacity = min(limit, capacity)
+	candidates := current.discovered
+	if limit > 0 || slices.ContainsFunc(candidates, current.excluded) {
+		// Discovery owns a pool reference for every entry in the original slice.
+		candidates = slices.DeleteFunc(slices.Clone(candidates), current.excluded)
 	}
-	connections := make([]*balancerConn, 0, capacity)
-	seen := make(map[endpoint.Key]bool)
-	var activeCount int
-	for _, candidate := range candidates {
-		priority := candidate.priority
-		if limit > 0 && seen[priority.Key] {
-			continue
-		}
-		if limit > 0 && activeCount == limit {
-			if !candidate.inFlight {
-				continue
+	if limit <= 0 {
+		return candidates
+	}
+	b.shuffle(len(candidates), func(i, j int) {
+		candidates[i], candidates[j] = candidates[j], candidates[i]
+	})
+	slices.SortStableFunc(candidates, func(a, b *balancerConn) int {
+		aBanned, bBanned := a.banned.Load(), b.banned.Load()
+		if aBanned != bBanned {
+			if aBanned {
+				return 1
 			}
-			priority.Excluded = true
-		}
 
-		cc, err := b.pool.Get(candidate.endpoint)
-		if err != nil {
-			return connections, err
-		}
-		if limit > 0 {
-			seen[priority.Key] = true
-		}
-		connections = append(connections, newBalancerConn(cc, priority, candidate.previous))
-		if !priority.Excluded {
-			activeCount++
-		}
-	}
-
-	return connections, nil
-}
-
-// Clearing bans can promote a displaced channel without opening or closing any channels.
-func (b *Balancer) restoreActiveSet(current *connectionsState) {
-	limit := b.policy.MaxConnections()
-	candidates := rankActiveEndpoints(current, b.lastDiscovered, b.lastPriorities, limit, b.random)
-	for _, cc := range current.All() {
-		cc.priority.Excluded = true
-	}
-	for _, candidate := range candidates {
-		cc := candidate.previous
-		if cc == nil || candidate.priority.Excluded || !cc.priority.Excluded {
-			continue
-		}
-		cc.priority = candidate.priority
-		limit--
-		if limit == 0 {
-			return
-		}
-	}
-}
-
-// replaceBanned runs under b.mu, which protects priority changes and election refreshes.
-// Keep the displaced channel for outstanding RPCs and its ban until discovery clears it.
-func (b *Balancer) replaceBanned(current *connectionsState, banned *balancerConn) {
-	candidates := rankActiveEndpoints(current, b.lastDiscovered, b.lastPriorities, b.policy.MaxConnections(), b.random)
-	for _, candidate := range candidates {
-		if candidate.priority.Excluded || !candidate.usable || candidate.sticky {
-			continue
-		}
-		connections := current.All()
-		if spare := candidate.previous; spare != nil {
-			spare.priority = candidate.priority
-		} else {
-			cc, err := b.pool.Get(candidate.endpoint)
-			if err != nil {
-				continue
-			}
-			connections = append(connections, newBalancerConn(cc, candidate.priority, nil))
-		}
-		banned.priority.Excluded = true
-		b.connectionsState.Store(makeConnectionsState(connections, current.rand))
-
-		return
-	}
-	current.Refresh()
-}
-
-func rankActiveEndpoints(
-	previous *connectionsState,
-	endpoints []endpoint.Endpoint,
-	priorities []policy.EndpointPriority,
-	limit int, random xrand.Rand,
-) []activeEndpointCandidate {
-	candidates := make([]activeEndpointCandidate, 0, len(endpoints))
-	for i, e := range endpoints {
-		candidate := activeEndpointCandidate{
-			endpoint: e,
-			priority: priorities[i],
-			previous: previous.byKey(priorities[i].Key),
-			usable:   true,
-		}
-		if old := candidate.previous; old != nil {
-			candidate.usable = !old.banned.Load()
-			candidate.sticky = !old.priority.Excluded && candidate.usable
-			candidate.inFlight = old.InFlight.Load() > 0
-		}
-		if candidate.priority.Excluded && !candidate.inFlight {
-			continue
-		}
-		candidates = append(candidates, candidate)
-	}
-	if limit > 0 {
-		random.Shuffle(len(candidates), func(i, j int) {
-			candidates[i], candidates[j] = candidates[j], candidates[i]
-		})
-		slices.SortStableFunc(candidates, compareActiveEndpointCandidates)
-	}
-
-	return candidates
-}
-
-func compareActiveEndpointCandidates(lhs, rhs activeEndpointCandidate) int {
-	if lhs.priority.Excluded != rhs.priority.Excluded {
-		if lhs.priority.Excluded {
-			return 1
-		}
-
-		return -1
-	}
-	// Discovery clears bans, so a past failure only breaks ties within a priority.
-	if priorityComparison := cmp.Compare(lhs.priority.Priority, rhs.priority.Priority); priorityComparison != 0 {
-		return priorityComparison
-	}
-	if lhs.usable != rhs.usable {
-		if lhs.usable {
 			return -1
 		}
-
-		return 1
-	}
-	if lhs.sticky != rhs.sticky {
-		if lhs.sticky {
-			return -1
+		// Keep the last active nodes as a fallback when all candidates are banned.
+		if !aBanned && a.priority.Priority != b.priority.Priority {
+			return cmp.Compare(a.priority.Priority, b.priority.Priority)
 		}
 
-		return 1
-	}
+		return cmp.Compare(ranks[a.priority.Key], ranks[b.priority.Key])
+	})
 
-	return 0
+	return candidates[:min(limit, len(candidates))]
 }
