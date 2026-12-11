@@ -15,7 +15,6 @@ func TestPolicy(t *testing.T) {
 	t.Run("default", func(t *testing.T) {
 		policy := Policy{}
 
-		require.False(t, LimitsActiveSet(policy))
 		require.Equal(t, "Priority", policy.String())
 		require.False(t, policy.SingleConnection())
 		require.False(t, policy.DetectsNearestDC())
@@ -37,7 +36,6 @@ func TestPolicy(t *testing.T) {
 	t.Run("max connections", func(t *testing.T) {
 		policy := WithMaxConnections(Policy{}, 9)
 
-		require.True(t, LimitsActiveSet(policy))
 		require.Equal(t, "Priority{MaxConnections=9}", policy.String())
 		require.Equal(t, 9, policy.MaxConnections())
 	})
@@ -45,7 +43,6 @@ func TestPolicy(t *testing.T) {
 	t.Run("nearest DC", func(t *testing.T) {
 		policy := PreferNearestDC(Policy{}, "LocalDC", locationMatch("local"))
 
-		require.True(t, LimitsActiveSet(policy))
 		require.Equal(t, "Priority{Preferences=[LocalDC]}", policy.String())
 		require.False(t, policy.SingleConnection())
 		require.True(t, policy.DetectsNearestDC())
@@ -54,7 +51,6 @@ func TestPolicy(t *testing.T) {
 	t.Run("nearest DC with fallback", func(t *testing.T) {
 		policy := PreferNearestDCWithFallback(Policy{}, "LocalDC", locationMatch("local"))
 
-		require.False(t, LimitsActiveSet(policy))
 		require.Equal(t, "Priority{Preferences=[LocalDC(AllowFallback)]}", policy.String())
 		require.False(t, policy.SingleConnection())
 		require.True(t, policy.DetectsNearestDC())

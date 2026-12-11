@@ -23,9 +23,10 @@ type (
 	connValue struct {
 		pool *Pool
 		mu   sync.RWMutex
-		cc   *grpc.ClientConn
 
+		cc       *grpc.ClientConn
 		endpoint endpoint.Endpoint
+
 		useCount int
 		inFlight atomic.Int64
 	}
@@ -59,7 +60,7 @@ func (p *Pool) Get(e endpoint.Endpoint) (*Conn, error) {
 	key := e.Key()
 	value, ok := p.conns[key]
 	if !ok {
-		value = &connValue{pool: p, endpoint: e}
+		value = &connValue{pool: p}
 		p.conns[key] = value
 	}
 	value.useCount++
@@ -74,14 +75,16 @@ func (v *connValue) existingChannel() *grpc.ClientConn {
 	return v.cc
 }
 
-func (v *connValue) inPool() bool {
-	v.pool.mu.Lock()
-	defer v.pool.mu.Unlock()
+func (c *Conn) inPool() bool {
+	p := c.value.pool
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
-	return v.pool.conns[v.endpoint.Key()] == v
+	return p.conns[c.endpoint.Key()] == c.value
 }
 
-func (v *connValue) getOrCreateChannel() (*grpc.ClientConn, error) {
+func (c *Conn) getOrCreateChannel() (*grpc.ClientConn, error) {
+	v := c.value
 	if cc := v.existingChannel(); cc != nil {
 		return cc, nil
 	}
@@ -92,15 +95,15 @@ func (v *connValue) getOrCreateChannel() (*grpc.ClientConn, error) {
 	if v.cc != nil {
 		return v.cc, nil
 	}
-	if !v.inPool() {
+	if !c.inPool() {
 		return nil, errPoolEntryReleased
 	}
 
-	cc, err := v.pool.newChannel(v.endpoint)
+	cc, err := v.pool.newChannel(c.endpoint)
 	if err != nil {
 		return nil, err
 	}
-	v.cc = cc
+	v.cc, v.endpoint = cc, c.endpoint
 
 	return cc, nil
 }
@@ -136,7 +139,7 @@ func channelTarget(address string) string {
 // closes the channel.
 func (p *Pool) Put(ctx context.Context, c *Conn) {
 	if c != nil && p.drop(c) {
-		_ = p.closeChannel(ctx, c.value.existingChannel(), c.endpoint)
+		_ = p.closeChannel(ctx, c.value)
 	}
 }
 
@@ -183,7 +186,7 @@ func (p *Pool) RemoveRef(ctx context.Context) (finalErr error) {
 
 	var issues []error
 	for _, value := range p.release() {
-		if err := p.closeChannel(ctx, value.existingChannel(), value.endpoint); err != nil && !xerrors.IsContextError(err) {
+		if err := p.closeChannel(ctx, value); err != nil && !xerrors.IsContextError(err) {
 			issues = append(issues, err)
 		}
 	}
@@ -214,7 +217,11 @@ func (p *Pool) release() map[endpoint.Key]*connValue {
 	return toClose
 }
 
-func (p *Pool) closeChannel(ctx context.Context, cc *grpc.ClientConn, e endpoint.Endpoint) (err error) {
+func (p *Pool) closeChannel(ctx context.Context, v *connValue) (err error) {
+	v.mu.RLock()
+	cc, e := v.cc, v.endpoint
+	v.mu.RUnlock()
+
 	if cc == nil {
 		return nil
 	}
