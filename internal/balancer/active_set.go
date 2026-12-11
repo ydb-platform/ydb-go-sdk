@@ -8,10 +8,12 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 )
 
+// Start with a pair so P2C has a choice. Use Spanner's scale-up threshold and let
+// gRPC's idle timeout close unused transports. See https://docs.cloud.google.com/spanner/docs/sessions#go
 const (
 	initialActiveTarget = 2
 	activeLoadPerConn   = 25
-	activeGrowthDelay   = time.Second
+	activeGrowthDelay   = time.Second // Give new endpoints time to take traffic from the burst.
 )
 
 type activeSelectionRank int
@@ -76,6 +78,8 @@ func (b *Balancer) maybeGrow(current *connectionsState, load int64) {
 		return
 	}
 	target := snapshot.activeTarget
+	// The two-endpoint floor helps small sets catch up with bursts. Spanner uses this step size as a cap.
+	// https://github.com/googleapis/google-cloud-go/blob/spanner/v1.96.1/spanner/dynamic_channel_pool.go#L649-L663
 	step := max(2, (3*target+9)/10)
 	target += min(step, limit-target)
 	active := b.selectActive(current, activeRanks(current), target)
