@@ -38,4 +38,19 @@ Each message counts once when the writer accepts it, even if it is resent after 
 
 Session errors use the labels and classification described above for listeners. A retry is counted when the backoff completes and the writer opens a replacement stream. Closing the writer during the backoff records nothing. A failure the writer produces locally, such as a request it cannot build, counts with the decision it causes.
 
-`metrics.WithTraces` checks the current topic writer detail mask for each writer event. Updating the mask takes effect for active writers. `trace.TopicWriterStreamEvents` enables the sending and written counters, and `trace.TopicWriterStreamLifeCycleEvents` enables session errors. Writers use the same registry selection, binding cache bound and `Add`/`Inc` contract as readers. Legacy registries receive `writer_name` and `error_type`. Custom registry methods must return promptly without panicking or calling driver or writer lifecycle methods such as `Close`.
+Writers also report four duration histograms through `Timer` vectors. Their names are built through `WithSystem`, and they carry `endpoint`, `database`, `topic` and `writer_name`. Processing and compression samples add `codec`, `outcome` and `error_type`.
+
+| Histogram | Additional labels | What it measures |
+| --- | --- | --- |
+| `ydb.topic.writer.buffer.wait.duration` | | Time a write waited for queue capacity before the writer accepted it |
+| `ydb.topic.writer.message.processing.duration` | `codec`, `outcome`, `error_type` | Time to prepare one message for a compressing codec |
+| `ydb.topic.writer.compression.duration` | `codec`, `outcome`, `error_type` | Time of one compressor run |
+| `ydb.topic.writer.message.ack.duration` | | Time from the first send of one message until the writer handles its acknowledgement |
+
+`buffer.wait.duration` records one sample for a write that waited for capacity and was then accepted: per `Write` call for a writer and per message for a multiwriter. A write that found room records nothing, and so do cancelled waits, writes rejected after the wait and writers configured to fail on a full queue.
+
+Processing starts when the message reserves queue capacity. With a fixed codec a writer finishes it when the message is accepted. With automatic codec selection, and in a multiwriter, it finishes when the SDK builds the first request that contains the message. A write rejected after it reserved capacity records `outcome=error` with `error_type=preparation_error`. Compression covers one compressor run over the messages of a write or a request, including the trial runs of automatic codec selection; sending bytes that are already compressed records nothing. A failed run records `outcome=error` with `error_type=encode_error`. Successful samples have `outcome=ok` and an empty `error_type`. `codec` is `gzip`, `lzop`, `zstd`, or `unknown` for other codecs. Messages with the RAW codec record neither processing nor compression samples.
+
+Acknowledgement timing starts at the first send of the message and is not reset by resends after a reconnect. A multiwriter finishes it when the logical writer confirms the acknowledgement, including a confirmation by a partition split. Messages acknowledged without having been sent by this writer record nothing.
+
+`metrics.WithTraces` checks the current topic writer detail mask for each writer event. Updating the mask takes effect for active writers. `trace.TopicWriterStreamEvents` enables the sending and written counters and the four histograms, and `trace.TopicWriterStreamLifeCycleEvents` enables session errors. Writers use the same registry selection, binding cache bound and `Add`/`Inc` contract as readers. Legacy registries receive `writer_name` and `error_type`. Custom registry methods must return promptly without panicking or calling driver or writer lifecycle methods such as `Close`.

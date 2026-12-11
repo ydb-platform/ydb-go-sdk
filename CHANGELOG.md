@@ -1,3 +1,4 @@
+* Added histograms for buffer waits, message processing, compression and acknowledgement durations in topic writers. See [METRICS.md](METRICS.md).
 * Added counters for accepted messages and bytes, acknowledged messages, and session errors in topic writers. See [METRICS.md](METRICS.md).
 
 ## v3.159.5
