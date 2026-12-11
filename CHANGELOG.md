@@ -1,3 +1,5 @@
+* Fixed unary Topic operations ignoring driver retry settings and Topic trace hooks ignoring the driver's panic callback.
+
 ## v3.159.2
 * Fixed excessive goroutine usage in large clusters by creating pooled gRPC channels on the first RPC to each endpoint. Channel configuration errors now surface on that RPC.
 
