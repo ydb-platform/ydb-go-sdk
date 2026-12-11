@@ -771,6 +771,23 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
+	if h1, h2 := lhs.OnReaderPartitionSessionsChanged, rhs.OnReaderPartitionSessionsChanged; h1 != nil || h2 != nil {
+		ret.OnReaderPartitionSessionsChanged = func(t trace.TopicReaderPartitionSessionsInfo) {
+			if options.panicCallback != nil {
+				defer func() {
+					if e := recover(); e != nil {
+						options.panicCallback(e)
+					}
+				}()
+			}
+			if h1 != nil {
+				h1(t)
+			}
+			if h2 != nil {
+				h2(t)
+			}
+		}
+	}
 	if h1, h2 := lhs.OnWriterReconnect, rhs.OnWriterReconnect; h1 != nil || h2 != nil {
 		ret.OnWriterReconnect = func(t trace.TopicWriterReconnectStartInfo) func(trace.TopicWriterReconnectConnectedInfo) func(trace.TopicWriterReconnectDoneInfo) {
 			if options.panicCallback != nil {
@@ -1717,6 +1734,13 @@ func onReaderSessionError(t *trace.Topic, t1 trace.TopicReaderSessionErrorInfo) 
 	}
 	fn(t1)
 }
+func onReaderPartitionSessionsChanged(t *trace.Topic, t1 trace.TopicReaderPartitionSessionsInfo) {
+	fn := t.OnReaderPartitionSessionsChanged
+	if fn == nil {
+		return
+	}
+	fn(t1)
+}
 func onWriterReconnect(t *trace.Topic, t1 trace.TopicWriterReconnectStartInfo) func(trace.TopicWriterReconnectConnectedInfo) func(trace.TopicWriterReconnectDoneInfo) {
 	fn := t.OnWriterReconnect
 	if fn == nil {
@@ -2340,6 +2364,14 @@ func TopicOnReaderSessionError(t *trace.Topic, reader trace.TopicReaderInfo, ret
 	p.Retry = retry
 	p.Error = e
 	onReaderSessionError(t, p)
+}
+// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+func TopicOnReaderPartitionSessionsChanged(t *trace.Topic, reader trace.TopicReaderInfo, topic string, delta int) {
+	var p trace.TopicReaderPartitionSessionsInfo
+	p.Reader = reader
+	p.Topic = topic
+	p.Delta = delta
+	onReaderPartitionSessionsChanged(t, p)
 }
 // Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 func TopicOnWriterReconnect(t *trace.Topic, c *context.Context, writerInstanceID string, topic string, producerID string, attempt int) func(connectionResult error) func(error) {
