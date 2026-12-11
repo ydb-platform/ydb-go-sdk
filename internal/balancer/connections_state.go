@@ -87,8 +87,8 @@ func (b *Balancer) makeConnectionsState(previous *connectionsState, connections 
 	if s.eligible > next.activeTarget {
 		ranks = discoveryRanks(previous)
 	}
-	next.active = b.selectActive(s, ranks, next.activeTarget)
-	s.Refresh(next)
+	candidates := b.selectCandidates(s, ranks, next.activeTarget)
+	s.Refresh(next, candidates)
 
 	return s
 }
@@ -137,9 +137,10 @@ func (s *connectionsState) Next() *balancerConn {
 	return connection
 }
 
-// Refresh publishes the best unbanned priority group, or the banned group
-// when all candidates are banned.
-func (s *connectionsState) Refresh(snapshot electionSnapshot) {
+// Refresh publishes the best unbanned priority group from the active set,
+// or the full candidate set when all candidates are banned.
+func (s *connectionsState) Refresh(snapshot electionSnapshot, candidates []*balancerConn) {
+	snapshot.active = candidates[:min(len(candidates), snapshot.activeTarget)]
 	snapshot.rpcCandidates = make([]*balancerConn, 0, len(snapshot.active))
 	minimumHealthyPriority := uint64(math.MaxUint64)
 	for _, connection := range snapshot.active {
@@ -157,7 +158,7 @@ func (s *connectionsState) Refresh(snapshot electionSnapshot) {
 		}
 	}
 	if len(snapshot.rpcCandidates) == 0 {
-		snapshot.rpcCandidates = snapshot.active
+		snapshot.rpcCandidates = candidates
 	}
 	s.snapshot.Store(&snapshot)
 }

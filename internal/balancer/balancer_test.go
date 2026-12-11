@@ -267,6 +267,81 @@ func TestBanReplacesActiveNode(t *testing.T) {
 	require.Same(t, first, b.connections().Next())
 }
 
+func TestRPCReachesRecoveredNodeBeforeDiscovery(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		cap        int
+		candidates int
+	}{
+		{name: "default", candidates: 4},
+		{name: "capped", cap: 3, candidates: 3},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := t.Context()
+			p := userBalancers.PreferLocations(userBalancers.RandomChoice(), "local")
+			if test.cap > 0 {
+				p = userBalancers.WithMaxConnections(p, test.cap)
+			}
+			const unavailableMessage = "node unavailable"
+			unavailable := status.Error(codes.Unavailable, unavailableMessage)
+			endpoints := []endpoint.Endpoint{
+				endpoint.New("node-1", endpoint.WithID(1), endpoint.WithLocation("local")),
+				endpoint.New("node-2", endpoint.WithID(2), endpoint.WithLocation("local")),
+				endpoint.New("node-3", endpoint.WithID(3), endpoint.WithLocation("local")),
+				endpoint.New("node-4", endpoint.WithID(4), endpoint.WithLocation("local")),
+				endpoint.New("node-5", endpoint.WithID(5), endpoint.WithLocation("remote")),
+			}
+			var called string
+			recovered := false
+			cfg := config.New(config.WithBalancer(p), config.WithGrpcOptions(
+				grpc.WithTransportCredentials(insecure.NewCredentials()),
+				grpc.WithUnaryInterceptor(func(_ context.Context, _ string, _, _ any, cc *grpc.ClientConn,
+					_ grpc.UnaryInvoker, _ ...grpc.CallOption,
+				) error {
+					called = cc.Target()
+					if recovered && called == endpoints[0].Address() {
+						return nil
+					}
+
+					return unavailable
+				}),
+			))
+			b := newTestBalancer(t, cfg)
+			b.shuffle = noShuffle
+			require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
+			b.connections().intN = func(int) int { return 0 }
+			require.Equal(t, []uint32{1, 2}, activeNodeIDs(b))
+
+			for i, e := range endpoints[:4] {
+				require.ErrorContains(t, b.Invoke(ctx, "/test/Method", nil, nil), unavailableMessage)
+				require.Equal(t, e.Address(), called)
+				if i == 0 {
+					require.Equal(t, []uint32{2, 3}, activeNodeIDs(b))
+				}
+			}
+
+			recovered = true
+			var err error
+			for i := range test.candidates {
+				b.connections().intN = func(n int) int { return min(i, n-1) }
+				err = b.Invoke(ctx, "/test/Method", nil, nil)
+				if err == nil {
+					break
+				}
+			}
+			require.NoError(t, err, "ordinary RPC must reach the recovered node before discovery")
+			require.Equal(t, endpoints[0].Address(), called)
+			snapshot := b.connections().snapshot.Load()
+			require.Equal(t, 2, snapshot.activeTarget)
+			require.Len(t, snapshot.active, 2)
+			require.Len(t, snapshot.rpcCandidates, test.candidates)
+			for _, candidate := range snapshot.rpcCandidates {
+				require.NotEqualValues(t, 5, candidate.NodeID())
+			}
+		})
+	}
+}
+
 func TestDiscoveryRestoresPreferredActiveNode(t *testing.T) {
 	for _, refresh := range []struct {
 		name string

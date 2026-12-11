@@ -337,7 +337,8 @@ func TestConnectionsStatePessimizationPromotesNextPriority(t *testing.T) {
 	require.Same(t, local, selected)
 
 	local.banned.Store(true)
-	s.Refresh(*s.snapshot.Load())
+	snapshot := *s.snapshot.Load()
+	s.Refresh(snapshot, snapshot.active)
 	selected = s.Next()
 
 	require.Same(t, remote, selected)
@@ -371,12 +372,14 @@ func TestConnectionsStatePessimizeAndLastResort(t *testing.T) {
 	s.intN = func(int) int { return 0 }
 
 	first.banned.Store(true)
-	s.Refresh(*s.snapshot.Load())
+	snapshot := *s.snapshot.Load()
+	s.Refresh(snapshot, snapshot.active)
 	selected := s.Next()
 	require.Same(t, second, selected)
 
 	second.banned.Store(true)
-	s.Refresh(*s.snapshot.Load())
+	snapshot = *s.snapshot.Load()
+	s.Refresh(snapshot, snapshot.active)
 	selected = s.Next()
 	require.Same(t, first, selected)
 	first.InFlight.Store(1)
@@ -393,7 +396,8 @@ func TestConnectionsStateRefreshRestoresUnbannedConnection(t *testing.T) {
 	require.Same(t, fallback, selected)
 
 	preferred.banned.Store(false)
-	s.Refresh(*s.snapshot.Load())
+	snapshot := *s.snapshot.Load()
+	s.Refresh(snapshot, snapshot.active)
 	selected = s.Next()
 	require.Same(t, preferred, selected)
 }
@@ -411,7 +415,8 @@ func TestConnectionsStateUsesOneWrapperForDuplicateKeys(t *testing.T) {
 	require.Same(t, preferred, s.Next())
 
 	preferred.banned.Store(true)
-	s.Refresh(*s.snapshot.Load())
+	snapshot := *s.snapshot.Load()
+	s.Refresh(snapshot, snapshot.active)
 	require.Same(t, fallback, s.Next())
 }
 
@@ -436,7 +441,8 @@ func TestConnectionsStateBannedPriorityDoesNotCollideWithHealthyMaxPriority(t *t
 	require.Same(t, healthy, selected)
 
 	healthy.banned.Store(true)
-	s.Refresh(*s.snapshot.Load())
+	snapshot := *s.snapshot.Load()
+	s.Refresh(snapshot, snapshot.active)
 	selected = s.Next()
 	require.True(t, selected == healthy || selected == banned)
 }
