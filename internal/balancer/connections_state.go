@@ -10,11 +10,19 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 )
 
+type endpointBan struct {
+	reasons atomic.Uint32
+}
+
+func (b *endpointBan) Load() bool {
+	return b.reasons.Load() != 0
+}
+
 type balancerConn struct {
 	*conn.Conn
 
 	priority policy.EndpointPriority
-	banned   atomic.Uint32
+	banned   endpointBan
 	// The first wrapper identifies uninterrupted membership in this balancer.
 	// Another driver can keep the channel alive after this balancer drops the node.
 	first *conn.Conn
@@ -27,10 +35,6 @@ func newBalancerConn(cc *conn.Conn, priority policy.EndpointPriority, previous *
 	}
 
 	return &balancerConn{Conn: cc, priority: priority, first: first}
-}
-
-func (c *balancerConn) isBanned() bool {
-	return c.banned.Load() != 0
 }
 
 type connectionsState struct {
@@ -125,7 +129,7 @@ func (s *connectionsState) Refresh(active []*balancerConn) {
 	}
 	minimumHealthyPriority := uint64(math.MaxUint64)
 	for _, connection := range active {
-		if connection.isBanned() {
+		if connection.banned.Load() {
 			continue
 		}
 

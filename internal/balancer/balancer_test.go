@@ -506,7 +506,7 @@ func TestMaxConnectionsWithNodeIDSoftLimit(t *testing.T) {
 	selected, err := b.nextConn(strictPin)
 	require.ErrorIs(t, err, ErrNoEndpoints)
 	require.Nil(t, selected)
-	require.True(t, pinned.isBanned())
+	require.True(t, pinned.banned.Load())
 
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
 	selected, err = b.nextConn(strictPin)
@@ -1119,7 +1119,7 @@ func TestSingleConnectionPolicyDoesNotBanItsOnlyConnection(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Same(t, connection, selected)
-	require.False(t, connection.isBanned())
+	require.False(t, connection.banned.Load())
 }
 
 func newRPCBalancer(t *testing.T, opts ...grpc.DialOption) *Balancer {
@@ -1170,7 +1170,7 @@ func TestPessimizationOnOverloaded(t *testing.T) {
 					require.True(t, xerrors.IsOperationError(err, tt.status))
 				}
 				cc := b.connections().connByNodeID[id]
-				require.Equal(t, tt.banned, cc.isBanned())
+				require.Equal(t, tt.banned, cc.banned.Load())
 				require.Zero(t, cc.InFlight.Load())
 				selected, err := b.nextConn(t.Context())
 				require.NoError(t, err)
@@ -1178,7 +1178,7 @@ func TestPessimizationOnOverloaded(t *testing.T) {
 					require.EqualValues(t, 2, selected.NodeID())
 				}
 				if tt.banned && id == 2 {
-					require.True(t, selected.isBanned())
+					require.True(t, selected.banned.Load())
 				}
 			}
 		})
@@ -1212,7 +1212,7 @@ func TestBanCallbackSurvivesSuccessfulRPC(t *testing.T) {
 		return nil
 	}))
 	require.NoError(t, b.Invoke(endpoint.WithNodeID(t.Context(), 1), "/test", nil, nil))
-	require.True(t, b.connections().connByNodeID[1].isBanned())
+	require.True(t, b.connections().connByNodeID[1].banned.Load())
 	selected, err := b.nextConn(t.Context())
 	require.NoError(t, err)
 	require.EqualValues(t, 2, selected.NodeID())
@@ -1240,7 +1240,7 @@ func TestStreamErrorsBanConnection(t *testing.T) {
 				err = stream.RecvMsg(nil)
 			}
 			require.ErrorIs(t, err, overloaded)
-			require.True(t, b.connections().connByNodeID[1].isBanned())
+			require.True(t, b.connections().connByNodeID[1].banned.Load())
 			selected, err := b.nextConn(t.Context())
 			require.NoError(t, err)
 			require.EqualValues(t, 2, selected.NodeID())
@@ -1791,7 +1791,7 @@ func benchmarkNextConn(b *testing.B, nodeCount, bannedCount int, balancerOption 
 	})
 	connections := balancer.connections().All()
 	for i := range min(bannedCount, len(connections)) {
-		connections[i].banned.Store(banFailure)
+		connections[i].banned.reasons.Store(banFailure)
 	}
 	current := balancer.connections()
 	balancer.refreshActiveSet(current)

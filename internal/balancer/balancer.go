@@ -260,7 +260,7 @@ func (b *Balancer) applyDiscoveredEndpoints(
 	b.releaseConnections(ctx, previous.All())
 	if tr.OnConnAllow != nil {
 		for key, cc := range next.connByKey {
-			if old := previous.byKey(key); old != nil && old.isBanned() {
+			if old := previous.byKey(key); old != nil && old.banned.Load() {
 				b.traceAllow(ctx, cc)
 			}
 		}
@@ -298,8 +298,8 @@ func (b *Balancer) clearBans(ctx context.Context) {
 	b.mu.Lock()
 	current := b.connections()
 	for _, cc := range current.All() {
-		if cc.isBanned() {
-			cc.banned.Store(0)
+		if cc.banned.Load() {
+			cc.banned.reasons.Store(0)
 			allowed = append(allowed, cc)
 		}
 	}
@@ -562,7 +562,7 @@ func (b *Balancer) selectConnection(ctx context.Context) (*balancerConn, error) 
 	if nodeID, ok := endpoint.ContextNodeID(ctx); ok {
 		strict := !endpoint.ContextFallback(ctx)
 		if connection := state.connByNodeID[nodeID]; connection != nil {
-			reason := connection.banned.Load()
+			reason := connection.banned.reasons.Load()
 			if reason == 0 || reason == banOverload && strict {
 				return connection, nil
 			}
@@ -606,7 +606,7 @@ func (b *Balancer) markBanned(connection *balancerConn, reason uint32) bool {
 	current := b.connections()
 	candidate := current.byKey(connection.Endpoint().Key())
 	// Keep every cause until discovery clears the ban. A late overload must not undo a failure.
-	if candidate == nil || candidate.first != connection.first || candidate.banned.Or(reason) != 0 {
+	if candidate == nil || candidate.first != connection.first || candidate.banned.reasons.Or(reason) != 0 {
 		return false
 	}
 	if candidate.priority.Excluded ||
