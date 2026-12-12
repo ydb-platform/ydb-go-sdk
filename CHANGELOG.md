@@ -1,3 +1,4 @@
+## v3.159.5
 * Added counters for received and delivered messages and received bytes in topic readers and listeners, plus session errors in listeners. See [METRICS.md](METRICS.md).
 
 ## v3.159.4
