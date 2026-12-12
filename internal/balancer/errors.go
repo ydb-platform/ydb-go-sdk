@@ -19,27 +19,37 @@ var sessionCreateBanOperationCodes = []Ydb.StatusIds_StatusCode{
 	Ydb.StatusIds_UNAVAILABLE,
 }
 
-var badCodes = []grpcCodes.Code{
-	grpcCodes.Unknown,
-	grpcCodes.InvalidArgument,
-	grpcCodes.DeadlineExceeded,
-	grpcCodes.NotFound,
-	grpcCodes.AlreadyExists,
-	grpcCodes.PermissionDenied,
-	grpcCodes.FailedPrecondition,
-	grpcCodes.Aborted,
-	grpcCodes.Unimplemented,
-	grpcCodes.Internal,
-	grpcCodes.Unavailable,
-	grpcCodes.DataLoss,
-	grpcCodes.Unauthenticated,
-}
-
-type banReason uint32
+var (
+	allCodes = map[grpcCodes.Code]struct{}{
+		grpcCodes.OK:                 {},
+		grpcCodes.Canceled:           {},
+		grpcCodes.Unknown:            {},
+		grpcCodes.InvalidArgument:    {},
+		grpcCodes.DeadlineExceeded:   {},
+		grpcCodes.NotFound:           {},
+		grpcCodes.AlreadyExists:      {},
+		grpcCodes.PermissionDenied:   {},
+		grpcCodes.ResourceExhausted:  {},
+		grpcCodes.FailedPrecondition: {},
+		grpcCodes.Aborted:            {},
+		grpcCodes.OutOfRange:         {},
+		grpcCodes.Unimplemented:      {},
+		grpcCodes.Internal:           {},
+		grpcCodes.Unavailable:        {},
+		grpcCodes.DataLoss:           {},
+		grpcCodes.Unauthenticated:    {},
+	}
+	goodCodes = []grpcCodes.Code{
+		grpcCodes.ResourceExhausted,
+		grpcCodes.OutOfRange,
+		grpcCodes.OK,
+		grpcCodes.Canceled,
+	}
+	badCodes = xslices.Subtract(xslices.Keys(allCodes), goodCodes)
+)
 
 const (
-	banNone banReason = iota
-	banOverload
+	banOverload uint32 = 1 << iota
 	banFailure
 )
 
@@ -75,18 +85,21 @@ func BanOnSessionCreate(ctx context.Context) context.Context {
 	return BanOnContextDeadlineExceeded(ctx)
 }
 
-func classifyBan(ctx context.Context, err error, ignoreCodes ...grpcCodes.Code) banReason {
+func IsBadConn(ctx context.Context, err error, ignoreCodes ...grpcCodes.Code) bool {
+	return classifyBan(ctx, err, ignoreCodes...) != 0
+}
+
+func classifyBan(ctx context.Context, err error, ignoreCodes ...grpcCodes.Code) uint32 {
 	if transport := xerrors.TransportError(err); transport != nil {
 		code := grpcCodes.Code(transport.Code())
 		if !slices.Contains(ignoreCodes, code) {
 			switch {
-			case code == grpcCodes.ResourceExhausted && transport.Type() == xerrors.TypeRetryable:
-				// A metadata size rejection can be retryable even on the same healthy endpoint.
-				if !strings.Contains(grpcStatus.Convert(transport).Message(), "received metadata size exceeds ") {
-					return banOverload
-				}
 			case slices.Contains(badCodes, code):
 				return banFailure
+			// A metadata size rejection can be retryable on the same healthy endpoint.
+			case code == grpcCodes.ResourceExhausted && transport.Type() == xerrors.TypeRetryable &&
+				!strings.Contains(grpcStatus.Convert(transport).Message(), "received metadata size exceeds "):
+				return banOverload
 			}
 		}
 	}
@@ -102,5 +115,5 @@ func classifyBan(ctx context.Context, err error, ignoreCodes ...grpcCodes.Code) 
 		return banFailure
 	}
 
-	return banNone
+	return 0
 }
