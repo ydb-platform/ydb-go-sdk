@@ -13,8 +13,8 @@ import (
 type balancerConn struct {
 	*conn.Conn
 
-	priority policy.EndpointPriority
-	banned   atomic.Bool
+	priority  policy.EndpointPriority
+	banReason atomic.Uint32
 	// The first wrapper identifies uninterrupted membership in this balancer.
 	// Another driver can keep the channel alive after this balancer drops the node.
 	first *conn.Conn
@@ -27,6 +27,10 @@ func newBalancerConn(cc *conn.Conn, priority policy.EndpointPriority, previous *
 	}
 
 	return &balancerConn{Conn: cc, priority: priority, first: first}
+}
+
+func (c *balancerConn) isBanned() bool {
+	return banReason(c.banReason.Load()) != banNone
 }
 
 type connectionsState struct {
@@ -121,7 +125,7 @@ func (s *connectionsState) Refresh(active []*balancerConn) {
 	}
 	minimumHealthyPriority := uint64(math.MaxUint64)
 	for _, connection := range active {
-		if connection.banned.Load() {
+		if connection.isBanned() {
 			continue
 		}
 

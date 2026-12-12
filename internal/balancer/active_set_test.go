@@ -36,7 +36,7 @@ func TestSelectActiveEndpointsUnlimited(t *testing.T) {
 	require.Same(t, all[2], active[1])
 	require.Same(t, all[0], current.Next())
 
-	require.True(t, b.markBanned(all[0]))
+	require.True(t, b.markBanned(all[0], banFailure))
 	require.Same(t, all[2], current.Next())
 	require.Same(t, &active[0], &current.snapshot.Load().active[0])
 
