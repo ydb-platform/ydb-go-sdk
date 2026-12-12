@@ -85,6 +85,7 @@ func TestStreamListenerClosesSessionRejectedDuringShutdown(t *testing.T) {
 	listener := &streamListener{
 		cfg:     &cfg,
 		handler: NewMockEventHandler(gomock.NewController(t)),
+		tracer:  cfg.Tracer,
 	}
 	listener.initVars(&atomic.Int64{})
 	listener.closing.Store(true)

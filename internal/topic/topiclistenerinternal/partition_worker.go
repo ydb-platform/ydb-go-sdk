@@ -84,6 +84,7 @@ type PartitionWorker struct {
 	tracer     *trace.Topic
 	listenerID string
 	reader     trace.TopicReaderInfo
+	balance    *topicreadercommon.ReaderBalance
 
 	messageQueue *xsync.UnboundedChan[unifiedMessage]
 	bgWorker     *background.Worker
@@ -150,6 +151,8 @@ func (w *PartitionWorker) AddUnifiedMessage(msg unifiedMessage) {
 	if msg.BatchMessage != nil {
 		// Snapshot before the queue can merge or hand the batch to the handler.
 		topic, count = topicreadercommon.BatchMetricSnapshot(msg.BatchMessage.Batch, w.tracer.OnReaderReceivedMessages != nil)
+		// Reserve before the batch is queued, so its release cannot come first.
+		w.changeBufferedMessages(len(msg.BatchMessage.Batch.Messages))
 	}
 	// Merge adjacent batches from the same server message without reordering control messages.
 	accepted := w.messageQueue.SendWithMerge(msg, func(last, next unifiedMessage) (unifiedMessage, bool) {
@@ -408,6 +411,7 @@ func (w *PartitionWorker) processBatchMessage(ctx context.Context, msg *batchMes
 	// Credit is tied to read/processing, not commit (protocol separates these; same as reader).
 	batchSize := batchReadBufferSize(msg.Batch)
 	defer w.readBufferReleaser.ReadBufferRelease(batchSize)
+	w.changeBufferedMessages(-len(msg.Batch.Messages))
 
 	// Check for errors in the metadata
 	if err := w.validateBatchMetadata(msg); err != nil {
@@ -445,6 +449,13 @@ func (w *PartitionWorker) freeBatchCredit(msg unifiedMessage) {
 	// StartPartition / StopPartition do not consume read-ahead data bytes.
 	if msg.BatchMessage != nil {
 		w.readBufferReleaser.ReadBufferRelease(batchReadBufferSize(msg.BatchMessage.Batch))
+		w.changeBufferedMessages(-len(msg.BatchMessage.Batch.Messages))
+	}
+}
+
+func (w *PartitionWorker) changeBufferedMessages(delta int) {
+	if w.tracer.OnReaderBalanceChanged != nil {
+		w.balance.Change(w.tracer, trace.TopicReaderBalanceInfo{Reader: w.reader, BufferedMessages: int64(delta)})
 	}
 }
 

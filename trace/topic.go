@@ -120,6 +120,14 @@ type (
 		// OnReaderSessionError reports a listener session failure that leads to a retry or stop.
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnReaderSessionError func(TopicReaderSessionErrorInfo)
+		// OnReaderCommitQueued reports the messages of a commit range the committer accepted.
+		//
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnReaderCommitQueued func(TopicReaderMessagesInfo)
+		// OnReaderBalanceChanged reports changes of the local buffer and the read credit of a stream.
+		//
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnReaderBalanceChanged func(TopicReaderBalanceInfo)
 
 		// TopicWriterStreamLifeCycleEvents
 
@@ -285,6 +293,9 @@ type (
 		PartitionID        int64
 		PartitionSessionID int64
 		CommittedOffset    int64
+		Reader             TopicReaderInfo
+		// MessagesCount is the size of the queued commit ranges this acknowledgement completed.
+		MessagesCount int64
 	}
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
@@ -354,6 +365,16 @@ type (
 		Reader TopicReaderInfo
 		Retry  bool
 		Error  error
+	}
+
+	// TopicReaderBalanceInfo carries signed changes of the messages held in the local buffer and of the bytes
+	// requested from the server but not received yet. Closing a stream reports the negated remaining balance.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicReaderBalanceInfo struct {
+		Reader           TopicReaderInfo
+		BufferedMessages int64
+		CreditBytes      int64
 	}
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
