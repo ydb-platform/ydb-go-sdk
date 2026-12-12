@@ -79,7 +79,7 @@ func TestConnectionsStatePinUsesDiscoveryOrder(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, b.Key(), selected.Endpoint().Key())
 
-	require.True(t, balancer.markBanned(selected))
+	require.True(t, balancer.markBanned(selected, banFailure))
 	_, err = balancer.nextConn(pin)
 	require.ErrorIs(t, err, ErrNoEndpoints)
 	active, err := balancer.nextConn(ctx)

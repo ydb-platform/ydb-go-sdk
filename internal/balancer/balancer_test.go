@@ -722,7 +722,7 @@ func TestBalancer_Close(t *testing.T) {
 		require.NoError(t, b.Close(ctx))
 
 		require.Equal(t, state.Destroyed, cc.State())
-		require.False(t, b.markBanned(cc), "ignore a late RPC failure after Close")
+		require.False(t, b.markBanned(cc, banFailure), "ignore a late RPC failure after Close")
 		err := b.Invoke(ctx, "/test.Service/Method", nil, nil)
 		require.Error(t, err)
 		require.True(t, errors.Is(err, errBalancerClosed))

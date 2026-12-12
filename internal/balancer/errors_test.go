@@ -4,13 +4,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
+	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
 	grpcCodes "google.golang.org/grpc/codes"
 	grpcStatus "google.golang.org/grpc/status"
 
+	userBalancers "github.com/ydb-platform/ydb-go-sdk/v3/balancers"
+	"github.com/ydb-platform/ydb-go-sdk/v3/config"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/mock"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 )
@@ -33,7 +40,7 @@ func TestIsBadConn(t *testing.T) {
 		},
 		{
 			err:     xerrors.Transport(grpcStatus.Error(grpcCodes.ResourceExhausted, "")),
-			badConn: false,
+			badConn: true,
 		},
 		{
 			err:     xerrors.Transport(grpcStatus.Error(grpcCodes.Unavailable, "")),
@@ -113,6 +120,106 @@ func TestIsBadConn(t *testing.T) {
 			require.Equal(t, tt.badConn, IsBadConn(ctx, xerrors.Retryable(tt.err), tt.goodConnCodes...))
 		})
 	}
+}
+
+func TestResourceExhaustedEndpointSelection(t *testing.T) {
+	for _, tt := range []struct {
+		message     string
+		errType     xerrors.Type
+		ignoreCodes []grpcCodes.Code
+		nextNode    uint32
+	}{
+		{"node overloaded", xerrors.TypeRetryable, nil, 2},
+		{"node overloaded", xerrors.TypeRetryable, []grpcCodes.Code{grpcCodes.ResourceExhausted}, 1},
+		{"trying to send message larger than max (200 vs. 100)", xerrors.TypeNonRetryable, nil, 1},
+		{"received message larger than max (200 vs. 100)", xerrors.TypeNonRetryable, nil, 1},
+		{"grpc: message after decompression larger than max (200 vs. 100)", xerrors.TypeNonRetryable, nil, 1},
+		{"grpc: received message after decompression larger than max 100", xerrors.TypeNonRetryable, nil, 1},
+		{"grpc: message too large (4294967296 bytes)", xerrors.TypeNonRetryable, nil, 1},
+		{"SERVER: Received message larger than max (200 vs. 100)", xerrors.TypeNonRetryable, nil, 1},
+		{"SERVER: Sent message larger than max (200 vs. 100)", xerrors.TypeNonRetryable, nil, 1},
+		{"received metadata size exceeds soft limit (9800 vs. 8192); x-test:9500B", xerrors.TypeRetryable, nil, 1},
+		{"received metadata size exceeds hard limit (20000 vs. 16384)", xerrors.TypeRetryable, nil, 1},
+		{"received metadata size exceeds hard limit (key length 20000 vs. 16384)", xerrors.TypeRetryable, nil, 1},
+		{"received metadata size exceeds hard limit (value length 20000 vs. 16384)", xerrors.TypeRetryable, nil, 1},
+	} {
+		t.Run(fmt.Sprintf("%s (ignore %v)", tt.message, tt.ignoreCodes), func(t *testing.T) {
+			ctx := t.Context()
+			var target string
+			rpcErr := grpcStatus.Error(grpcCodes.ResourceExhausted, tt.message)
+			require.Equal(t, tt.nextNode == 2, IsBadConn(ctx, rpcErr, tt.ignoreCodes...))
+
+			b := newTestBalancer(t, config.New(
+				config.WithBalancer(userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 1)),
+				config.ExcludeGRPCCodesForPessimization(tt.ignoreCodes...),
+				config.WithGrpcOptions(grpc.WithUnaryInterceptor(func(
+					_ context.Context, _ string, _, _ any, cc *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption,
+				) error {
+					target = cc.Target()
+
+					return rpcErr
+				})),
+			))
+			b.shuffle = noShuffle
+			require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{
+				endpoint.New("node1:2135", endpoint.WithID(1)),
+				endpoint.New("node2:2135", endpoint.WithID(2)),
+			}, ""))
+
+			err := b.Invoke(ctx, "/test", nil, nil)
+			require.True(t, xerrors.IsTransportError(err, grpcCodes.ResourceExhausted), "%v", err)
+			require.Equal(t, tt.errType, xerrors.TransportError(err).Type())
+			require.True(t, strings.HasSuffix(target, "node1:2135"), target)
+
+			rpcErr = nil
+			require.NoError(t, b.Invoke(ctx, "/test", nil, nil))
+			require.True(t, strings.HasSuffix(target, fmt.Sprintf("node%d:2135", tt.nextNode)), target)
+		})
+	}
+}
+
+func TestStrictNodeIDStreamCanRetryOverloadedOwner(t *testing.T) {
+	ctx := t.Context()
+	required := endpoint.WithNodeID(ctx, 1, endpoint.WithFallback(false))
+	controller := gomock.NewController(t)
+	var inner *mock.MockClientStream
+	b := newRPCBalancer(t, grpc.WithStreamInterceptor(func(
+		_ context.Context, _ *grpc.StreamDesc, cc *grpc.ClientConn, _ string, _ grpc.Streamer, _ ...grpc.CallOption,
+	) (grpc.ClientStream, error) {
+		require.True(t, strings.HasSuffix(cc.Target(), "node1:2135"), "selected %s", cc.Target())
+		inner = mock.NewMockClientStream(controller)
+
+		return inner, nil
+	}))
+	desc := &grpc.StreamDesc{ServerStreams: true}
+	openStream := func(code grpcCodes.Code) grpc.ClientStream {
+		t.Helper()
+		stream, err := b.NewStream(required, desc, "/test")
+		require.NoError(t, err)
+		inner.EXPECT().RecvMsg(nil).Return(grpcStatus.Error(code, "test"))
+		inner.EXPECT().Trailer().Return(nil)
+
+		return stream
+	}
+
+	failed := openStream(grpcCodes.ResourceExhausted)
+	late := openStream(grpcCodes.ResourceExhausted)
+	require.True(t, xerrors.IsTransportError(failed.RecvMsg(nil), grpcCodes.ResourceExhausted))
+
+	for _, pickCtx := range []context.Context{ctx, endpoint.WithNodeID(ctx, 1)} {
+		selected, err := b.nextConn(pickCtx)
+		require.NoError(t, err)
+		require.EqualValues(t, 2, selected.NodeID())
+	}
+
+	retried := openStream(grpcCodes.Unavailable)
+	require.True(t, xerrors.IsTransportError(retried.RecvMsg(nil), grpcCodes.Unavailable))
+	_, err := b.NewStream(required, desc, "/test")
+	require.ErrorIs(t, err, ErrNoEndpoints)
+
+	require.True(t, xerrors.IsTransportError(late.RecvMsg(nil), grpcCodes.ResourceExhausted))
+	_, err = b.NewStream(required, desc, "/test")
+	require.ErrorIs(t, err, ErrNoEndpoints)
 }
 
 func TestBanOnOperationError(t *testing.T) {
