@@ -179,6 +179,57 @@ func TestAdaptiveConnectionsGrowDuringDiscoveryPoll(t *testing.T) {
 	d.waitCanceled(poll)
 }
 
+func TestAdaptiveConnectionsShrinkOnDiscovery(t *testing.T) {
+	deadlines, opt := discoveryDeadlines()
+	d := newDiscoveryTestWithNodes(t, time.Minute, "A", []uint32{1, 2, 3, 4}, opt)
+	b := d.balancer
+	b.now = d.clock.Now
+	poll := d.next("A")
+	var held []*balancerConn
+	setLoad := func(n int) {
+		t.Helper()
+		for len(held) < n {
+			cc, err := b.acquireConn(t.Context())
+			require.NoError(t, err)
+			held = append(held, cc)
+		}
+		for _, cc := range held[n:] {
+			b.releaseConn(cc)
+		}
+		held = held[:n]
+	}
+	defer setLoad(0)
+	setLoad(60)
+	require.Len(t, activeNodeIDs(b), 4)
+	setLoad(59)
+
+	d.expire(poll, deadlines, time.Minute)
+	poll = d.next("A")
+	require.Len(t, activeNodeIDs(b), 4, "a peak of 15 RPCs per endpoint keeps the set")
+	d.clock.Advance(10 * time.Second)
+	poll.reply <- discoveryReply{hash: "B", node: 1}
+	poll = d.next("B")
+	require.Len(t, activeNodeIDs(b), 4, "a quick topology update must not shrink the set")
+
+	d.expire(poll, deadlines, time.Minute)
+	poll = d.next("B")
+	require.Len(t, activeNodeIDs(b), 3)
+	d.expire(poll, deadlines, time.Minute)
+	poll = d.next("B")
+	require.Len(t, activeNodeIDs(b), 3, "long-running RPCs still count after shrinking")
+	setLoad(0)
+	d.expire(poll, deadlines, time.Minute)
+	poll = d.next("B")
+	require.Len(t, activeNodeIDs(b), 3, "the previous sample was busy")
+	d.clock.Advance(time.Minute)
+	poll.reply <- discoveryReply{hash: "C", node: 1}
+	poll = d.next("C")
+	require.Len(t, activeNodeIDs(b), 2)
+	d.expire(poll, deadlines, time.Minute)
+	d.next("C")
+	require.Len(t, activeNodeIDs(b), 2)
+}
+
 func TestDiscoveryRateLimitsFastPolls(t *testing.T) {
 	const interval = 10 * time.Second
 	d := newDiscoveryTest(t, interval, "A")

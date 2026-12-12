@@ -143,6 +143,15 @@ func (e *operationError) Error() string {
 	return b.String()
 }
 
+func UnavailableNodeID(err error) uint32 {
+	var op *operationError
+	if errors.As(err, &op) && op.code == Ydb.StatusIds_UNAVAILABLE {
+		return op.nodeID
+	}
+
+	return 0
+}
+
 // IsOperationError reports whether err is operationError with given errType codes.
 func IsOperationError(err error, codes ...Ydb.StatusIds_StatusCode) bool {
 	var op *operationError

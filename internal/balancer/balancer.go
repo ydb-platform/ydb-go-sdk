@@ -82,9 +82,11 @@ type Balancer struct {
 	shuffle          func(int, func(int, int))
 	now              func() time.Time
 	inFlight         atomic.Int64 // RPCs reserved by this balancer, including streams.
+	busy             atomic.Bool  // Load reached the scale-down threshold between discovery samples.
 
 	// mu serializes snapshot publication, ban updates and shutdown.
-	mu sync.Mutex
+	mu         sync.Mutex
+	nextShrink time.Time
 }
 
 func (b *Balancer) clusterDiscovery(ctx context.Context, cfg *discoveryConfig.Config) error {
@@ -542,12 +544,12 @@ func (b *Balancer) acquireConn(ctx context.Context) (c *balancerConn, err error)
 	}()
 
 	current := b.connections()
-	c, err = current.selectConnection(ctx)
+	c, err = current.selectConnection(ctx, b.policy.MaxConnections())
 	if err != nil {
 		return nil, err
 	}
 	c.InFlight.Add(1)
-	if load := b.inFlight.Add(1); load >= initialActiveTarget*activeLoadPerConn {
+	if load := b.inFlight.Add(1); load >= initialActiveTarget*activeShrinkLoad {
 		b.maybeGrow(current, load)
 	}
 
@@ -559,7 +561,7 @@ func (b *Balancer) releaseConn(c *balancerConn) {
 	b.inFlight.Add(-1)
 }
 
-func (s *connectionsState) selectConnection(ctx context.Context) (*balancerConn, error) {
+func (s *connectionsState) selectConnection(ctx context.Context, limit int) (*balancerConn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, xerrors.WithStackTrace(err)
 	}
@@ -580,6 +582,9 @@ func (s *connectionsState) selectConnection(ctx context.Context) (*balancerConn,
 	c := s.Next()
 	if c == nil {
 		return nil, xerrors.WithStackTrace(ErrNoEndpoints)
+	}
+	if unavailable := xcontext.UnavailableNodes(ctx); slices.Contains(unavailable, c.priority.Key.NodeID) {
+		c = s.retryCandidate(c, unavailable, limit)
 	}
 
 	return c, nil

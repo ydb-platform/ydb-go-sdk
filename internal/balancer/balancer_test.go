@@ -38,6 +38,7 @@ import (
 
 	userBalancers "github.com/ydb-platform/ydb-go-sdk/v3/balancers"
 	"github.com/ydb-platform/ydb-go-sdk/v3/config"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/backoff"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer/policy"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/state"
@@ -46,6 +47,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/mock"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
+	"github.com/ydb-platform/ydb-go-sdk/v3/retry"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
@@ -373,6 +375,64 @@ func TestRPCReachesRecoveredNodeBeforeDiscovery(t *testing.T) {
 				attempted = append(attempted, called)
 			}
 			require.ElementsMatch(t, []string{"node-1", "node-2", "node-3", "node-4"}, attempted)
+		})
+	}
+}
+
+func TestRetryAfterUnavailable(t *testing.T) {
+	random := userBalancers.RandomChoice()
+	for _, tt := range []struct {
+		name   string
+		policy policy.Policy
+		pin    uint32
+		want   []string
+	}{
+		{name: "default", policy: random, want: []string{"a", "b", "c"}},
+		{name: "room under cap", policy: userBalancers.WithMaxConnections(random, 3), want: []string{"a", "b", "c"}},
+		{name: "at cap", policy: userBalancers.WithMaxConnections(random, 2), want: []string{"a", "b", "a"}},
+		{name: "pinned", policy: random, pin: 2, want: []string{"b", "b", "b"}},
+		{name: "strict", policy: userBalancers.PreferLocations(random, "local"), want: []string{"a", "b", "a"}},
+		{name: "priority", policy: userBalancers.PreferLocationsWithFallback(random, "local"), want: []string{"a", "b", "a"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			if tt.pin != 0 {
+				ctx = endpoint.WithNodeID(ctx, tt.pin, endpoint.WithFallback(false))
+			}
+			var called []string
+			cfg := config.New(config.WithBalancer(tt.policy), config.WithGrpcOptions(
+				grpc.WithTransportCredentials(insecure.NewCredentials()),
+				grpc.WithUnaryInterceptor(func(_ context.Context, _ string, _, reply any, cc *grpc.ClientConn,
+					_ grpc.UnaryInvoker, _ ...grpc.CallOption,
+				) error {
+					called = append(called, cc.Target())
+					op := &Ydb_Operations.Operation{Ready: true, Status: Ydb.StatusIds_UNAVAILABLE}
+					if len(called) == 3 {
+						op.Status = Ydb.StatusIds_SUCCESS
+					}
+					reply.(*Ydb_Discovery.WhoAmIResponse).Operation = op
+
+					return nil
+				}),
+			))
+			b := newTestBalancer(t, cfg)
+			b.shuffle = noShuffle
+			endpoints := activeSetEndpoints(1, 2, 3)
+			for i := range 2 {
+				endpoints[i] = endpoints[i].Copy(endpoint.WithLocation("local"))
+			}
+			require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
+			b.connections().intN = func(int) int { return 0 }
+
+			err := retry.Retry(ctx, func(ctx context.Context) error {
+				return b.Invoke(ctx, "/test/Method", nil, &Ydb_Discovery.WhoAmIResponse{})
+			}, retry.WithFastBackoff(backoff.New(backoff.WithSlotDuration(time.Nanosecond))))
+			require.NoError(t, err)
+			require.Equal(t, tt.want, called)
+			require.Equal(t, []uint32{1, 2}, activeNodeIDs(b))
+			for _, cc := range b.connections().All() {
+				require.False(t, cc.banned.Load())
+			}
 		})
 	}
 }
@@ -952,6 +1012,7 @@ func TestBalancer_Close(t *testing.T) {
 		b := newBalancer(cfg, pool)
 		require.NoError(t, b.Close(ctx))
 		require.ErrorIs(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e}, ""), errBalancerClosed)
+		b.maybeShrink()
 		require.Nil(t, b.connections())
 	})
 }
