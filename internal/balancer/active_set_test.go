@@ -39,11 +39,11 @@ func TestSelectActiveEndpointsUnlimited(t *testing.T) {
 
 	require.True(t, b.markBanned(all[0], banFailure))
 	require.Same(t, all[2], current.Next())
-	require.Same(t, &active[0], &current.snapshot.Load().active[0])
+	require.Equal(t, []*balancerConn{all[2]}, current.snapshot.Load().active)
 
 	b.clearBans(ctx)
 	require.Same(t, all[0], current.Next())
-	require.Same(t, &active[0], &current.snapshot.Load().active[0])
+	require.ElementsMatch(t, active, current.snapshot.Load().active)
 
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{fallback, excluded}, "local"))
 	next := b.connections()

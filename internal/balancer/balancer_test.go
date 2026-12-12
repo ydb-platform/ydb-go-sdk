@@ -257,15 +257,20 @@ func TestBanReplacesActiveNode(t *testing.T) {
 	b.ban(ctx, pinned, banFailure, errors.New("overloaded"))
 	third := b.connections().Next()
 	require.EqualValues(t, 3, third.NodeID())
+
+	b.ban(ctx, third, banFailure, errors.New("overloaded"))
+	require.Empty(t, activeNodeIDs(b))
 	_, err = b.nextConn(endpoint.WithNodeID(ctx, 1, endpoint.WithFallback(false)))
 	require.ErrorIs(t, err, ErrNoEndpoints)
 
-	b.ban(ctx, third, banFailure, errors.New("overloaded"))
-	require.Same(t, third, b.connections().Next(), "keep the last candidate when all eligible nodes are banned")
 	b.clearBans(ctx)
-	require.Equal(t, []uint32{3}, activeNodeIDs(b))
-	b.ban(ctx, third, banFailure, errors.New("overloaded"))
-	require.Same(t, first, b.connections().Next())
+	require.Len(t, activeNodeIDs(b), 1)
+	selected := b.connections().Next()
+	require.False(t, selected.isBanned())
+	b.ban(ctx, selected, banFailure, errors.New("overloaded"))
+	replacement := b.connections().Next()
+	require.NotNil(t, replacement)
+	require.NotSame(t, selected, replacement)
 }
 
 func TestBanReplacesActiveNodeByPriority(t *testing.T) {
@@ -293,17 +298,19 @@ func TestBanReplacesActiveNodeByPriority(t *testing.T) {
 	require.EqualValues(t, 5, b.connections().Next().NodeID())
 
 	b.ban(ctx, b.connections().byKey(endpoints[4].Key()), banFailure, cause)
+	require.Equal(t, []uint32{2}, activeNodeIDs(b))
+	require.Equal(t, 2, b.connections().snapshot.Load().activeTarget)
 	require.EqualValues(t, 2, b.connections().Next().NodeID())
 }
 
 func TestRPCReachesRecoveredNodeBeforeDiscovery(t *testing.T) {
 	for _, test := range []struct {
-		name       string
-		cap        int
-		candidates int
+		name   string
+		cap    int
+		target int
 	}{
-		{name: "default", candidates: 4},
-		{name: "capped", cap: 3, candidates: 3},
+		{name: "default", target: 2},
+		{name: "capped", cap: 1, target: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -339,34 +346,33 @@ func TestRPCReachesRecoveredNodeBeforeDiscovery(t *testing.T) {
 			b.shuffle = noShuffle
 			require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
 			b.connections().intN = func(int) int { return 0 }
-			require.Equal(t, []uint32{1, 2}, activeNodeIDs(b))
+			require.Equal(t, []uint32{1, 2}[:test.target], activeNodeIDs(b))
 
-			for i, e := range endpoints[:4] {
+			eligible := endpoints[:4]
+			for i, e := range eligible {
 				require.ErrorContains(t, b.Invoke(ctx, "/test/Method", nil, nil), unavailableMessage)
 				require.Equal(t, e.Address(), called)
-				if i == 0 {
-					require.Equal(t, []uint32{2, 3}, activeNodeIDs(b))
+				snapshot := b.connections().snapshot.Load()
+				require.Equal(t, test.target, snapshot.activeTarget)
+				require.Len(t, snapshot.active, min(test.target, len(eligible)-i-1))
+				for _, active := range snapshot.active {
+					require.False(t, active.isBanned())
 				}
 			}
 
 			recovered = true
-			var err error
-			for i := range test.candidates {
+			var attempted []string
+			for i := range eligible {
 				b.connections().intN = func(n int) int { return min(i, n-1) }
-				err = b.Invoke(ctx, "/test/Method", nil, nil)
-				if err == nil {
-					break
+				err := b.Invoke(ctx, "/test/Method", nil, nil)
+				if called == endpoints[0].Address() {
+					require.NoError(t, err, "an evicted node can recover before discovery")
+				} else {
+					require.ErrorContains(t, err, unavailableMessage)
 				}
+				attempted = append(attempted, called)
 			}
-			require.NoError(t, err, "ordinary RPC must reach the recovered node before discovery")
-			require.Equal(t, endpoints[0].Address(), called)
-			snapshot := b.connections().snapshot.Load()
-			require.Equal(t, 2, snapshot.activeTarget)
-			require.Len(t, snapshot.active, 2)
-			require.Len(t, snapshot.rpcCandidates, test.candidates)
-			for _, candidate := range snapshot.rpcCandidates {
-				require.NotEqualValues(t, 5, candidate.NodeID())
-			}
+			require.ElementsMatch(t, []string{"node-1", "node-2", "node-3", "node-4"}, attempted)
 		})
 	}
 }

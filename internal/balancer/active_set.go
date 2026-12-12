@@ -54,23 +54,16 @@ func discoveryRanks(previous *connectionsState) map[endpoint.Key]activeSelection
 
 func (b *Balancer) refreshActiveSet(current *connectionsState) {
 	next := *current.snapshot.Load()
-	candidates := next.active
-	if len(candidates) < current.eligible {
-		candidates = b.selectCandidates(current, activeRanks(current), next.activeTarget)
-	}
-	current.Refresh(next, candidates)
+	current.Refresh(next, b.selectActive(current, activeRanks(current), next.activeTarget))
 }
 
 func (b *Balancer) replaceBanned(current *connectionsState, index int) {
 	next := *current.snapshot.Load()
-	active := next.active
-	if len(active) < current.eligible {
+	active := slices.Delete(slices.Clone(next.active), index, index+1)
+	// A set below target already contains every healthy eligible endpoint.
+	if len(next.active) == next.activeTarget && len(next.active) < current.eligible {
 		if spare := current.bestSpare(); spare != nil {
-			active = slices.Clone(active)
-			active = append(slices.Delete(active, index, index+1), spare)
-		} else if !slices.ContainsFunc(active, func(cc *balancerConn) bool { return !cc.isBanned() }) {
-			// The last-resort set also includes previously evicted endpoints.
-			active = b.selectCandidates(current, activeRanks(current), next.activeTarget)
+			active = append(active, spare)
 		}
 	}
 	current.Refresh(next, active)
@@ -121,22 +114,23 @@ func (b *Balancer) maybeGrow(current *connectionsState, load int64) {
 	// https://github.com/googleapis/google-cloud-go/blob/spanner/v1.96.1/spanner/dynamic_channel_pool.go#L649-L663
 	step := max(2, (3*target+9)/10)
 	target += min(step, limit-target)
-	candidates := b.selectCandidates(current, activeRanks(current), target)
+	active := b.selectActive(current, activeRanks(current), target)
 	current.Refresh(electionSnapshot{
 		activeTarget: target,
 		nextGrowth:   b.now().Add(activeGrowthDelay),
-	}, candidates)
+	}, active)
 }
 
-func (b *Balancer) selectCandidates(
+func (b *Balancer) selectActive(
 	current *connectionsState,
 	ranks map[endpoint.Key]activeSelectionRank,
 	target int,
 ) []*balancerConn {
-	candidates := current.discovered
-	if len(candidates) != current.eligible || current.eligible > target {
-		// Discovery owns a pool reference for every entry in the original slice.
-		candidates = slices.DeleteFunc(slices.Clone(candidates), current.excluded)
+	candidates := make([]*balancerConn, 0, current.eligible)
+	for _, cc := range current.discovered {
+		if !current.excluded(cc) && !cc.isBanned() {
+			candidates = append(candidates, cc)
+		}
 	}
 	if len(candidates) <= target {
 		return candidates
@@ -145,25 +139,12 @@ func (b *Balancer) selectCandidates(
 		candidates[i], candidates[j] = candidates[j], candidates[i]
 	})
 	slices.SortStableFunc(candidates, func(a, b *balancerConn) int {
-		aBanned, bBanned := a.isBanned(), b.isBanned()
-		if aBanned != bBanned {
-			if aBanned {
-				return 1
-			}
-
-			return -1
-		}
-		// Keep the last active nodes as a fallback when all candidates are banned.
-		if !aBanned && a.priority.Priority != b.priority.Priority {
+		if a.priority.Priority != b.priority.Priority {
 			return cmp.Compare(a.priority.Priority, b.priority.Priority)
 		}
 
 		return cmp.Compare(ranks[a.priority.Key], ranks[b.priority.Key])
 	})
 
-	if limit := b.policy.MaxConnections(); limit > 0 {
-		return candidates[:min(len(candidates), limit)]
-	}
-
-	return candidates
+	return candidates[:target]
 }

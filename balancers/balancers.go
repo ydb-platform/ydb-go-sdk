@@ -29,7 +29,8 @@ func SingleConn() policy.Policy {
 // balancer's active connection set. The set starts with up to two endpoints
 // and grows with concurrent RPCs. Healthy active endpoints are retained
 // across discovery updates when possible. If an active endpoint is banned,
-// the balancer tries to replace it from the last discovery response.
+// the balancer tries to replace it from the last discovery response. If all
+// eligible endpoints are banned, ordinary RPCs can try any of them.
 //
 // [WithNodeID] can select an endpoint outside the active set. The driver
 // creates a gRPC channel on first use and retains it while discovery lists

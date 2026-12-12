@@ -337,8 +337,7 @@ func TestConnectionsStatePessimizationPromotesNextPriority(t *testing.T) {
 	require.Same(t, local, selected)
 
 	local.banReason.Store(uint32(banFailure))
-	snapshot := *s.snapshot.Load()
-	s.Refresh(snapshot, snapshot.active)
+	(&Balancer{shuffle: noShuffle}).refreshActiveSet(s)
 	selected = s.Next()
 
 	require.Same(t, remote, selected)
@@ -371,17 +370,16 @@ func TestConnectionsStatePessimizeAndLastResort(t *testing.T) {
 
 	s.intN = func(int) int { return 0 }
 
+	b := &Balancer{shuffle: noShuffle}
 	first.banReason.Store(uint32(banFailure))
-	snapshot := *s.snapshot.Load()
-	s.Refresh(snapshot, snapshot.active)
-	selected := s.Next()
-	require.Same(t, second, selected)
+	b.refreshActiveSet(s)
+	require.Same(t, second, s.Next())
+	require.Equal(t, []*balancerConn{second}, s.snapshot.Load().active)
 
 	second.banReason.Store(uint32(banFailure))
-	snapshot = *s.snapshot.Load()
-	s.Refresh(snapshot, snapshot.active)
-	selected = s.Next()
-	require.Same(t, first, selected)
+	b.refreshActiveSet(s)
+	require.Empty(t, s.snapshot.Load().active)
+	require.Same(t, first, s.Next())
 	first.InFlight.Store(1)
 	require.Same(t, second, s.Next())
 }
@@ -396,8 +394,7 @@ func TestConnectionsStateRefreshRestoresUnbannedConnection(t *testing.T) {
 	require.Same(t, fallback, selected)
 
 	preferred.banReason.Store(uint32(banNone))
-	snapshot := *s.snapshot.Load()
-	s.Refresh(snapshot, snapshot.active)
+	(&Balancer{shuffle: noShuffle}).refreshActiveSet(s)
 	selected = s.Next()
 	require.Same(t, preferred, selected)
 }
@@ -414,10 +411,14 @@ func TestConnectionsStateUsesOneWrapperForDuplicateKeys(t *testing.T) {
 	require.Len(t, s.snapshot.Load().rpcCandidates, 1)
 	require.Same(t, preferred, s.Next())
 
+	b := &Balancer{shuffle: noShuffle}
 	preferred.banReason.Store(uint32(banFailure))
-	snapshot := *s.snapshot.Load()
-	s.Refresh(snapshot, snapshot.active)
+	b.refreshActiveSet(s)
 	require.Same(t, fallback, s.Next())
+
+	fallback.banReason.Store(uint32(banFailure))
+	b.refreshActiveSet(s)
+	require.ElementsMatch(t, []*balancerConn{preferred, fallback}, s.snapshot.Load().rpcCandidates)
 }
 
 func TestConnectionsStateEmpty(t *testing.T) {
@@ -441,10 +442,10 @@ func TestConnectionsStateBannedPriorityDoesNotCollideWithHealthyMaxPriority(t *t
 	require.Same(t, healthy, selected)
 
 	healthy.banReason.Store(uint32(banFailure))
-	snapshot := *s.snapshot.Load()
-	s.Refresh(snapshot, snapshot.active)
-	selected = s.Next()
-	require.True(t, selected == healthy || selected == banned)
+	(&Balancer{shuffle: noShuffle}).refreshActiveSet(s)
+	snapshot := s.snapshot.Load()
+	require.Empty(t, snapshot.active)
+	require.ElementsMatch(t, []*balancerConn{healthy, banned}, snapshot.rpcCandidates)
 }
 
 func TestConnectionsStateChoosesLessBusyConnection(t *testing.T) {
