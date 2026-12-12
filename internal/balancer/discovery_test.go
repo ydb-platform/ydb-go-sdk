@@ -135,7 +135,7 @@ func TestDiscoveryPollErrorRecovery(t *testing.T) {
 	unavailable := status.Error(codes.Unavailable, "discovery unavailable")
 	first := d.next("A")
 	banned := d.balancer.connections().connByNodeID[1]
-	d.balancer.ban(t.Context(), banned, banFailure, unavailable)
+	d.balancer.ban(t.Context(), banned, unavailable)
 	first.reply <- discoveryReply{err: status.Error(codes.DeadlineExceeded, "server deadline")}
 
 	d.advance(time.Second)
@@ -261,7 +261,7 @@ func TestDiscoveryPollDeadlineKeepsSnapshot(t *testing.T) {
 	second.InFlight.Store(4)
 	previousState := first.State()
 
-	d.balancer.ban(t.Context(), first, banFailure, errors.New("temporary failure"))
+	d.balancer.ban(t.Context(), first, errors.New("temporary failure"))
 	require.True(t, first.isBanned())
 	require.Same(t, second, connections.Next())
 

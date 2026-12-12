@@ -299,7 +299,7 @@ func (b *Balancer) clearBans(ctx context.Context) {
 	current := b.connections()
 	for _, cc := range current.All() {
 		if cc.isBanned() {
-			cc.banReason.Store(uint32(banNone))
+			cc.banned.Store(0)
 			allowed = append(allowed, cc)
 		}
 	}
@@ -495,8 +495,8 @@ func (b *Balancer) banOnError(ctx context.Context, cc *balancerConn, err error) 
 	if err == nil || xerrors.Is(err, io.EOF) {
 		return
 	}
-	if reason := classifyBan(ctx, err, b.driverConfig.ExcludeGRPCCodesForPessimization()...); reason != banNone {
-		b.ban(ctx, cc, reason, err)
+	if reason := classifyBan(ctx, err, b.driverConfig.ExcludeGRPCCodesForPessimization()...); reason != 0 {
+		b.banWithReason(ctx, cc, reason, err)
 	}
 }
 
@@ -506,7 +506,7 @@ func (b *Balancer) wrapCall(ctx context.Context, f func(ctx context.Context, cc 
 		return xerrors.WithStackTrace(err)
 	}
 
-	err = f(conn.WithBanCallback(ctx, func(cause error) { b.ban(ctx, cc, banFailure, cause) }), cc)
+	err = f(conn.WithBanCallback(ctx, func(cause error) { b.ban(ctx, cc, cause) }), cc)
 	b.banOnError(ctx, cc, err)
 	if err == nil || !conn.UseWrapping(ctx) {
 		return err
@@ -562,8 +562,8 @@ func (b *Balancer) selectConnection(ctx context.Context) (*balancerConn, error) 
 	if nodeID, ok := endpoint.ContextNodeID(ctx); ok {
 		strict := !endpoint.ContextFallback(ctx)
 		if connection := state.connByNodeID[nodeID]; connection != nil {
-			reason := banReason(connection.banReason.Load())
-			if reason == banNone || reason == banOverload && strict {
+			reason := connection.banned.Load()
+			if reason == 0 || reason == banOverload && strict {
 				return connection, nil
 			}
 		}
@@ -579,7 +579,11 @@ func (b *Balancer) selectConnection(ctx context.Context) (*balancerConn, error) 
 	return c, nil
 }
 
-func (b *Balancer) ban(ctx context.Context, connection *balancerConn, reason banReason, cause error) {
+func (b *Balancer) ban(ctx context.Context, connection *balancerConn, cause error) {
+	b.banWithReason(ctx, connection, banFailure, cause)
+}
+
+func (b *Balancer) banWithReason(ctx context.Context, connection *balancerConn, reason uint32, cause error) {
 	if b.policy.SingleConnection() {
 		return
 	}
@@ -595,21 +599,14 @@ func (b *Balancer) ban(ctx context.Context, connection *balancerConn, reason ban
 	)(state.Banned)
 }
 
-func (b *Balancer) markBanned(connection *balancerConn, reason banReason) bool {
+func (b *Balancer) markBanned(connection *balancerConn, reason uint32) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	current := b.connections()
 	candidate := current.byKey(connection.Endpoint().Key())
-	if candidate == nil || candidate.first != connection.first {
-		return false
-	}
-	previous := banReason(candidate.banReason.Load())
-	if reason <= previous {
-		return false
-	}
-	candidate.banReason.Store(uint32(reason))
-	if previous != banNone {
+	// Keep every cause until discovery clears the ban. A late overload must not undo a failure.
+	if candidate == nil || candidate.first != connection.first || candidate.banned.Or(reason) != 0 {
 		return false
 	}
 	if candidate.priority.Excluded ||
