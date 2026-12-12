@@ -38,7 +38,7 @@ func newTestMessagesWithContent(numbers ...int) []MessageWithDataContent {
 
 func TestEncoderSelector_CodecMeasure(t *testing.T) {
 	t.Run("Empty", func(t *testing.T) {
-		s := NewEncoderSelector(context.TODO(), testCommonEncoders, nil, 1, &trace.Topic{}, "", "")
+		s := NewEncoderSelector(context.TODO(), testCommonEncoders, nil, 1, &trace.Topic{}, trace.TopicWriterInfo{}, "", "")
 		_, err := s.measureCodecs(nil)
 		require.Error(t, err)
 	})
@@ -49,6 +49,7 @@ func TestEncoderSelector_CodecMeasure(t *testing.T) {
 			rawtopiccommon.SupportedCodecs{rawtopiccommon.CodecRaw},
 			1,
 			&trace.Topic{},
+			trace.TopicWriterInfo{},
 			"",
 			"",
 		)
@@ -70,7 +71,7 @@ func TestEncoderSelector_CodecMeasure(t *testing.T) {
 				rawtopiccommon.CodecRaw,
 				rawtopiccommon.CodecGzip,
 			}, 4,
-				&trace.Topic{}, "", "",
+				&trace.Topic{}, trace.TopicWriterInfo{}, "", "",
 			)
 
 			var messages []MessageWithDataContent
@@ -194,6 +195,7 @@ func TestEncoderSelector_CompressMessages(t *testing.T) {
 			rawtopiccommon.SupportedCodecs{rawtopiccommon.CodecRaw},
 			1,
 			tracer,
+			trace.TopicWriterInfo{},
 			"",
 			"",
 		)
@@ -230,6 +232,7 @@ func TestEncoderSelector_CompressMessages(t *testing.T) {
 			rawtopiccommon.SupportedCodecs{rawtopiccommon.CodecRaw},
 			1,
 			tracer,
+			trace.TopicWriterInfo{},
 			"",
 			"",
 		)
@@ -246,6 +249,31 @@ func TestEncoderSelector_CompressMessages(t *testing.T) {
 		require.Error(t, done.Error)
 		require.Zero(t, done.UncompressedSize)
 		require.Zero(t, done.CompressedSize)
+	})
+
+	t.Run("SkipsEncodedMessages", func(t *testing.T) {
+		var compressions int
+		tracer := &trace.Topic{
+			OnWriterCompressMessages: func(
+				trace.TopicWriterCompressMessagesStartInfo,
+			) func(trace.TopicWriterCompressMessagesDoneInfo) {
+				compressions++
+
+				return nil
+			},
+		}
+		s := NewEncoderSelector(t.Context(), testCommonEncoders, rawtopiccommon.SupportedCodecs{rawtopiccommon.CodecGzip},
+			1, tracer, trace.TopicWriterInfo{}, "", "")
+		messages := []MessageWithDataContent{
+			NewMessageDataWithContent(PublicMessage{Data: strings.NewReader("hello world")}, testCommonEncoders),
+		}
+
+		for range 2 {
+			codec, err := s.CompressMessages(messages)
+			require.NoError(t, err)
+			require.Equal(t, rawtopiccommon.CodecGzip, codec)
+		}
+		require.Equal(t, 1, compressions)
 	})
 }
 

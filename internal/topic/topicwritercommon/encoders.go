@@ -217,6 +217,7 @@ type EncoderSelector struct {
 	m *MultiEncoder
 
 	tracer              *trace.Topic
+	writer              trace.TopicWriterInfo
 	writerReconnectorID string
 	sessionID           string
 
@@ -234,6 +235,7 @@ func NewEncoderSelector(
 	allowedCodecs rawtopiccommon.SupportedCodecs,
 	parallelCompressors int,
 	tracer *trace.Topic,
+	writer trace.TopicWriterInfo,
 	writerReconnectorID, sessionID string,
 ) EncoderSelector {
 	if parallelCompressors <= 0 {
@@ -245,6 +247,7 @@ func NewEncoderSelector(
 		parallelCompressors:    parallelCompressors,
 		measureIntervalBatches: CodecMeasureIntervalBatches,
 		tracer:                 tracer,
+		writer:                 writer,
 		writerReconnectorID:    writerReconnectorID,
 		sessionID:              sessionID,
 		logContext:             logContext,
@@ -256,11 +259,16 @@ func NewEncoderSelector(
 
 func (s *EncoderSelector) CompressMessages(messages []MessageWithDataContent) (rawtopiccommon.Codec, error) {
 	codec, err := s.selectCodec(messages)
+	if err == nil && s.tracer.OnWriterCompressMessages != nil && encodedWith(messages, codec) {
+		// Messages compressed on write or by an earlier send attempt run no compressor.
+		return codec, CacheMessages(messages, codec, s.parallelCompressors)
+	}
 	if err == nil {
 		logCtx := s.logContext
 		onCompressDone := gtrace.TopicOnWriterCompressMessages(
 			s.tracer,
 			&logCtx,
+			s.writer,
 			s.writerReconnectorID,
 			s.sessionID,
 			codec.ToInt32(),
@@ -282,6 +290,16 @@ func (s *EncoderSelector) CompressMessages(messages []MessageWithDataContent) (r
 	}
 
 	return codec, err
+}
+
+func encodedWith(messages []MessageWithDataContent, codec rawtopiccommon.Codec) bool {
+	for i := range messages {
+		if !messages[i].HasEncodedContent || messages[i].BufCodec != codec {
+			return false
+		}
+	}
+
+	return true
 }
 
 // UncompressedContentSize returns the total uncompressed size in bytes of the messages.
@@ -370,6 +388,7 @@ func (s *EncoderSelector) measureCodecs(messages []MessageWithDataContent) (rawt
 		onCompressDone := gtrace.TopicOnWriterCompressMessages(
 			s.tracer,
 			&logCtx,
+			s.writer,
 			s.writerReconnectorID,
 			s.sessionID,
 			codec.ToInt32(),

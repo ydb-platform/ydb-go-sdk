@@ -2,6 +2,7 @@ package topicmultiwriter
 
 import (
 	"context"
+	"time"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/empty"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicwriterinternal"
@@ -51,6 +52,24 @@ func (b *inflightBuffer) acquireMessage(ctx context.Context) error {
 	case b.messagesSema <- struct{}{}:
 		return nil
 	}
+}
+
+// acquireMessageWait returns how long the message waited for capacity. A free slot takes no clock read.
+func (b *inflightBuffer) acquireMessageWait(
+	ctx context.Context,
+	clock interface{ Now() time.Time },
+) (time.Duration, error) {
+	select {
+	case b.messagesSema <- struct{}{}:
+		return 0, nil
+	default:
+	}
+	start := clock.Now()
+	if err := b.acquireMessage(ctx); err != nil {
+		return 0, err
+	}
+
+	return clock.Now().Sub(start), nil
 }
 
 func (b *inflightBuffer) releaseMessage() {

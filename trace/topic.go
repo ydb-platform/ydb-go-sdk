@@ -2,6 +2,7 @@ package trace
 
 import (
 	"context"
+	"time"
 
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Topic"
 )
@@ -129,6 +130,8 @@ type (
 		OnWriterInitStream func(TopicWriterInitStreamStartInfo) func(TopicWriterInitStreamDoneInfo)
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnWriterClose func(TopicWriterCloseStartInfo) func(TopicWriterCloseDoneInfo)
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnWriterSessionError func(TopicWriterSessionErrorInfo)
 
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnWriterBeforeCommitTransaction func(
@@ -154,6 +157,14 @@ type (
 		OnWriterReceiveGRPCMessage func(TopicWriterReceiveGRPCMessageInfo)
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnWriterReadUnknownGrpcMessage func(TopicOnWriterReadUnknownGrpcMessageInfo)
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnWriterAcceptedMessages func(TopicWriterAcceptedMessagesInfo)
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnWriterWrittenMessages func(TopicWriterWrittenMessagesInfo)
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnWriterMessageProcessed func(TopicWriterMessageProcessedInfo)
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnWriterMessageAcknowledged func(TopicWriterMessageAcknowledgedInfo)
 
 		// TopicListenerEvents
 
@@ -352,6 +363,62 @@ type (
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicReaderSessionErrorInfo struct {
 		Reader TopicReaderInfo
+		Retry  bool
+		Error  error
+	}
+
+	// TopicWriterInfo identifies a writer or a multiwriter, including its partition writers.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicWriterInfo struct {
+		Topic      string
+		WriterName string
+	}
+
+	// TopicWriterAcceptedMessagesInfo reports messages a logical writer accepted into its queue.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicWriterAcceptedMessagesInfo struct {
+		Writer        TopicWriterInfo
+		MessagesCount int
+		BytesSize     int
+		// BufferWait is how long the write waited for queue capacity. It is zero when the write did not wait.
+		BufferWait time.Duration
+	}
+
+	// TopicWriterWrittenMessagesInfo reports queued messages of a logical writer acknowledged by the server.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicWriterWrittenMessagesInfo struct {
+		Writer        TopicWriterInfo
+		MessagesCount int
+	}
+
+	// TopicWriterMessageProcessedInfo reports how long a logical writer prepared one message for a compressing codec,
+	// from reserving queue capacity until the message was admitted with a fixed codec or put into its first request.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicWriterMessageProcessedInfo struct {
+		Writer   TopicWriterInfo
+		Codec    int32
+		Duration time.Duration
+		Error    error
+	}
+
+	// TopicWriterMessageAcknowledgedInfo reports the time from the first send of one message until the logical writer
+	// handled its acknowledgement.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicWriterMessageAcknowledgedInfo struct {
+		Writer   TopicWriterInfo
+		Duration time.Duration
+	}
+
+	// TopicWriterSessionErrorInfo reports a session failure and whether the writer retries or stops.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicWriterSessionErrorInfo struct {
+		Writer TopicWriterInfo
 		Retry  bool
 		Error  error
 	}
@@ -606,6 +673,7 @@ type (
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicWriterCompressMessagesStartInfo struct {
 		Context          *context.Context
+		Writer           TopicWriterInfo
 		WriterInstanceID string
 		SessionID        string
 		Codec            int32
