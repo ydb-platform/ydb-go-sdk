@@ -192,24 +192,19 @@ func TestStrictNodeIDStreamCanRetryOverloadedOwner(t *testing.T) {
 		return inner, nil
 	}))
 	desc := &grpc.StreamDesc{ServerStreams: true}
-	openStream := func() (grpc.ClientStream, *mock.MockClientStream) {
+	openStream := func(code grpcCodes.Code) grpc.ClientStream {
 		t.Helper()
 		stream, err := b.NewStream(required, desc, "/test")
 		require.NoError(t, err)
-
-		return stream, inner
-	}
-	failStream := func(stream grpc.ClientStream, inner *mock.MockClientStream, code grpcCodes.Code) {
-		t.Helper()
 		inner.EXPECT().RecvMsg(nil).Return(grpcStatus.Error(code, "test"))
 		inner.EXPECT().Trailer().Return(nil)
-		err := stream.RecvMsg(nil)
-		require.True(t, xerrors.IsTransportError(err, code), "%v", err)
+
+		return stream
 	}
 
-	failed, failedInner := openStream()
-	late, lateInner := openStream()
-	failStream(failed, failedInner, grpcCodes.ResourceExhausted)
+	failed := openStream(grpcCodes.ResourceExhausted)
+	late := openStream(grpcCodes.ResourceExhausted)
+	require.True(t, xerrors.IsTransportError(failed.RecvMsg(nil), grpcCodes.ResourceExhausted))
 
 	for _, pickCtx := range []context.Context{ctx, endpoint.WithNodeID(ctx, 1)} {
 		selected, err := b.nextConn(pickCtx)
@@ -217,14 +212,12 @@ func TestStrictNodeIDStreamCanRetryOverloadedOwner(t *testing.T) {
 		require.EqualValues(t, 2, selected.NodeID())
 	}
 
-	retried, retriedInner := openStream()
-	retriedInner.EXPECT().RecvMsg(nil).Return(nil)
-	require.NoError(t, retried.RecvMsg(nil))
-	failStream(retried, retriedInner, grpcCodes.Unavailable)
+	retried := openStream(grpcCodes.Unavailable)
+	require.True(t, xerrors.IsTransportError(retried.RecvMsg(nil), grpcCodes.Unavailable))
 	_, err := b.NewStream(required, desc, "/test")
 	require.ErrorIs(t, err, ErrNoEndpoints)
 
-	failStream(late, lateInner, grpcCodes.ResourceExhausted)
+	require.True(t, xerrors.IsTransportError(late.RecvMsg(nil), grpcCodes.ResourceExhausted))
 	_, err = b.NewStream(required, desc, "/test")
 	require.ErrorIs(t, err, ErrNoEndpoints)
 }

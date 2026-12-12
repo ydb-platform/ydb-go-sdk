@@ -1791,7 +1791,7 @@ func benchmarkNextConn(b *testing.B, nodeCount, bannedCount int, balancerOption 
 	})
 	connections := balancer.connections().All()
 	for i := range min(bannedCount, len(connections)) {
-		connections[i].banned.reasons.Store(banFailure)
+		connections[i].banned.Store(true)
 	}
 	current := balancer.connections()
 	balancer.refreshActiveSet(current)

@@ -291,7 +291,7 @@ func TestConnectionsStatePessimizationPromotesNextPriority(t *testing.T) {
 	selected := s.Next()
 	require.Same(t, local, selected)
 
-	local.banned.reasons.Store(banFailure)
+	local.banned.Store(true)
 	s.Refresh(s.snapshot.Load().active)
 	selected = s.Next()
 
@@ -325,12 +325,12 @@ func TestConnectionsStatePessimizeAndLastResort(t *testing.T) {
 
 	s.intN = func(int) int { return 0 }
 
-	first.banned.reasons.Store(banFailure)
+	first.banned.Store(true)
 	s.Refresh(s.snapshot.Load().active)
 	selected := s.Next()
 	require.Same(t, second, selected)
 
-	second.banned.reasons.Store(banFailure)
+	second.banned.Store(true)
 	s.Refresh(s.snapshot.Load().active)
 	selected = s.Next()
 	require.Same(t, first, selected)
@@ -347,7 +347,7 @@ func TestConnectionsStateRefreshRestoresUnbannedConnection(t *testing.T) {
 	selected := s.Next()
 	require.Same(t, fallback, selected)
 
-	preferred.banned.reasons.Store(0)
+	preferred.banned.Store(false)
 	s.Refresh(s.snapshot.Load().active)
 	selected = s.Next()
 	require.Same(t, preferred, selected)
@@ -365,7 +365,7 @@ func TestConnectionsStateUsesOneWrapperForDuplicateKeys(t *testing.T) {
 	require.Len(t, s.snapshot.Load().rpcCandidates, 1)
 	require.Same(t, preferred, s.Next())
 
-	preferred.banned.reasons.Store(banFailure)
+	preferred.banned.Store(true)
 	s.Refresh(s.snapshot.Load().active)
 	require.Same(t, fallback, s.Next())
 }
@@ -390,7 +390,7 @@ func TestConnectionsStateBannedPriorityDoesNotCollideWithHealthyMaxPriority(t *t
 	selected := s.Next()
 	require.Same(t, healthy, selected)
 
-	healthy.banned.reasons.Store(banFailure)
+	healthy.banned.Store(true)
 	s.Refresh(s.snapshot.Load().active)
 	selected = s.Next()
 	require.True(t, selected == healthy || selected == banned)
@@ -582,9 +582,7 @@ func testBalancerConn(t testing.TB, e endpoint.Endpoint, banned bool) *balancerC
 	cc, err := pool.Get(e)
 	require.NoError(t, err)
 	c := newBalancerConn(cc, policy.EndpointPriority{Key: e.Key()}, nil)
-	if banned {
-		c.banned.reasons.Store(banFailure)
-	}
+	c.banned.Store(banned)
 
 	return c
 }
