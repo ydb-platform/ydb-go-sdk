@@ -263,7 +263,7 @@ func (b *Balancer) applyDiscoveredEndpoints(
 	b.releaseConnections(ctx, previous.All())
 	if tr.OnConnAllow != nil {
 		for key, cc := range next.connByKey {
-			if old := previous.byKey(key); old != nil && old.isBanned() {
+			if old := previous.byKey(key); old != nil && old.banned.Load() {
 				b.traceAllow(ctx, cc)
 			}
 		}
@@ -301,8 +301,8 @@ func (b *Balancer) clearBans(ctx context.Context) {
 	b.mu.Lock()
 	current := b.connections()
 	for _, cc := range current.All() {
-		if cc.isBanned() {
-			cc.banReason.Store(uint32(banNone))
+		if cc.banned.Load() {
+			cc.banned.Store(false)
 			allowed = append(allowed, cc)
 		}
 	}
@@ -496,11 +496,9 @@ func (b *Balancer) NewStream(
 }
 
 func (b *Balancer) banOnError(ctx context.Context, cc *balancerConn, err error) {
-	if err == nil || xerrors.Is(err, io.EOF) {
-		return
-	}
-	if reason := classifyBan(ctx, err, b.driverConfig.ExcludeGRPCCodesForPessimization()...); reason != banNone {
-		b.ban(ctx, cc, reason, err)
+	if err != nil && !xerrors.Is(err, io.EOF) &&
+		IsBadConn(ctx, err, b.driverConfig.ExcludeGRPCCodesForPessimization()...) {
+		b.ban(ctx, cc, err)
 	}
 }
 
@@ -510,7 +508,7 @@ func (b *Balancer) wrapCall(ctx context.Context, f func(ctx context.Context, cc 
 		return xerrors.WithStackTrace(err)
 	}
 
-	err = f(conn.WithBanCallback(ctx, func(cause error) { b.ban(ctx, cc, banFailure, cause) }), cc)
+	err = f(conn.WithBanCallback(ctx, func(cause error) { b.ban(ctx, cc, cause) }), cc)
 	b.banOnError(ctx, cc, err)
 	if err == nil || !conn.UseWrapping(ctx) {
 		return err
@@ -571,14 +569,11 @@ func (s *connectionsState) selectConnection(ctx context.Context) (*balancerConn,
 	}
 
 	if nodeID, ok := endpoint.ContextNodeID(ctx); ok {
-		strict := !endpoint.ContextFallback(ctx)
-		if connection := s.connByNodeID[nodeID]; connection != nil {
-			reason := banReason(connection.banReason.Load())
-			if reason == banNone || reason == banOverload && strict {
-				return connection, nil
-			}
+		connection := s.connByNodeID[nodeID]
+		if connection != nil && !connection.banned.Load() {
+			return connection, nil
 		}
-		if strict {
+		if !endpoint.ContextFallback(ctx) {
 			return nil, xerrors.WithStackTrace(fmt.Errorf("%w: pinned node %d is not available", ErrNoEndpoints, nodeID))
 		}
 	}
@@ -590,12 +585,12 @@ func (s *connectionsState) selectConnection(ctx context.Context) (*balancerConn,
 	return c, nil
 }
 
-func (b *Balancer) ban(ctx context.Context, connection *balancerConn, reason banReason, cause error) {
+func (b *Balancer) ban(ctx context.Context, connection *balancerConn, cause error) {
 	if b.policy.SingleConnection() {
 		return
 	}
 
-	if !b.markBanned(connection, reason) {
+	if !b.markBanned(connection) {
 		return
 	}
 
@@ -606,21 +601,13 @@ func (b *Balancer) ban(ctx context.Context, connection *balancerConn, reason ban
 	)(state.Banned)
 }
 
-func (b *Balancer) markBanned(connection *balancerConn, reason banReason) bool {
+func (b *Balancer) markBanned(connection *balancerConn) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	current := b.connections()
 	candidate := current.byKey(connection.Endpoint().Key())
-	if candidate == nil || candidate.first != connection.first {
-		return false
-	}
-	previous := banReason(candidate.banReason.Load())
-	if reason <= previous {
-		return false
-	}
-	candidate.banReason.Store(uint32(reason))
-	if previous != banNone {
+	if candidate == nil || candidate.first != connection.first || candidate.banned.Swap(true) {
 		return false
 	}
 	if index := slices.Index(current.snapshot.Load().active, candidate); index >= 0 {

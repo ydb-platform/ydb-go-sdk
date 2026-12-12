@@ -44,7 +44,7 @@ func discoveryRanks(previous *connectionsState) map[endpoint.Key]activeSelection
 	}
 	// Discovery clears bans. Previously banned nodes rank last among peers.
 	for key, cc := range previous.connByKey {
-		if cc.isBanned() {
+		if cc.banned.Load() {
 			ranks[key] = previouslyBannedRank
 		}
 	}
@@ -74,7 +74,7 @@ func (s *connectionsState) bestSpare() *balancerConn {
 	var best *balancerConn
 	peers := 0
 	for _, cc := range s.discovered {
-		if cc.isBanned() || s.excluded(cc) || ranks[cc.priority.Key] == previouslyActiveRank {
+		if cc.banned.Load() || s.excluded(cc) || ranks[cc.priority.Key] == previouslyActiveRank {
 			continue
 		}
 		switch {
@@ -128,7 +128,7 @@ func (b *Balancer) selectActive(
 ) []*balancerConn {
 	candidates := make([]*balancerConn, 0, current.eligible)
 	for _, cc := range current.discovered {
-		if !current.excluded(cc) && !cc.isBanned() {
+		if !current.excluded(cc) && !cc.banned.Load() {
 			candidates = append(candidates, cc)
 		}
 	}
