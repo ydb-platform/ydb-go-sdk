@@ -227,7 +227,8 @@ func TestDiscoveryPollErrorRecovery(t *testing.T) {
 	d.advance(time.Second)
 	full := d.next("")
 	require.True(t, banned.isBanned())
-	require.Equal(t, []uint32{1}, activeNodeIDs(d.balancer))
+	require.Empty(t, activeNodeIDs(d.balancer))
+	require.Same(t, banned, d.balancer.connections().Next())
 	full.reply <- discoveryReply{hash: "B", node: 2}
 	poll := d.next("B")
 	d.clock.Advance(500 * time.Millisecond)
