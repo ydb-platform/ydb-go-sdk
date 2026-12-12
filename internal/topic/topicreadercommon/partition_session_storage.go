@@ -6,7 +6,9 @@ import (
 	"time"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicreader"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
+	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
 const (
@@ -18,6 +20,8 @@ type PartitionSessionStorage struct {
 	m sync.RWMutex
 
 	sessions map[rawtopicreader.PartitionSessionID]*sessionInfo
+	// active is nil unless OnReaderPartitionSessionsChanged is set.
+	active *activeSessions
 
 	removeIndex              int
 	lastCompactedTime        time.Time
@@ -31,18 +35,39 @@ func (c *PartitionSessionStorage) initNeedLock() {
 	}
 }
 
+// TrackActive reports active sessions to OnReaderPartitionSessionsChanged. Call it before the storage is shared.
+func (c *PartitionSessionStorage) TrackActive(tracer *trace.Topic, reader trace.TopicReaderInfo) {
+	c.active = &activeSessions{tracer: tracer, reader: reader, counts: make(map[string]int)}
+}
+
+// ReleaseActiveIndex reports the sessions that are still active as ended and stops tracking.
+func (c *PartitionSessionStorage) ReleaseActiveIndex() {
+	if c.active != nil {
+		c.active.release()
+	}
+}
+
 func (c *PartitionSessionStorage) Add(session *PartitionSession) error {
+	active, err := c.add(session)
+	if active {
+		gtrace.TopicOnReaderPartitionSessionsChanged(c.active.tracer, c.active.reader, session.Topic, 1)
+	}
+
+	return err
+}
+
+func (c *PartitionSessionStorage) add(session *PartitionSession) (active bool, _ error) {
 	c.m.Lock()
 	defer c.m.Unlock()
 
 	c.initNeedLock()
 
 	if _, ok := c.sessions[session.StreamPartitionSessionID]; ok {
-		return xerrors.WithStackTrace(fmt.Errorf("session id already existed: %v", session.StreamPartitionSessionID))
+		return false, xerrors.WithStackTrace(fmt.Errorf("session id already existed: %v", session.StreamPartitionSessionID))
 	}
 	c.sessions[session.StreamPartitionSessionID] = &sessionInfo{Session: session}
 
-	return nil
+	return c.active != nil && c.active.add(session), nil
 }
 
 func (c *PartitionSessionStorage) Get(id rawtopicreader.PartitionSessionID) (*PartitionSession, error) {
@@ -111,6 +136,60 @@ func (c *PartitionSessionStorage) doCompactionNeedLock(now time.Time) {
 		newSessions[sessionID] = info
 	}
 	c.sessions = newSessions
+}
+
+// activeSessions counts the active sessions of one stream per topic. A session points only here,
+// so a retained message does not keep the storage of its stream alive.
+type activeSessions struct {
+	tracer *trace.Topic
+	reader trace.TopicReaderInfo
+
+	m        sync.Mutex
+	counts   map[string]int
+	released bool
+}
+
+func (a *activeSessions) add(session *PartitionSession) bool {
+	a.m.Lock()
+	defer a.m.Unlock()
+
+	if a.released {
+		return false
+	}
+	session.active.Store(a)
+	a.counts[session.Topic]++
+
+	return true
+}
+
+func (a *activeSessions) drop(session *PartitionSession) {
+	if !session.active.CompareAndSwap(a, nil) {
+		return
+	}
+	a.m.Lock()
+	released := a.released
+	if !released {
+		a.counts[session.Topic]--
+		if a.counts[session.Topic] == 0 {
+			delete(a.counts, session.Topic)
+		}
+	}
+	a.m.Unlock()
+
+	if !released {
+		gtrace.TopicOnReaderPartitionSessionsChanged(a.tracer, a.reader, session.Topic, -1)
+	}
+}
+
+func (a *activeSessions) release() {
+	a.m.Lock()
+	counts := a.counts
+	a.counts, a.released = nil, true
+	a.m.Unlock()
+
+	for topic, count := range counts {
+		gtrace.TopicOnReaderPartitionSessionsChanged(a.tracer, a.reader, topic, -count)
+	}
 }
 
 type sessionInfo struct {

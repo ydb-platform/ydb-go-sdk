@@ -190,6 +190,10 @@ func (c recordingCounter) Inc() {
 	c.registry.add(c.path, c.labels, 1)
 }
 
+func (c recordingCounter) Add(delta int64) {
+	c.registry.add(c.path, c.labels, float64(delta))
+}
+
 type recordingCounterVec struct {
 	registry *recordingRegistry
 	path     string

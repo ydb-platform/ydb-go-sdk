@@ -171,6 +171,9 @@ func newTopicStreamReaderStopped(
 		rawMessagesFromBuffer: make(chan rawtopicreader.ServerMessage, 1),
 	}
 
+	if cfg.Trace.OnReaderPartitionSessionsChanged != nil {
+		res.sessionController.TrackActive(cfg.Trace, cfg.TopicReaderInfo)
+	}
 	res.backgroundWorkers = *background.NewWorker(stopPump, "topic-reader-stream-background")
 
 	res.committer = topicreadercommon.NewCommitterStopped(cfg.Trace, labeledContext, cfg.CommitMode, res.send)
@@ -856,6 +859,7 @@ func (r *topicStreamReaderImpl) CloseWithError(ctx context.Context, reason error
 	if !isFirstClose {
 		return nil
 	}
+	r.sessionController.ReleaseActiveIndex()
 
 	closeErr = r.committer.Close(ctx, reason)
 

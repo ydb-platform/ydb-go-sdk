@@ -150,6 +150,9 @@ func (l *streamListener) Close(ctx context.Context, reason error) error {
 // and internal workers stop. After all resources are closed, finishClose records the
 // final error and closes done so concurrent Close and WaitStop calls can proceed.
 func (l *streamListener) finishClose(cleanupCtx context.Context, reason error, done empty.Chan, workersToClose int) {
+	if l.sessions != nil {
+		l.sessions.ReleaseActiveIndex()
+	}
 	logCtx := cleanupCtx
 	closeDone := gtrace.TopicOnListenerClose(l.tracer, &logCtx, l.listenerID, l.sessionID, reason)
 
@@ -207,6 +210,9 @@ func (l *streamListener) goClose(ctx context.Context, reason error) empty.Chan {
 }
 
 func (l *streamListener) startBackground() {
+	if l.tracer.OnReaderPartitionSessionsChanged != nil {
+		l.sessions.TrackActive(l.tracer, l.cfg.TopicReaderInfo)
+	}
 	l.background.Start("stream listener send loop", l.sendMessagesLoop)
 	l.background.Start("stream listener receiver", l.receiveMessagesLoop)
 	l.syncCommitter.Start()
