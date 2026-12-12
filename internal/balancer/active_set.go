@@ -35,7 +35,7 @@ func (b *Balancer) discoveryRanks(previous *connectionsState) map[endpoint.Key]a
 	}
 	// Discovery clears bans. Previously banned nodes rank last among peers.
 	for key, cc := range previous.connByKey {
-		if cc.isBanned() {
+		if cc.banned.Load() {
 			ranks[key] = previouslyBannedRank
 		}
 	}
@@ -68,7 +68,7 @@ func (b *Balancer) selectActive(
 		candidates[i], candidates[j] = candidates[j], candidates[i]
 	})
 	slices.SortStableFunc(candidates, func(a, b *balancerConn) int {
-		aBanned, bBanned := a.isBanned(), b.isBanned()
+		aBanned, bBanned := a.banned.Load(), b.banned.Load()
 		if aBanned != bBanned {
 			if aBanned {
 				return 1
