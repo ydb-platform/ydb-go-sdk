@@ -162,7 +162,7 @@ func TestApplyDiscoveredEndpoints(t *testing.T) {
 	require.Equal(t, e3.Address(), all[1].Endpoint().Address())
 	require.Equal(t, e3.NodeID(), all[1].Endpoint().NodeID())
 
-	b.ban(ctx, old, errors.New("old address failed"))
+	b.ban(ctx, old, banFailure, errors.New("old address failed"))
 	current, err := b.nextConn(pin)
 	require.NoError(t, err)
 	require.Equal(t, e3.Key(), current.Endpoint().Key())
@@ -188,13 +188,13 @@ func TestApplyDiscoveredEndpointsMaxConnections(t *testing.T) {
 	require.ElementsMatch(t, []uint32{1, 2}, activeNodeIDs(b), "healthy active set must remain sticky")
 
 	banned := b.connections().byKey(endpoints[0].Key())
-	b.ban(ctx, banned, errors.New("overloaded"))
+	b.ban(ctx, banned, banFailure, errors.New("overloaded"))
 	require.ElementsMatch(t, []uint32{2, 3}, activeNodeIDs(b))
 
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, duplicate, ""))
 	require.Equal(t, []uint32{2, 3}, activeNodeIDs(b), "a banned connection must free its active-set slot")
 
-	b.ban(ctx, b.connections().byKey(endpoints[2].Key()), errors.New("overloaded"))
+	b.ban(ctx, b.connections().byKey(endpoints[2].Key()), banFailure, errors.New("overloaded"))
 	b.clearBans(ctx)
 	require.ElementsMatch(t, []uint32{1, 2}, activeNodeIDs(b), "a duplicate must not take two slots when bans clear")
 }
@@ -218,7 +218,7 @@ func TestBanExcludedNodeKeepsElection(t *testing.T) {
 	require.EqualValues(t, 2, remote.NodeID())
 
 	before := b.connections().snapshot.Load()
-	b.ban(ctx, remote, errors.New("overloaded"))
+	b.ban(ctx, remote, banFailure, errors.New("overloaded"))
 	require.Same(t, before, b.connections().snapshot.Load())
 	_, err = b.nextConn(pin)
 	require.ErrorIs(t, err, ErrNoEndpoints)
@@ -249,21 +249,21 @@ func TestBanReplacesActiveNode(t *testing.T) {
 	defer pinned.InFlight.Add(-1)
 
 	first := b.connections().Next()
-	b.ban(ctx, first, errors.New("overloaded"))
+	b.ban(ctx, first, banFailure, errors.New("overloaded"))
 	require.Same(t, pinned, b.connections().Next())
 	require.Equal(t, []uint32{2}, activeNodeIDs(b))
 
-	b.ban(ctx, pinned, errors.New("overloaded"))
+	b.ban(ctx, pinned, banFailure, errors.New("overloaded"))
 	third := b.connections().Next()
 	require.EqualValues(t, 3, third.NodeID())
 	_, err = b.nextConn(endpoint.WithNodeID(ctx, 1, endpoint.WithFallback(false)))
 	require.ErrorIs(t, err, ErrNoEndpoints)
 
-	b.ban(ctx, third, errors.New("overloaded"))
+	b.ban(ctx, third, banFailure, errors.New("overloaded"))
 	require.Same(t, third, b.connections().Next(), "keep the last candidate when all eligible nodes are banned")
 	b.clearBans(ctx)
 	require.Equal(t, []uint32{3}, activeNodeIDs(b))
-	b.ban(ctx, third, errors.New("overloaded"))
+	b.ban(ctx, third, banFailure, errors.New("overloaded"))
 	require.Same(t, first, b.connections().Next())
 }
 
@@ -288,7 +288,7 @@ func TestDiscoveryRestoresPreferredActiveNode(t *testing.T) {
 			preferred, err := b.nextConn(ctx)
 			require.NoError(t, err)
 			require.Equal(t, endpoints[0].Key(), preferred.Endpoint().Key())
-			b.ban(ctx, preferred, errors.New("temporary failure"))
+			b.ban(ctx, preferred, banFailure, errors.New("temporary failure"))
 
 			fallback, err := b.acquireConn(ctx)
 			require.NoError(t, err)
@@ -500,13 +500,13 @@ func TestMaxConnectionsWithNodeIDSoftLimit(t *testing.T) {
 	}
 
 	before := b.connections().snapshot.Load()
-	b.ban(ctx, pinned, errors.New("pinned connection failed"))
+	b.ban(ctx, pinned, banFailure, errors.New("pinned connection failed"))
 	require.Same(t, before, b.connections().snapshot.Load())
 	strictPin := endpoint.WithNodeID(ctx, 2, endpoint.WithFallback(false))
 	selected, err := b.nextConn(strictPin)
 	require.ErrorIs(t, err, ErrNoEndpoints)
 	require.Nil(t, selected)
-	require.True(t, pinned.banned.Load())
+	require.True(t, pinned.isBanned())
 
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
 	selected, err = b.nextConn(strictPin)
@@ -648,7 +648,7 @@ func TestDiscoveryUpdateTracesDuplicateEndpoints(t *testing.T) {
 		otherAddress, second, sameAddress, sameNodeID, second, first,
 	}, ""))
 	require.Equal(t, []trace.EndpointInfo{first, second, sameNodeID, sameAddress, otherAddress}, update.Added)
-	b.ban(ctx, b.connections().byKey(first.Key()), errors.New("overloaded"))
+	b.ban(ctx, b.connections().byKey(first.Key()), banFailure, errors.New("overloaded"))
 
 	moved := first.Copy(endpoint.WithLocation("local"))
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{moved, moved}, ""))
@@ -663,7 +663,7 @@ func TestDiscoveryUpdateTracesDuplicateEndpoints(t *testing.T) {
 	require.Empty(t, update.Dropped)
 
 	cfg.Trace().OnBalancerUpdate = nil
-	b.ban(ctx, b.connections().byKey(moved.Key()), errors.New("overloaded"))
+	b.ban(ctx, b.connections().byKey(moved.Key()), banFailure, errors.New("overloaded"))
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
 	require.Equal(t, []trace.EndpointInfo{moved, moved}, allowed)
 }
@@ -722,7 +722,7 @@ func TestBalancer_Close(t *testing.T) {
 		require.NoError(t, b.Close(ctx))
 
 		require.Equal(t, state.Destroyed, cc.State())
-		require.False(t, b.markBanned(cc), "ignore a late RPC failure after Close")
+		require.False(t, b.markBanned(cc, banFailure), "ignore a late RPC failure after Close")
 		err := b.Invoke(ctx, "/test.Service/Method", nil, nil)
 		require.Error(t, err)
 		require.True(t, errors.Is(err, errBalancerClosed))
@@ -1092,13 +1092,13 @@ func TestBalancerSelectsHealthyFallbackAfterBans(t *testing.T) {
 		[]*balancerConn{preferred, firstFallback, secondFallback}, policy.Info{},
 	))
 
-	balancer.ban(ctx, preferred, errors.New("preferred unavailable"))
+	balancer.ban(ctx, preferred, banFailure, errors.New("preferred unavailable"))
 	selected, err := balancer.nextConn(ctx)
 	require.NoError(t, err)
 	require.True(t, selected == firstFallback || selected == secondFallback)
 
-	balancer.ban(ctx, firstFallback, errors.New("first fallback unavailable"))
-	balancer.ban(ctx, firstFallback, errors.New("duplicate ban"))
+	balancer.ban(ctx, firstFallback, banFailure, errors.New("first fallback unavailable"))
+	balancer.ban(ctx, firstFallback, banFailure, errors.New("duplicate ban"))
 	require.Equal(t, []uint32{1, 2}, bannedNodeIDs)
 
 	selected, err = balancer.nextConn(ctx)
@@ -1114,12 +1114,12 @@ func TestSingleConnectionPolicyDoesNotBanItsOnlyConnection(t *testing.T) {
 	}
 	balancer.connectionsState.Store(balancer.newConnectionsStateWithPolicy([]*balancerConn{connection}, policy.Info{}))
 
-	balancer.ban(t.Context(), connection, errors.New("temporary failure"))
+	balancer.ban(t.Context(), connection, banFailure, errors.New("temporary failure"))
 	selected, err := balancer.nextConn(t.Context())
 
 	require.NoError(t, err)
 	require.Same(t, connection, selected)
-	require.False(t, connection.banned.Load())
+	require.False(t, connection.isBanned())
 }
 
 func newRPCBalancer(t *testing.T, opts ...grpc.DialOption) *Balancer {
@@ -1170,7 +1170,7 @@ func TestPessimizationOnOverloaded(t *testing.T) {
 					require.True(t, xerrors.IsOperationError(err, tt.status))
 				}
 				cc := b.connections().connByNodeID[id]
-				require.Equal(t, tt.banned, cc.banned.Load())
+				require.Equal(t, tt.banned, cc.isBanned())
 				require.Zero(t, cc.InFlight.Load())
 				selected, err := b.nextConn(t.Context())
 				require.NoError(t, err)
@@ -1178,7 +1178,7 @@ func TestPessimizationOnOverloaded(t *testing.T) {
 					require.EqualValues(t, 2, selected.NodeID())
 				}
 				if tt.banned && id == 2 {
-					require.True(t, selected.banned.Load())
+					require.True(t, selected.isBanned())
 				}
 			}
 		})
@@ -1212,7 +1212,7 @@ func TestBanCallbackSurvivesSuccessfulRPC(t *testing.T) {
 		return nil
 	}))
 	require.NoError(t, b.Invoke(endpoint.WithNodeID(t.Context(), 1), "/test", nil, nil))
-	require.True(t, b.connections().connByNodeID[1].banned.Load())
+	require.True(t, b.connections().connByNodeID[1].isBanned())
 	selected, err := b.nextConn(t.Context())
 	require.NoError(t, err)
 	require.EqualValues(t, 2, selected.NodeID())
@@ -1240,7 +1240,7 @@ func TestStreamErrorsBanConnection(t *testing.T) {
 				err = stream.RecvMsg(nil)
 			}
 			require.ErrorIs(t, err, overloaded)
-			require.True(t, b.connections().connByNodeID[1].banned.Load())
+			require.True(t, b.connections().connByNodeID[1].isBanned())
 			selected, err := b.nextConn(t.Context())
 			require.NoError(t, err)
 			require.EqualValues(t, 2, selected.NodeID())
@@ -1505,7 +1505,7 @@ func TestBalancerHandlesBanAndUnban(t *testing.T) {
 	preferred, err := b.nextConn(ctx)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, preferred.NodeID())
-	b.ban(ctx, preferred, errors.New("overloaded"))
+	b.ban(ctx, preferred, banFailure, errors.New("overloaded"))
 	selected, err := b.nextConn(ctx)
 	require.NoError(t, err)
 	require.EqualValues(t, 2, selected.NodeID())
@@ -1791,7 +1791,7 @@ func benchmarkNextConn(b *testing.B, nodeCount, bannedCount int, balancerOption 
 	})
 	connections := balancer.connections().All()
 	for i := range min(bannedCount, len(connections)) {
-		connections[i].banned.Store(true)
+		connections[i].banReason.Store(uint32(banFailure))
 	}
 	current := balancer.connections()
 	balancer.refreshActiveSet(current)
