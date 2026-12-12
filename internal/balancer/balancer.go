@@ -90,10 +90,11 @@ type Balancer struct {
 }
 
 func (b *Balancer) clusterDiscovery(ctx context.Context, cfg *discoveryConfig.Config) error {
+	b.now = cfg.Clock().Now
 	schedule := &discoverySchedule{interval: cfg.Interval()}
 	b.discover = func(ctx context.Context, cc *grpc.ClientConn, hash discovery.Hash) (discovery.Snapshot, error) {
 		if hash.SupportsLongPolling() {
-			schedule.nextPoll = cfg.Clock().Now().Add(minPollInterval)
+			schedule.nextPoll = b.now().Add(minPollInterval)
 		}
 
 		return discovery.Discover(ctx, Ydb_Discovery_V1.NewDiscoveryServiceClient(cc), cfg, hash)
@@ -308,8 +309,12 @@ func (b *Balancer) clearBans(ctx context.Context) {
 			allowed = append(allowed, cc)
 		}
 	}
-	if slices.ContainsFunc(allowed, func(cc *balancerConn) bool { return !cc.priority.Excluded }) {
-		b.refreshActiveSet(current)
+	if current != nil {
+		next := *current.snapshot.Load()
+		shrunk := b.maybeShrink(&next)
+		if shrunk || slices.ContainsFunc(allowed, func(cc *balancerConn) bool { return !cc.priority.Excluded }) {
+			b.refreshActiveSet(current, next)
+		}
 	}
 	b.mu.Unlock()
 

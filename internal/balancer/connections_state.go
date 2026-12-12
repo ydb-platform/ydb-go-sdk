@@ -81,6 +81,7 @@ func (b *Balancer) makeConnectionsState(previous *connectionsState, connections 
 		}
 	}
 	next.activeTarget = b.capActiveTarget(next.activeTarget)
+	b.maybeShrink(&next)
 	var ranks map[endpoint.Key]activeSelectionRank
 	if s.eligible > next.activeTarget {
 		ranks = discoveryRanks(previous)

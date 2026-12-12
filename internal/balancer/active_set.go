@@ -54,8 +54,7 @@ func discoveryRanks(previous *connectionsState) map[endpoint.Key]activeSelection
 	return ranks
 }
 
-func (b *Balancer) refreshActiveSet(current *connectionsState) {
-	next := *current.snapshot.Load()
+func (b *Balancer) refreshActiveSet(current *connectionsState, next electionSnapshot) {
 	next.active = b.selectActive(current, activeRanks(current), next.activeTarget)
 	current.Refresh(next)
 }
@@ -65,7 +64,7 @@ func (b *Balancer) replaceBanned(current *connectionsState, index int) {
 	active := slices.Delete(slices.Clone(next.active), index, index+1)
 	// A set below target already contains every healthy eligible endpoint.
 	if len(next.active) == next.activeTarget && len(next.active) < current.eligible {
-		if spare := current.bestSpare(nil); spare != nil {
+		if spare := current.bestSpare(); spare != nil {
 			active = append(active, spare)
 		}
 	}
@@ -84,20 +83,23 @@ func (s *connectionsState) retryCandidate(chosen *balancerConn, unavailable []ui
 	if limit > 0 && len(unavailable) >= limit {
 		return chosen
 	}
-	if spare := s.bestSpare(unavailable); spare != nil && spare.priority.Priority == chosen.priority.Priority {
-		return spare
+	// Stable discovery order lets independent retries reuse the same channel.
+	for _, cc := range s.discovered {
+		if cc.priority.Priority == chosen.priority.Priority && !cc.banned.Load() && !s.excluded(cc) &&
+			!slices.Contains(unavailable, cc.priority.Key.NodeID) {
+			return cc
+		}
 	}
 
 	return chosen
 }
 
-func (s *connectionsState) bestSpare(unavailable []uint32) *balancerConn {
+func (s *connectionsState) bestSpare() *balancerConn {
 	ranks := activeRanks(s)
 	var best *balancerConn
 	peers := 0
 	for _, cc := range s.discovered {
-		if cc.banned.Load() || s.excluded(cc) || ranks[cc.priority.Key] == previouslyActiveRank ||
-			slices.Contains(unavailable, cc.priority.Key.NodeID) {
+		if cc.banned.Load() || s.excluded(cc) || ranks[cc.priority.Key] == previouslyActiveRank {
 			continue
 		}
 		switch {
@@ -145,42 +147,36 @@ func (b *Balancer) maybeGrow(current *connectionsState, load int64) {
 	// https://github.com/googleapis/google-cloud-go/blob/spanner/v1.96.1/spanner/dynamic_channel_pool.go#L649-L663
 	step := max(2, (3*target+9)/10)
 	target += min(step, limit-target)
-	b.resize(current, target)
+	next := *snapshot
+	b.setActiveTarget(&next, target)
+	b.refreshActiveSet(current, next)
 }
 
-func (b *Balancer) resize(current *connectionsState, target int) {
+func (b *Balancer) setActiveTarget(next *electionSnapshot, target int) {
 	now := b.now()
 	b.nextShrink = now.Add(activeShrinkDelay)
 	b.busy.Store(b.inFlight.Load() >= int64(target)*activeShrinkLoad)
-	current.Refresh(electionSnapshot{
-		active:       b.selectActive(current, activeRanks(current), target),
-		activeTarget: target,
-		nextGrowth:   now.Add(activeGrowthDelay),
-	})
+	next.activeTarget = target
+	next.nextGrowth = now.Add(activeGrowthDelay)
 }
 
 // Discovery can return immediately on topology changes. Only a full quiet
 // interval allows us to remove endpoints from rotation.
-func (b *Balancer) maybeShrink() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	current := b.connections()
-	if current == nil {
-		return
-	}
-	target := current.snapshot.Load().activeTarget
-	if target <= initialActiveTarget || b.now().Before(b.nextShrink) {
-		return
+func (b *Balancer) maybeShrink(next *electionSnapshot) bool {
+	target := next.activeTarget
+	if target <= initialActiveTarget || b.nextShrink.IsZero() || b.now().Before(b.nextShrink) {
+		return false
 	}
 	busy := b.inFlight.Load() >= int64(target)*activeShrinkLoad
 	if b.busy.Swap(busy) || busy {
 		b.nextShrink = b.now().Add(activeShrinkDelay)
 
-		return
+		return false
 	}
 	// Removing a quarter keeps the average below the growth threshold.
-	b.resize(current, target-max(1, target/4))
+	b.setActiveTarget(next, target-max(1, target/4))
+
+	return true
 }
 
 func (b *Balancer) selectActive(

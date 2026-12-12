@@ -344,7 +344,7 @@ func TestConnectionsStatePessimizationPromotesNextPriority(t *testing.T) {
 	require.Same(t, local, selected)
 
 	local.banned.Store(true)
-	(&Balancer{shuffle: noShuffle}).refreshActiveSet(s)
+	(&Balancer{shuffle: noShuffle}).refreshActiveSet(s, *s.snapshot.Load())
 	selected = s.Next()
 
 	require.Same(t, remote, selected)
@@ -379,12 +379,12 @@ func TestConnectionsStatePessimizeAndLastResort(t *testing.T) {
 
 	b := &Balancer{shuffle: noShuffle}
 	first.banned.Store(true)
-	b.refreshActiveSet(s)
+	b.refreshActiveSet(s, *s.snapshot.Load())
 	require.Same(t, second, s.Next())
 	require.Equal(t, []*balancerConn{second}, s.snapshot.Load().active)
 
 	second.banned.Store(true)
-	b.refreshActiveSet(s)
+	b.refreshActiveSet(s, *s.snapshot.Load())
 	require.Empty(t, s.snapshot.Load().active)
 	require.Same(t, first, s.Next())
 	first.InFlight.Store(1)
@@ -401,7 +401,7 @@ func TestConnectionsStateRefreshRestoresUnbannedConnection(t *testing.T) {
 	require.Same(t, fallback, selected)
 
 	preferred.banned.Store(false)
-	(&Balancer{shuffle: noShuffle}).refreshActiveSet(s)
+	(&Balancer{shuffle: noShuffle}).refreshActiveSet(s, *s.snapshot.Load())
 	selected = s.Next()
 	require.Same(t, preferred, selected)
 }
@@ -420,11 +420,11 @@ func TestConnectionsStateUsesOneWrapperForDuplicateKeys(t *testing.T) {
 
 	b := &Balancer{shuffle: noShuffle}
 	preferred.banned.Store(true)
-	b.refreshActiveSet(s)
+	b.refreshActiveSet(s, *s.snapshot.Load())
 	require.Same(t, fallback, s.Next())
 
 	fallback.banned.Store(true)
-	b.refreshActiveSet(s)
+	b.refreshActiveSet(s, *s.snapshot.Load())
 	require.ElementsMatch(t, []*balancerConn{preferred, fallback}, s.snapshot.Load().rpcCandidates)
 }
 
@@ -449,7 +449,7 @@ func TestConnectionsStateBannedPriorityDoesNotCollideWithHealthyMaxPriority(t *t
 	require.Same(t, healthy, selected)
 
 	healthy.banned.Store(true)
-	(&Balancer{shuffle: noShuffle}).refreshActiveSet(s)
+	(&Balancer{shuffle: noShuffle}).refreshActiveSet(s, *s.snapshot.Load())
 	snapshot := s.snapshot.Load()
 	require.Empty(t, snapshot.active)
 	require.ElementsMatch(t, []*balancerConn{healthy, banned}, snapshot.rpcCandidates)
