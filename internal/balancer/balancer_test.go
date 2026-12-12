@@ -417,18 +417,28 @@ func TestRetryAfterUnavailable(t *testing.T) {
 			))
 			b := newTestBalancer(t, cfg)
 			b.shuffle = noShuffle
-			endpoints := activeSetEndpoints(1, 2, 3)
+			endpoints := activeSetEndpoints(1, 2, 3, 4, 5)
 			for i := range 2 {
 				endpoints[i] = endpoints[i].Copy(endpoint.WithLocation("local"))
 			}
 			require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
-			b.connections().intN = func(int) int { return 0 }
 
-			err := retry.Retry(ctx, func(ctx context.Context) error {
-				return b.Invoke(ctx, "/test/Method", nil, &Ydb_Discovery.WhoAmIResponse{})
-			}, retry.WithFastBackoff(backoff.New(backoff.WithSlotDuration(time.Nanosecond))))
-			require.NoError(t, err)
-			require.Equal(t, tt.want, called)
+			for round := range 2 {
+				called = nil
+				b.connections().intN = func(n int) int {
+					// Keep P2C deterministic but vary the choice among three spares.
+					if round == 1 && n > 2 {
+						return n - 1
+					}
+
+					return 0
+				}
+				err := retry.Retry(ctx, func(ctx context.Context) error {
+					return b.Invoke(ctx, "/test/Method", nil, &Ydb_Discovery.WhoAmIResponse{})
+				}, retry.WithFastBackoff(backoff.New(backoff.WithSlotDuration(time.Nanosecond))))
+				require.NoError(t, err)
+				require.Equal(t, tt.want, called)
+			}
 			require.Equal(t, []uint32{1, 2}, activeNodeIDs(b))
 			for _, cc := range b.connections().All() {
 				require.False(t, cc.banned.Load())
@@ -1012,7 +1022,7 @@ func TestBalancer_Close(t *testing.T) {
 		b := newBalancer(cfg, pool)
 		require.NoError(t, b.Close(ctx))
 		require.ErrorIs(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e}, ""), errBalancerClosed)
-		b.maybeShrink()
+		b.clearBans(ctx)
 		require.Nil(t, b.connections())
 	})
 }
@@ -2015,7 +2025,7 @@ func benchmarkNextConn(b *testing.B, nodeCount, bannedCount int, balancerOption 
 		connections[i].banned.Store(true)
 	}
 	current := balancer.connections()
-	balancer.refreshActiveSet(current)
+	balancer.refreshActiveSet(current, *current.snapshot.Load())
 	for range nodeCount {
 		if _, err = balancer.nextConn(ctx); err != nil {
 			b.Fatal(err)

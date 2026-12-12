@@ -103,7 +103,6 @@ func TestAdaptiveConnectionsGrowDuringDiscoveryPoll(t *testing.T) {
 		config.WithBalancer(userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 12)),
 	)
 	b := d.balancer
-	b.now = d.clock.Now
 	poll := d.next("A")
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -183,7 +182,6 @@ func TestAdaptiveConnectionsShrinkOnDiscovery(t *testing.T) {
 	deadlines, opt := discoveryDeadlines()
 	d := newDiscoveryTestWithNodes(t, time.Minute, "A", []uint32{1, 2, 3, 4}, opt)
 	b := d.balancer
-	b.now = d.clock.Now
 	poll := d.next("A")
 	var held []*balancerConn
 	setLoad := func(n int) {
@@ -222,8 +220,11 @@ func TestAdaptiveConnectionsShrinkOnDiscovery(t *testing.T) {
 	poll = d.next("B")
 	require.Len(t, activeNodeIDs(b), 3, "the previous sample was busy")
 	d.clock.Advance(time.Minute)
+	selections := 0
+	b.shuffle = func(int, func(int, int)) { selections++ }
 	poll.reply <- discoveryReply{hash: "C", node: 1}
 	poll = d.next("C")
+	require.Equal(t, 1, selections, "full discovery should select the smaller set in one pass")
 	require.Len(t, activeNodeIDs(b), 2)
 	d.expire(poll, deadlines, time.Minute)
 	d.next("C")

@@ -125,9 +125,6 @@ func (b *Balancer) refreshDiscovery(ctx context.Context, hash discovery.Hash) (d
 		"discovery", discovery.EventTick,
 	)
 	nextHash, err := b.clusterDiscoveryAttemptWithDial(ctx, hash)
-	if err == nil {
-		b.maybeShrink()
-	}
 	done(b.discoveryTraceError(ctx, err))
 
 	return nextHash, err
