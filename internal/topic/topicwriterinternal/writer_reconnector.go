@@ -126,7 +126,7 @@ func (cfg *WriterReconnectorConfig) probeWriterPartition(ctx context.Context) (i
 	}()
 
 	req := rawtopicwriter.InitRequest{
-		Path:             cfg.topic,
+		Path:             cfg.Topic,
 		ProducerID:       cfg.producerID,
 		WriteSessionMeta: cfg.writerMeta,
 		Partitioning:     cfg.partitioning,
@@ -255,6 +255,10 @@ func newWriterReconnectorStopped(
 
 	res.queue.OnAckReceived = res.onAckReceived
 	res.queue.AckCallback = res.cfg.OnAckReceivedCallback
+	if !cfg.MultiMode {
+		// A multiwriter reports acknowledgements of its partition writers itself.
+		res.queue.tracer, res.queue.writer = cfg.Tracer, cfg.TopicWriterInfo
+	}
 
 	for codec, encoder := range cfg.AdditionalEncoders {
 		res.encodersMap.AddSharedEncoder(codec, encoder)
@@ -294,7 +298,7 @@ func (w *WriterReconnector) fillFields(messages []messageWithDataContent, preser
 }
 
 func (w *WriterReconnector) start() {
-	name := fmt.Sprintf("writer %q", w.cfg.topic)
+	name := fmt.Sprintf("writer %q", w.cfg.Topic)
 	w.background.Start(name+", connectionLoop", w.connectionLoop)
 }
 
@@ -398,6 +402,13 @@ func (w *WriterReconnector) writeCommon(
 	waiter, err := w.addMessageToInternalQueueWithLock(messages, semaphoreWeight, preserveAssignedFields)
 	if err != nil {
 		return err
+	}
+	if !w.cfg.MultiMode && w.cfg.Tracer.OnWriterAcceptedMessages != nil {
+		bytes := 0
+		for i := range messages {
+			bytes += messages[i].BufUncompressedSize
+		}
+		gtrace.TopicOnWriterAcceptedMessages(w.cfg.Tracer, w.cfg.TopicWriterInfo, len(messages), bytes)
 	}
 	defer func() {
 		if resErr != nil {
@@ -582,7 +593,7 @@ func (w *WriterReconnector) connectionLoop(ctx context.Context) {
 			w.cfg.Tracer,
 			&logCtx,
 			w.writerInstanceID,
-			w.cfg.topic,
+			w.cfg.Topic,
 			w.cfg.producerID,
 			attempt,
 		)
@@ -624,7 +635,9 @@ func (w *WriterReconnector) handleReconnectRetry(
 			delayTimer.Stop() // no really need, stop for common style only
 			// pass
 		}
+		w.onSessionError(ctx, true, reconnectReason)
 	} else {
+		w.onSessionError(ctx, false, reconnectReason)
 		_ = w.close(ctx, fmt.Errorf("%w, was retried (%v)", stopRetryReason, retryDuration))
 
 		return true
@@ -633,13 +646,21 @@ func (w *WriterReconnector) handleReconnectRetry(
 	return false
 }
 
+// A local cancellation is a failure only when it triggers a replacement connection.
+func (w *WriterReconnector) onSessionError(ctx context.Context, retry bool, err error) {
+	if w.cfg.Tracer.OnWriterSessionError == nil || ctx.Err() != nil || (!retry && topic.IsLocalSessionCancellation(err)) {
+		return
+	}
+	gtrace.TopicOnWriterSessionError(w.cfg.Tracer, w.cfg.TopicWriterInfo, retry, err)
+}
+
 // lookupPartitionLocation looks up which node currently hosts the given partition.
 func (w *WriterReconnector) lookupPartitionLocation(
 	ctx context.Context,
 	partitionID int64,
 ) (rawtopic.PartitionLocation, error) {
 	res, err := w.cfg.rawTopicClient.DescribeTopic(ctx, rawtopic.DescribeTopicRequest{
-		Path:            w.cfg.topic,
+		Path:            w.cfg.Topic,
 		IncludeLocation: true,
 	})
 	if err != nil {
@@ -652,7 +673,7 @@ func (w *WriterReconnector) lookupPartitionLocation(
 	if !ok {
 		return rawtopic.PartitionLocation{}, xerrors.WithStackTrace(fmt.Errorf(
 			"%w: topic=%q partition_id=%d",
-			errDirectWritePartitionNotFound, w.cfg.topic, partitionID,
+			errDirectWritePartitionNotFound, w.cfg.Topic, partitionID,
 		))
 	}
 

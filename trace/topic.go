@@ -129,6 +129,8 @@ type (
 		OnWriterInitStream func(TopicWriterInitStreamStartInfo) func(TopicWriterInitStreamDoneInfo)
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnWriterClose func(TopicWriterCloseStartInfo) func(TopicWriterCloseDoneInfo)
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnWriterSessionError func(TopicWriterSessionErrorInfo)
 
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnWriterBeforeCommitTransaction func(
@@ -154,6 +156,10 @@ type (
 		OnWriterReceiveGRPCMessage func(TopicWriterReceiveGRPCMessageInfo)
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnWriterReadUnknownGrpcMessage func(TopicOnWriterReadUnknownGrpcMessageInfo)
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnWriterAcceptedMessages func(TopicWriterAcceptedMessagesInfo)
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnWriterWrittenMessages func(TopicWriterWrittenMessagesInfo)
 
 		// TopicListenerEvents
 
@@ -352,6 +358,40 @@ type (
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicReaderSessionErrorInfo struct {
 		Reader TopicReaderInfo
+		Retry  bool
+		Error  error
+	}
+
+	// TopicWriterInfo identifies a writer or a multiwriter, including its partition writers.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicWriterInfo struct {
+		Topic      string
+		WriterName string
+	}
+
+	// TopicWriterAcceptedMessagesInfo reports messages a logical writer accepted into its queue.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicWriterAcceptedMessagesInfo struct {
+		Writer        TopicWriterInfo
+		MessagesCount int
+		BytesSize     int
+	}
+
+	// TopicWriterWrittenMessagesInfo reports queued messages of a logical writer acknowledged by the server.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicWriterWrittenMessagesInfo struct {
+		Writer        TopicWriterInfo
+		MessagesCount int
+	}
+
+	// TopicWriterSessionErrorInfo reports a session failure and whether the writer retries or stops.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicWriterSessionErrorInfo struct {
+		Writer TopicWriterInfo
 		Retry  bool
 		Error  error
 	}

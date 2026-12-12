@@ -886,6 +886,23 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
+	if h1, h2 := lhs.OnWriterSessionError, rhs.OnWriterSessionError; h1 != nil || h2 != nil {
+		ret.OnWriterSessionError = func(t trace.TopicWriterSessionErrorInfo) {
+			if options.panicCallback != nil {
+				defer func() {
+					if e := recover(); e != nil {
+						options.panicCallback(e)
+					}
+				}()
+			}
+			if h1 != nil {
+				h1(t)
+			}
+			if h2 != nil {
+				h2(t)
+			}
+		}
+	}
 	if h1, h2 := lhs.OnWriterBeforeCommitTransaction, rhs.OnWriterBeforeCommitTransaction; h1 != nil || h2 != nil {
 		ret.OnWriterBeforeCommitTransaction = func(t trace.TopicOnWriterBeforeCommitTransactionStartInfo) func(trace.TopicOnWriterBeforeCommitTransactionDoneInfo) {
 			if options.panicCallback != nil {
@@ -1071,6 +1088,40 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 	}
 	if h1, h2 := lhs.OnWriterReadUnknownGrpcMessage, rhs.OnWriterReadUnknownGrpcMessage; h1 != nil || h2 != nil {
 		ret.OnWriterReadUnknownGrpcMessage = func(t trace.TopicOnWriterReadUnknownGrpcMessageInfo) {
+			if options.panicCallback != nil {
+				defer func() {
+					if e := recover(); e != nil {
+						options.panicCallback(e)
+					}
+				}()
+			}
+			if h1 != nil {
+				h1(t)
+			}
+			if h2 != nil {
+				h2(t)
+			}
+		}
+	}
+	if h1, h2 := lhs.OnWriterAcceptedMessages, rhs.OnWriterAcceptedMessages; h1 != nil || h2 != nil {
+		ret.OnWriterAcceptedMessages = func(t trace.TopicWriterAcceptedMessagesInfo) {
+			if options.panicCallback != nil {
+				defer func() {
+					if e := recover(); e != nil {
+						options.panicCallback(e)
+					}
+				}()
+			}
+			if h1 != nil {
+				h1(t)
+			}
+			if h2 != nil {
+				h2(t)
+			}
+		}
+	}
+	if h1, h2 := lhs.OnWriterWrittenMessages, rhs.OnWriterWrittenMessages; h1 != nil || h2 != nil {
+		ret.OnWriterWrittenMessages = func(t trace.TopicWriterWrittenMessagesInfo) {
 			if options.panicCallback != nil {
 				defer func() {
 					if e := recover(); e != nil {
@@ -1774,6 +1825,13 @@ func onWriterClose(t *trace.Topic, t1 trace.TopicWriterCloseStartInfo) func(trac
 	}
 	return res
 }
+func onWriterSessionError(t *trace.Topic, t1 trace.TopicWriterSessionErrorInfo) {
+	fn := t.OnWriterSessionError
+	if fn == nil {
+		return
+	}
+	fn(t1)
+}
 func onWriterBeforeCommitTransaction(t *trace.Topic, t1 trace.TopicOnWriterBeforeCommitTransactionStartInfo) func(trace.TopicOnWriterBeforeCommitTransactionDoneInfo) {
 	fn := t.OnWriterBeforeCommitTransaction
 	if fn == nil {
@@ -1857,6 +1915,20 @@ func onWriterReceiveGRPCMessage(t *trace.Topic, t1 trace.TopicWriterReceiveGRPCM
 }
 func onWriterReadUnknownGrpcMessage(t *trace.Topic, t1 trace.TopicOnWriterReadUnknownGrpcMessageInfo) {
 	fn := t.OnWriterReadUnknownGrpcMessage
+	if fn == nil {
+		return
+	}
+	fn(t1)
+}
+func onWriterAcceptedMessages(t *trace.Topic, t1 trace.TopicWriterAcceptedMessagesInfo) {
+	fn := t.OnWriterAcceptedMessages
+	if fn == nil {
+		return
+	}
+	fn(t1)
+}
+func onWriterWrittenMessages(t *trace.Topic, t1 trace.TopicWriterWrittenMessagesInfo) {
+	fn := t.OnWriterWrittenMessages
 	if fn == nil {
 		return
 	}
@@ -2391,6 +2463,14 @@ func TopicOnWriterClose(t *trace.Topic, c *context.Context, writerInstanceID str
 	}
 }
 // Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+func TopicOnWriterSessionError(t *trace.Topic, writer trace.TopicWriterInfo, retry bool, e error) {
+	var p trace.TopicWriterSessionErrorInfo
+	p.Writer = writer
+	p.Retry = retry
+	p.Error = e
+	onWriterSessionError(t, p)
+}
+// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 func TopicOnWriterBeforeCommitTransaction(t *trace.Topic, c *context.Context, kqpSessionID string, topicSessionID string, transactionID string) func(_ error, topicSessionID string) {
 	var p trace.TopicOnWriterBeforeCommitTransactionStartInfo
 	p.Context = c
@@ -2494,6 +2574,21 @@ func TopicOnWriterReadUnknownGrpcMessage(t *trace.Topic, c *context.Context, wri
 	p.SessionID = sessionID
 	p.Error = e
 	onWriterReadUnknownGrpcMessage(t, p)
+}
+// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+func TopicOnWriterAcceptedMessages(t *trace.Topic, writer trace.TopicWriterInfo, messagesCount int, bytesSize int) {
+	var p trace.TopicWriterAcceptedMessagesInfo
+	p.Writer = writer
+	p.MessagesCount = messagesCount
+	p.BytesSize = bytesSize
+	onWriterAcceptedMessages(t, p)
+}
+// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+func TopicOnWriterWrittenMessages(t *trace.Topic, writer trace.TopicWriterInfo, messagesCount int) {
+	var p trace.TopicWriterWrittenMessagesInfo
+	p.Writer = writer
+	p.MessagesCount = messagesCount
+	onWriterWrittenMessages(t, p)
 }
 // Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 func TopicOnListenerStart(t *trace.Topic, c *context.Context, listenerID string, consumer string, e error) {

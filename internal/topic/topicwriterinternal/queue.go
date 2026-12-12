@@ -8,8 +8,10 @@ import (
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/empty"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicwriter"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xsync"
+	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
 var (
@@ -32,6 +34,8 @@ const (
 type messageQueue struct {
 	OnAckReceived func(count int)
 	AckCallback   func(seqNo int64)
+	tracer        *trace.Topic
+	writer        trace.TopicWriterInfo
 
 	hasNewMessages empty.Chan
 	closedErr      error
@@ -161,6 +165,9 @@ func (q *messageQueue) AcksReceived(acks []rawtopicwriter.WriteAck) error {
 
 		if q.OnAckReceived != nil {
 			q.OnAckReceived(ackReceivedCounter)
+		}
+		if q.tracer != nil && ackReceivedCounter > 0 {
+			gtrace.TopicOnWriterWrittenMessages(q.tracer, q.writer, ackReceivedCounter)
 		}
 	}()
 	if q.closed {

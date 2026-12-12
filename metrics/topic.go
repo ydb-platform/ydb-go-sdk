@@ -19,6 +19,7 @@ import (
 const (
 	consumerLabel      = "consumer"
 	databaseLabel      = "database"
+	topicPathLabel     = "topic"
 	transportErrorType = "transport_error"
 )
 
@@ -28,9 +29,9 @@ type topicDriver interface {
 }
 
 type topicCounterKey struct {
-	consumer   string
-	readerName string
-	topic      string
+	consumer string
+	name     string
+	topic    string
 }
 
 // Each volume counter retains its existing bindings when this per-driver cache limit is reached.
@@ -80,40 +81,53 @@ func withTopicMetrics(config Config, rootDescriptors RegistryWithDescriptors) yd
 // topic captures the registry configuration and binds a separate trace to each driver.
 func topic(config Config, rootDescriptors RegistryWithDescriptors) *topicCounterVectors {
 	reader := config.WithSystem("topic").WithSystem("reader")
+	writer := config.WithSystem("topic").WithSystem("writer")
 
 	registry, ok := reader.(RegistryWithDescriptors)
 	if !ok {
 		registry = rootDescriptors
 	}
 	vectors := topicCounterVectors{
-		detailer: reader, descriptors: registry != nil,
-		readerName: "reader_name", errorType: "error_type",
+		detailer: reader, writerDetailer: writer, descriptors: registry != nil,
+		readerName: "reader_name", writerName: "writer_name", errorType: "error_type",
 	}
 	if registry != nil {
-		vectors.readerName, vectors.errorType = "reader.name", "error.type"
+		vectors.readerName, vectors.writerName, vectors.errorType = "reader.name", "writer.name", "error.type"
 	}
-	counter := func(scope, name, unit string, labels ...string) CounterVec {
-		if registry != nil {
-			return registry.CounterVecWithDescriptor("ydb.topic.reader."+scope+"."+name, unit, labels...)
-		}
+	counters := func(kind Config, prefix string) func(scope, name, unit string, labels ...string) CounterVec {
+		return func(scope, name, unit string, labels ...string) CounterVec {
+			if registry != nil {
+				return registry.CounterVecWithDescriptor(prefix+scope+"."+name, unit, labels...)
+			}
 
-		return reader.WithSystem(scope).CounterVec(name, labels...)
+			return kind.WithSystem(scope).CounterVec(name, labels...)
+		}
 	}
-	names := []string{endpointLabel, databaseLabel, "topic", consumerLabel, vectors.readerName}
+	counter := counters(reader, "ydb.topic.reader.")
+	names := []string{endpointLabel, databaseLabel, topicPathLabel, consumerLabel, vectors.readerName}
 	vectors.received = counter("received", "messages", "{message}", names...)
 	vectors.delivered = counter("delivered", "messages", "{message}", names...)
 	vectors.bytes = counter("received", "bytes", "By", endpointLabel, databaseLabel, consumerLabel, vectors.readerName)
 	vectors.sessionErrors = counter("session", "errors", "{error}", endpointLabel, databaseLabel, consumerLabel,
 		vectors.readerName, "retry_decision", "status_code", vectors.errorType)
+	writerCounter := counters(writer, "ydb.topic.writer.")
+	writerLabels := []string{endpointLabel, databaseLabel, topicPathLabel, vectors.writerName}
+	vectors.sending = writerCounter("sending", "messages", "{message}", writerLabels...)
+	vectors.sendingBytes = writerCounter("sending", "bytes", "By", writerLabels...)
+	vectors.written = writerCounter("written", "messages", "{message}", writerLabels...)
+	vectors.writerSessionErrors = writerCounter("session", "errors", "{error}",
+		append(writerLabels, "retry_decision", "status_code", vectors.errorType)...)
 
 	return &vectors
 }
 
 type topicCounterVectors struct {
-	detailer                                  trace.Detailer
+	detailer, writerDetailer                  trace.Detailer
 	descriptors                               bool
-	readerName, errorType                     string
+	readerName, writerName, errorType         string
 	received, delivered, bytes, sessionErrors CounterVec
+
+	sending, sendingBytes, written, writerSessionErrors CounterVec
 }
 
 func (v *topicCounterVectors) bind(driver topicDriver) (t trace.Topic) {
@@ -128,12 +142,12 @@ func (v *topicCounterVectors) bind(driver topicDriver) (t trace.Topic) {
 			if count <= 0 || v.detailer.Details()&events == 0 {
 				return
 			}
-			key := topicCounterKey{consumer: info.Consumer, readerName: normalizeTopicReaderName(info.ReaderName), topic: topic}
+			key := topicCounterKey{consumer: info.Consumer, name: normalizeTopicClientName(info.ReaderName), topic: topic}
 			add, ok := counters.bindings.Get(key)
 			if !ok {
 				values := v.labels(driver, info)
 				if topicLabel {
-					values["topic"] = topic
+					values[topicPathLabel] = topic
 				}
 				add = counters.bind(key, vec.With(values))
 			}
@@ -161,27 +175,27 @@ func (v *topicCounterVectors) bind(driver topicDriver) (t trace.Topic) {
 			if !info.Reader.Listener || info.Error == nil || v.detailer.Details()&trace.TopicListenerStreamEvents == 0 {
 				return
 			}
-			values := v.labels(driver, info.Reader)
-			values["retry_decision"] = "stop"
-			if info.Retry {
-				values["retry_decision"] = "retry"
-			}
-			values["status_code"], values[v.errorType] = topicErrorLabels(info.Error)
-			v.sessionErrors.With(values).Inc()
+			v.sessionErrors.With(v.sessionErrorLabels(v.labels(driver, info.Reader), info.Retry, info.Error)).Inc()
 		}
 	}
+	v.bindWriter(driver, &t)
 
 	return t
 }
 
+func (v *topicCounterVectors) sessionErrorLabels(values map[string]string, retry bool, err error) map[string]string {
+	values["retry_decision"] = "stop"
+	if retry {
+		values["retry_decision"] = "retry"
+	}
+	values["status_code"], values[v.errorType] = topicErrorLabels(err)
+
+	return values
+}
+
 func (v *topicCounterVectors) labels(driver topicDriver, info trace.TopicReaderInfo) map[string]string {
-	database := driver.Name()
-	if database != "" {
-		database = path.Clean("/" + database)
-	}
-	values := map[string]string{
-		endpointLabel: driver.Endpoint(), databaseLabel: database, v.readerName: normalizeTopicReaderName(info.ReaderName),
-	}
+	values := driverLabels(driver)
+	values[v.readerName] = normalizeTopicClientName(info.ReaderName)
 	if info.Consumer != "" || !v.descriptors {
 		values[consumerLabel] = info.Consumer
 	}
@@ -189,7 +203,16 @@ func (v *topicCounterVectors) labels(driver topicDriver, info trace.TopicReaderI
 	return values
 }
 
-func normalizeTopicReaderName(name string) string {
+func driverLabels(driver topicDriver) map[string]string {
+	database := driver.Name()
+	if database != "" {
+		database = path.Clean("/" + database)
+	}
+
+	return map[string]string{endpointLabel: driver.Endpoint(), databaseLabel: database}
+}
+
+func normalizeTopicClientName(name string) string {
 	if name == "" {
 		return "default"
 	}
