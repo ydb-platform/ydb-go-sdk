@@ -594,7 +594,7 @@ func (b *Balancer) banWithReason(ctx context.Context, connection *balancerConn, 
 
 	gtrace.DriverOnConnBan(
 		b.driverConfig.Trace(), &ctx,
-		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer.(*Balancer).ban"),
+		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer.(*Balancer).banWithReason"),
 		connection.Endpoint(), connection.State(), cause,
 	)(state.Banned)
 }
