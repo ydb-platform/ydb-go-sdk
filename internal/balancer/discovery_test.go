@@ -23,6 +23,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/state"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery"
 	discoveryConfig "github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery/config"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/mock"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
@@ -93,6 +94,143 @@ func TestAdaptiveDiscovery(t *testing.T) {
 	d.waitCanceled(pollD)
 }
 
+func TestAdaptiveConnectionsGrowDuringDiscoveryPoll(t *testing.T) {
+	nodeIDs := make([]uint32, 13)
+	for i := range nodeIDs {
+		nodeIDs[i] = uint32(i + 1)
+	}
+	d := newDiscoveryTestWithNodes(t, time.Minute, "A", nodeIDs,
+		config.WithBalancer(userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 12)),
+	)
+	b := d.balancer
+	poll := d.next("A")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	var held []*balancerConn
+	defer func() {
+		for _, cc := range held {
+			b.releaseConn(cc)
+		}
+	}()
+	reserve := func(total int) {
+		t.Helper()
+		for len(held) < total {
+			cc, err := b.acquireConn(ctx)
+			require.NoError(t, err)
+			held = append(held, cc)
+		}
+	}
+
+	initial := activeNodeIDs(b)
+	require.Len(t, initial, 2)
+	reserve(49)
+	require.Equal(t, initial, activeNodeIDs(b))
+	reserve(50)
+	grown := activeNodeIDs(b)
+	require.Len(t, grown, 4)
+	require.Subset(t, grown, initial)
+
+	previous := b.connections()
+	previousElection := previous.snapshot.Load()
+	discovered := previous.All()
+	endpoints := make([]endpoint.Endpoint, 0, len(discovered))
+	for _, cc := range discovered {
+		endpoints = append(endpoints, cc.Endpoint())
+	}
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints[:1], ""))
+	require.Len(t, activeNodeIDs(b), 1)
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
+	require.Len(t, activeNodeIDs(b), 4)
+
+	d.clock.Advance(time.Second - time.Nanosecond)
+	reserve(100)
+	require.Len(t, activeNodeIDs(b), 4)
+	for _, cc := range held[98:] {
+		b.releaseConn(cc)
+	}
+	held = held[:98]
+	d.clock.Advance(time.Nanosecond)
+	// A reservation made before discovery can finish selecting after the new state is published.
+	b.maybeGrow(previous, 100)
+	require.Same(t, previousElection, previous.snapshot.Load())
+	reserve(99)
+	require.Len(t, activeNodeIDs(b), 4)
+	reserve(100)
+	require.Len(t, activeNodeIDs(b), 6)
+
+	for _, step := range []struct{ load, before, after int }{
+		{150, 6, 8}, {200, 8, 11}, {275, 11, 12},
+	} {
+		d.clock.Advance(time.Second)
+		reserve(step.load - 1)
+		require.Len(t, activeNodeIDs(b), step.before)
+		reserve(step.load)
+		require.Len(t, activeNodeIDs(b), step.after)
+	}
+
+	capped := b.connections().snapshot.Load()
+	d.clock.Advance(time.Second)
+	reserve(300)
+	require.Same(t, capped, b.connections().snapshot.Load())
+
+	d.close()
+	d.waitCanceled(poll)
+}
+
+func TestAdaptiveConnectionsShrinkOnDiscovery(t *testing.T) {
+	deadlines, opt := discoveryDeadlines()
+	d := newDiscoveryTestWithNodes(t, time.Minute, "A", []uint32{1, 2, 3, 4}, opt)
+	b := d.balancer
+	poll := d.next("A")
+	var held []*balancerConn
+	setLoad := func(n int) {
+		t.Helper()
+		for len(held) < n {
+			cc, err := b.acquireConn(t.Context())
+			require.NoError(t, err)
+			held = append(held, cc)
+		}
+		for _, cc := range held[n:] {
+			b.releaseConn(cc)
+		}
+		held = held[:n]
+	}
+	defer setLoad(0)
+	setLoad(60)
+	require.Len(t, activeNodeIDs(b), 4)
+	setLoad(59)
+
+	d.expire(poll, deadlines, time.Minute)
+	poll = d.next("A")
+	require.Len(t, activeNodeIDs(b), 4, "a peak of 15 RPCs per endpoint keeps the set")
+	d.clock.Advance(10 * time.Second)
+	poll.reply <- discoveryReply{hash: "B", node: 1}
+	poll = d.next("B")
+	require.Len(t, activeNodeIDs(b), 4, "a quick topology update must not shrink the set")
+
+	d.expire(poll, deadlines, time.Minute)
+	poll = d.next("B")
+	require.Len(t, activeNodeIDs(b), 3)
+	d.expire(poll, deadlines, time.Minute)
+	poll = d.next("B")
+	require.Len(t, activeNodeIDs(b), 3, "long-running RPCs still count after shrinking")
+	setLoad(0)
+	d.expire(poll, deadlines, time.Minute)
+	poll = d.next("B")
+	require.Len(t, activeNodeIDs(b), 3, "the previous sample was busy")
+	d.clock.Advance(time.Minute)
+	selections := 0
+	b.shuffle = func(int, func(int, int)) { selections++ }
+	poll.reply <- discoveryReply{hash: "C", node: 1}
+	poll = d.next("C")
+	require.Equal(t, 1, selections, "full discovery should select the smaller set in one pass")
+	require.Len(t, activeNodeIDs(b), 2)
+	d.expire(poll, deadlines, time.Minute)
+	d.next("C")
+	require.Len(t, activeNodeIDs(b), 2)
+}
+
 func TestDiscoveryRateLimitsFastPolls(t *testing.T) {
 	const interval = 10 * time.Second
 	d := newDiscoveryTest(t, interval, "A")
@@ -141,7 +279,8 @@ func TestDiscoveryPollErrorRecovery(t *testing.T) {
 	d.advance(time.Second)
 	full := d.next("")
 	require.True(t, banned.banned.Load())
-	require.Equal(t, []uint32{1}, activeNodeIDs(d.balancer))
+	require.Empty(t, activeNodeIDs(d.balancer))
+	require.Same(t, banned, d.balancer.connections().Next())
 	full.reply <- discoveryReply{hash: "B", node: 2}
 	poll := d.next("B")
 	d.clock.Advance(500 * time.Millisecond)

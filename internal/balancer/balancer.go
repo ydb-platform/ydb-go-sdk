@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/ydb-platform/ydb-go-genproto/Ydb_Discovery_V1"
 	"google.golang.org/grpc"
@@ -79,16 +80,21 @@ type Balancer struct {
 	// An empty snapshot means the balancer is open with no endpoints. Nil means closed.
 	connectionsState atomic.Pointer[connectionsState]
 	shuffle          func(int, func(int, int))
+	now              func() time.Time
+	inFlight         atomic.Int64 // RPCs reserved by this balancer, including streams.
+	busy             atomic.Bool  // Load reached the scale-down threshold between discovery samples.
 
 	// mu serializes snapshot publication, ban updates and shutdown.
-	mu sync.Mutex
+	mu         sync.Mutex
+	nextShrink time.Time
 }
 
 func (b *Balancer) clusterDiscovery(ctx context.Context, cfg *discoveryConfig.Config) error {
+	b.now = cfg.Clock().Now
 	schedule := &discoverySchedule{interval: cfg.Interval()}
 	b.discover = func(ctx context.Context, cc *grpc.ClientConn, hash discovery.Hash) (discovery.Snapshot, error) {
 		if hash.SupportsLongPolling() {
-			schedule.nextPoll = cfg.Clock().Now().Add(minPollInterval)
+			schedule.nextPoll = b.now().Add(minPollInterval)
 		}
 
 		return discovery.Discover(ctx, Ydb_Discovery_V1.NewDiscoveryServiceClient(cc), cfg, hash)
@@ -303,8 +309,12 @@ func (b *Balancer) clearBans(ctx context.Context) {
 			allowed = append(allowed, cc)
 		}
 	}
-	if slices.ContainsFunc(allowed, func(cc *balancerConn) bool { return !cc.priority.Excluded }) {
-		b.refreshActiveSet(current)
+	if current != nil {
+		next := *current.snapshot.Load()
+		shrunk := b.maybeShrink(&next)
+		if shrunk || slices.ContainsFunc(allowed, func(cc *balancerConn) bool { return !cc.priority.Excluded }) {
+			b.refreshActiveSet(current, next)
+		}
 	}
 	b.mu.Unlock()
 
@@ -394,6 +404,7 @@ func newBalancer(driverConfig *config.Config, pool *conn.Pool) *Balancer {
 		address:         "ydb:///" + driverConfig.Endpoint(),
 		localDCDetector: detectLocalDC,
 		shuffle:         rand.Shuffle,
+		now:             time.Now,
 	}
 
 	b.connectionsState.Store(&connectionsState{})
@@ -455,7 +466,7 @@ func (b *Balancer) Invoke(
 	opts ...grpc.CallOption,
 ) error {
 	return b.wrapCall(ctx, func(ctx context.Context, cc *balancerConn) error {
-		defer cc.InFlight.Add(-1)
+		defer b.releaseConn(cc)
 
 		return cc.Invoke(ctx, method, args, reply, opts...)
 	})
@@ -469,7 +480,7 @@ func (b *Balancer) NewStream(
 ) (grpc.ClientStream, error) {
 	var stream grpc.ClientStream
 	if err := b.wrapCall(ctx, func(ctx context.Context, cc *balancerConn) error {
-		finish := sync.OnceFunc(func() { cc.InFlight.Add(-1) })
+		finish := sync.OnceFunc(func() { b.releaseConn(cc) })
 		inner, err := cc.NewStream(ctx, desc, method, append(opts, grpc.OnFinish(func(error) {
 			finish()
 		}))...)
@@ -537,28 +548,35 @@ func (b *Balancer) acquireConn(ctx context.Context) (c *balancerConn, err error)
 		}
 	}()
 
-	c, err = b.selectConnection(ctx)
+	current := b.connections()
+	c, err = current.selectConnection(ctx, b.policy.MaxConnections())
 	if err != nil {
 		return nil, err
 	}
 	c.InFlight.Add(1)
+	if load := b.inFlight.Add(1); load >= initialActiveTarget*activeShrinkLoad {
+		b.maybeGrow(current, load)
+	}
 
 	return c, nil
 }
 
-func (b *Balancer) selectConnection(ctx context.Context) (*balancerConn, error) {
+func (b *Balancer) releaseConn(c *balancerConn) {
+	c.InFlight.Add(-1)
+	b.inFlight.Add(-1)
+}
+
+func (s *connectionsState) selectConnection(ctx context.Context, limit int) (*balancerConn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, xerrors.WithStackTrace(err)
 	}
 
-	state := b.connections()
-
-	if state == nil {
+	if s == nil {
 		return nil, xerrors.WithStackTrace(errBalancerClosed)
 	}
 
 	if nodeID, ok := endpoint.ContextNodeID(ctx); ok {
-		connection := state.connByNodeID[nodeID]
+		connection := s.connByNodeID[nodeID]
 		if connection != nil && !connection.banned.Load() {
 			return connection, nil
 		}
@@ -566,9 +584,12 @@ func (b *Balancer) selectConnection(ctx context.Context) (*balancerConn, error) 
 			return nil, xerrors.WithStackTrace(fmt.Errorf("%w: pinned node %d is not available", ErrNoEndpoints, nodeID))
 		}
 	}
-	c := state.Next()
+	c := s.Next()
 	if c == nil {
 		return nil, xerrors.WithStackTrace(ErrNoEndpoints)
+	}
+	if unavailable := xcontext.UnavailableNodes(ctx); slices.Contains(unavailable, c.priority.Key.NodeID) {
+		c = s.retryCandidate(c, unavailable, limit)
 	}
 
 	return c, nil
@@ -599,11 +620,9 @@ func (b *Balancer) markBanned(connection *balancerConn) bool {
 	if candidate == nil || candidate.first != connection.first || candidate.banned.Swap(true) {
 		return false
 	}
-	if candidate.priority.Excluded ||
-		b.policy.MaxConnections() > 0 && !slices.Contains(current.snapshot.Load().active, candidate) {
-		return true
+	if index := slices.Index(current.snapshot.Load().active, candidate); index >= 0 {
+		b.replaceBanned(current, index)
 	}
-	b.refreshActiveSet(current)
 
 	return true
 }

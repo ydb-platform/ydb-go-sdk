@@ -2,6 +2,7 @@ package balancer
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -38,11 +39,11 @@ func TestSelectActiveEndpointsUnlimited(t *testing.T) {
 
 	require.True(t, b.markBanned(all[0]))
 	require.Same(t, all[2], current.Next())
-	require.Same(t, &active[0], &current.snapshot.Load().active[0])
+	require.Equal(t, []*balancerConn{all[2]}, current.snapshot.Load().active)
 
 	b.clearBans(ctx)
 	require.Same(t, all[0], current.Next())
-	require.Same(t, &active[0], &current.snapshot.Load().active[0])
+	require.ElementsMatch(t, active, current.snapshot.Load().active)
 
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{fallback, excluded}, "local"))
 	next := b.connections()
@@ -69,11 +70,11 @@ func TestSelectActiveEndpointsUsesPriorityBeforeStickiness(t *testing.T) {
 
 	selected, selectedPriorities := selectActiveEndpoints(
 		t, makeConnectionsState(previous),
-		endpoints, priorities, 3, noShuffle,
+		endpoints, priorities, 2, noShuffle,
 	)
 
-	require.Equal(t, []endpoint.Endpoint{endpoints[1], endpoints[0], endpoints[2]}, selected)
-	require.Equal(t, []policy.EndpointPriority{priorities[1], priorities[0], priorities[2]}, selectedPriorities)
+	require.Equal(t, []endpoint.Endpoint{endpoints[1], endpoints[0]}, selected)
+	require.Equal(t, []policy.EndpointPriority{priorities[1], priorities[0]}, selectedPriorities)
 }
 
 func TestSelectActiveEndpointsFillsFromFallbackPriority(t *testing.T) {
@@ -134,10 +135,10 @@ func TestSelectActiveEndpointsUsesPriorityBeforePreviousBans(t *testing.T) {
 
 	selected, _ := selectActiveEndpoints(
 		t, makeConnectionsState(previous),
-		endpoints, priorities, 3, noShuffle,
+		endpoints, priorities, 2, noShuffle,
 	)
 
-	require.Equal(t, []endpoint.Endpoint{endpoints[1], endpoints[0], endpoints[2]}, selected)
+	require.Equal(t, []endpoint.Endpoint{endpoints[1], endpoints[0]}, selected)
 }
 
 func TestSelectActiveEndpointsExcludesIneligibleEndpoints(t *testing.T) {
@@ -201,6 +202,29 @@ func TestSelectActiveEndpointsDoesNotTreatPinnedOverflowAsSticky(t *testing.T) {
 	)
 
 	require.Equal(t, []endpoint.Endpoint{endpoints[1]}, selected)
+}
+
+func TestMaybeGrowKeepsNewerSnapshot(t *testing.T) {
+	b := newTestBalancer(t, config.New())
+	require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), activeSetEndpoints(1, 2, 3, 4, 5), ""))
+	current := b.connections()
+	require.Len(t, current.snapshot.Load().active, 2)
+
+	var published *electionSnapshot
+	now := b.now
+	b.now = func() time.Time {
+		b.now = now
+		// Publish a new snapshot while the outer attempt still holds the old one.
+		b.maybeGrow(current, 50)
+		published = current.snapshot.Load()
+
+		return now()
+	}
+
+	b.maybeGrow(current, 50)
+	require.NotNil(t, published)
+	require.Len(t, published.active, 4)
+	require.Same(t, published, current.snapshot.Load())
 }
 
 func selectActiveEndpoints(
