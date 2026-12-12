@@ -18,6 +18,14 @@ func (b *endpointBan) Load() bool {
 	return b.reasons.Load() != 0
 }
 
+func (b *endpointBan) Store(banned bool) {
+	var reason uint32
+	if banned {
+		reason = banFailure
+	}
+	b.reasons.Store(reason)
+}
+
 type balancerConn struct {
 	*conn.Conn
 

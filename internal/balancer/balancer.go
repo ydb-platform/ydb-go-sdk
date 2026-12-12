@@ -299,7 +299,7 @@ func (b *Balancer) clearBans(ctx context.Context) {
 	current := b.connections()
 	for _, cc := range current.All() {
 		if cc.banned.Load() {
-			cc.banned.reasons.Store(0)
+			cc.banned.Store(false)
 			allowed = append(allowed, cc)
 		}
 	}
