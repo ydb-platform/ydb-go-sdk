@@ -54,7 +54,8 @@ func discoveryRanks(previous *connectionsState) map[endpoint.Key]activeSelection
 
 func (b *Balancer) refreshActiveSet(current *connectionsState) {
 	next := *current.snapshot.Load()
-	current.Refresh(next, b.selectActive(current, activeRanks(current), next.activeTarget))
+	next.active = b.selectActive(current, activeRanks(current), next.activeTarget)
+	current.Refresh(next)
 }
 
 func (b *Balancer) replaceBanned(current *connectionsState, index int) {
@@ -66,7 +67,8 @@ func (b *Balancer) replaceBanned(current *connectionsState, index int) {
 			active = append(active, spare)
 		}
 	}
-	current.Refresh(next, active)
+	next.active = active
+	current.Refresh(next)
 }
 
 func (s *connectionsState) bestSpare() *balancerConn {
@@ -92,15 +94,20 @@ func (s *connectionsState) bestSpare() *balancerConn {
 	return best
 }
 
+func (b *Balancer) capActiveTarget(target int) int {
+	if limit := b.policy.MaxConnections(); limit > 0 {
+		return min(target, limit)
+	}
+
+	return target
+}
+
 func (b *Balancer) maybeGrow(current *connectionsState, load int64) {
 	snapshot := current.snapshot.Load()
 	if load < int64(snapshot.activeTarget)*activeLoadPerConn {
 		return
 	}
-	limit := current.eligible
-	if cap := b.policy.MaxConnections(); cap > 0 {
-		limit = min(limit, cap)
-	}
+	limit := b.capActiveTarget(current.eligible)
 	if snapshot.activeTarget >= limit || b.now().Before(snapshot.nextGrowth) || !b.mu.TryLock() {
 		return
 	}
@@ -114,11 +121,11 @@ func (b *Balancer) maybeGrow(current *connectionsState, load int64) {
 	// https://github.com/googleapis/google-cloud-go/blob/spanner/v1.96.1/spanner/dynamic_channel_pool.go#L649-L663
 	step := max(2, (3*target+9)/10)
 	target += min(step, limit-target)
-	active := b.selectActive(current, activeRanks(current), target)
 	current.Refresh(electionSnapshot{
+		active:       b.selectActive(current, activeRanks(current), target),
 		activeTarget: target,
 		nextGrowth:   b.now().Add(activeGrowthDelay),
-	}, active)
+	})
 }
 
 func (b *Balancer) selectActive(

@@ -634,9 +634,7 @@ func testBalancerConn(t testing.TB, e endpoint.Endpoint, banned bool) *balancerC
 	cc, err := pool.Get(e)
 	require.NoError(t, err)
 	c := newBalancerConn(cc, policy.EndpointPriority{Key: e.Key()}, nil)
-	if banned {
-		c.banned.Store(true)
-	}
+	c.banned.Store(banned)
 
 	return c
 }
