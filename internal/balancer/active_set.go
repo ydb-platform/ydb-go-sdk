@@ -8,11 +8,13 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 )
 
-// Start with a pair so P2C has a choice. Use Spanner's scale-up threshold and let
+// Start with a pair so P2C has a choice. Use Spanner's load thresholds and let
 // gRPC's idle timeout close unused transports. See https://docs.cloud.google.com/spanner/docs/sessions#go
 const (
 	initialActiveTarget = 2
 	activeLoadPerConn   = 25
+	activeShrinkLoad    = 15
+	activeShrinkDelay   = time.Minute
 	activeGrowthDelay   = time.Second // Give new endpoints time to take traffic from the burst.
 )
 
@@ -63,7 +65,7 @@ func (b *Balancer) replaceBanned(current *connectionsState, index int) {
 	active := slices.Delete(slices.Clone(next.active), index, index+1)
 	// A set below target already contains every healthy eligible endpoint.
 	if len(next.active) == next.activeTarget && len(next.active) < current.eligible {
-		if spare := current.bestSpare(); spare != nil {
+		if spare := current.bestSpare(nil); spare != nil {
 			active = append(active, spare)
 		}
 	}
@@ -71,12 +73,31 @@ func (b *Balancer) replaceBanned(current *connectionsState, index int) {
 	current.Refresh(next)
 }
 
-func (s *connectionsState) bestSpare() *balancerConn {
+// UNAVAILABLE can be specific to the operation. Try another peer for this
+// retry without banning the node or changing the active set for other RPCs.
+func (s *connectionsState) retryCandidate(chosen *balancerConn, unavailable []uint32, limit int) *balancerConn {
+	for _, cc := range s.snapshot.Load().rpcCandidates {
+		if !slices.Contains(unavailable, cc.priority.Key.NodeID) {
+			return cc
+		}
+	}
+	if limit > 0 && len(unavailable) >= limit {
+		return chosen
+	}
+	if spare := s.bestSpare(unavailable); spare != nil && spare.priority.Priority == chosen.priority.Priority {
+		return spare
+	}
+
+	return chosen
+}
+
+func (s *connectionsState) bestSpare(unavailable []uint32) *balancerConn {
 	ranks := activeRanks(s)
 	var best *balancerConn
 	peers := 0
 	for _, cc := range s.discovered {
-		if cc.banned.Load() || s.excluded(cc) || ranks[cc.priority.Key] == previouslyActiveRank {
+		if cc.banned.Load() || s.excluded(cc) || ranks[cc.priority.Key] == previouslyActiveRank ||
+			slices.Contains(unavailable, cc.priority.Key.NodeID) {
 			continue
 		}
 		switch {
@@ -104,6 +125,9 @@ func (b *Balancer) capActiveTarget(target int) int {
 
 func (b *Balancer) maybeGrow(current *connectionsState, load int64) {
 	snapshot := current.snapshot.Load()
+	if load >= int64(snapshot.activeTarget)*activeShrinkLoad && !b.busy.Load() {
+		b.busy.Store(true)
+	}
 	if load < int64(snapshot.activeTarget)*activeLoadPerConn {
 		return
 	}
@@ -121,11 +145,42 @@ func (b *Balancer) maybeGrow(current *connectionsState, load int64) {
 	// https://github.com/googleapis/google-cloud-go/blob/spanner/v1.96.1/spanner/dynamic_channel_pool.go#L649-L663
 	step := max(2, (3*target+9)/10)
 	target += min(step, limit-target)
+	b.resize(current, target)
+}
+
+func (b *Balancer) resize(current *connectionsState, target int) {
+	now := b.now()
+	b.nextShrink = now.Add(activeShrinkDelay)
+	b.busy.Store(b.inFlight.Load() >= int64(target)*activeShrinkLoad)
 	current.Refresh(electionSnapshot{
 		active:       b.selectActive(current, activeRanks(current), target),
 		activeTarget: target,
-		nextGrowth:   b.now().Add(activeGrowthDelay),
+		nextGrowth:   now.Add(activeGrowthDelay),
 	})
+}
+
+// Discovery can return immediately on topology changes. Only a full quiet
+// interval allows us to remove endpoints from rotation.
+func (b *Balancer) maybeShrink() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	current := b.connections()
+	if current == nil {
+		return
+	}
+	target := current.snapshot.Load().activeTarget
+	if target <= initialActiveTarget || b.now().Before(b.nextShrink) {
+		return
+	}
+	busy := b.inFlight.Load() >= int64(target)*activeShrinkLoad
+	if b.busy.Swap(busy) || busy {
+		b.nextShrink = b.now().Add(activeShrinkDelay)
+
+		return
+	}
+	// Removing a quarter keeps the average below the growth threshold.
+	b.resize(current, target-max(1, target/4))
 }
 
 func (b *Balancer) selectActive(

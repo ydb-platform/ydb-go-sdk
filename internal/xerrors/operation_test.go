@@ -11,6 +11,13 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/backoff"
 )
 
+func TestUnavailableNodeID(t *testing.T) {
+	err := Operation(WithStatusCode(Ydb.StatusIds_UNAVAILABLE), WithNodeID(42))
+	require.EqualValues(t, 42, UnavailableNodeID(fmt.Errorf("wrapped: %w", err)))
+	require.Zero(t, UnavailableNodeID(Operation(WithStatusCode(Ydb.StatusIds_OVERLOADED), WithNodeID(42))))
+	require.Zero(t, UnavailableNodeID(Operation(WithStatusCode(Ydb.StatusIds_UNAVAILABLE))))
+}
+
 func TestIsOperationError(t *testing.T) {
 	for _, tt := range []struct {
 		err   error
