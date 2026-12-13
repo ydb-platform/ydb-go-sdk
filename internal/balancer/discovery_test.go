@@ -221,7 +221,7 @@ func TestAdaptiveConnectionsShrinkOnDiscovery(t *testing.T) {
 	require.Len(t, activeNodeIDs(b), 3, "the previous sample was busy")
 	d.clock.Advance(time.Minute)
 	selections := 0
-	b.shuffle = func(int, func(int, int)) { selections++ }
+	b.shuffle = func([]*balancerConn) { selections++ }
 	poll.reply <- discoveryReply{hash: "C", node: 1}
 	poll = d.next("C")
 	require.Equal(t, 1, selections, "full discovery should select the smaller set in one pass")

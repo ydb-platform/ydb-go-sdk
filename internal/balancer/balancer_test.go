@@ -258,16 +258,22 @@ func TestBanReplacesActiveNode(t *testing.T) {
 	require.Equal(t, []uint32{2, 3}, activeNodeIDs(b))
 	b.ban(ctx, second, errors.New("overloaded"))
 	require.Same(t, pinned, b.connections().Next())
+	require.Equal(t, []uint32{3}, activeNodeIDs(b))
+
+	b.ban(ctx, pinned, errors.New("overloaded"))
+	require.Empty(t, activeNodeIDs(b))
+	require.Same(t, first, b.connections().Next(), "allow eligible nodes when all are banned")
 	_, err = b.nextConn(endpoint.WithNodeID(ctx, 1, endpoint.WithFallback(false)))
 	require.ErrorIs(t, err, ErrNoEndpoints)
 
-	b.ban(ctx, pinned, errors.New("overloaded"))
-	require.ElementsMatch(t, []uint32{2, 3}, activeNodeIDs(b))
-	require.Same(t, second, b.connections().Next(), "keep the last candidates when all eligible nodes are banned")
 	b.clearBans(ctx)
-	require.ElementsMatch(t, []uint32{2, 3}, activeNodeIDs(b))
-	b.ban(ctx, pinned, errors.New("overloaded"))
-	require.ElementsMatch(t, []uint32{1, 2}, activeNodeIDs(b))
+	require.Len(t, activeNodeIDs(b), 2)
+	selected := b.connections().Next()
+	require.False(t, selected.banned.Load())
+	b.ban(ctx, selected, errors.New("overloaded"))
+	replacement := b.connections().Next()
+	require.NotNil(t, replacement)
+	require.NotSame(t, selected, replacement)
 }
 
 func TestBanReplacesActiveNodeByPriority(t *testing.T) {
@@ -307,7 +313,7 @@ func TestRPCReachesRecoveredNodeBeforeDiscovery(t *testing.T) {
 		target int
 	}{
 		{name: "default", target: 2},
-		{name: "capped", cap: 1, target: 1},
+		{name: "capped", cap: 2, target: 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -476,7 +482,7 @@ func TestDiscoveryRestoresPreferredActiveNode(t *testing.T) {
 
 			fallback, err := b.acquireConn(ctx)
 			require.NoError(t, err)
-			defer fallback.InFlight.Add(-1)
+			defer b.releaseConn(fallback)
 			require.Contains(t, []uint32{3, 4}, fallback.NodeID())
 
 			if refresh.full {
@@ -501,9 +507,15 @@ func TestDiscoveryRestoresPreferredActiveNode(t *testing.T) {
 
 func TestAcquireConnDoesNotWaitForDiscoveryLock(t *testing.T) {
 	ctx := t.Context()
-	cfg := config.New(config.WithBalancer(userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 2)))
+	cfg := config.New(config.WithBalancer(userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 4)))
 	b := newTestBalancer(t, cfg)
-	require.NoError(t, b.applyDiscoveredEndpoints(ctx, activeSetEndpoints(1, 2, 3), ""))
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, activeSetEndpoints(1, 2, 3, 4), ""))
+	for range 49 {
+		cc, err := b.acquireConn(ctx)
+		require.NoError(t, err)
+		defer b.releaseConn(cc)
+	}
+	require.Len(t, activeNodeIDs(b), 2)
 
 	b.mu.Lock()
 	defer b.mu.Unlock()

@@ -184,6 +184,7 @@ func TestDiscoveryRetainsActivePinnedStream(t *testing.T) {
 	original := b.connections().connByNodeID[2]
 	require.EqualValues(t, 1, original.InFlight.Load())
 	require.NotContains(t, b.connections().snapshot.Load().active, original)
+	require.EqualValues(t, 1, b.inFlight.Load())
 
 	updatedAt := node2.LastUpdated().Add(time.Minute)
 	refreshed := []endpoint.Endpoint{
@@ -647,10 +648,13 @@ func testBalancerConn(t testing.TB, e endpoint.Endpoint, banned bool) *balancerC
 }
 
 func makeConnectionsState(connections []*balancerConn) *connectionsState {
+	b := &Balancer{shuffle: noShuffle, now: time.Now}
+	var snapshot electionSnapshot
+	b.setActiveTarget(&snapshot, len(connections))
 	previous := &connectionsState{}
-	previous.snapshot.Store(&electionSnapshot{activeTarget: len(connections)})
+	previous.snapshot.Store(&snapshot)
 
-	return (&Balancer{shuffle: noShuffle}).makeConnectionsState(previous, connections)
+	return b.makeConnectionsState(previous, connections)
 }
 
 func (b *Balancer) newConnectionsStateWithPolicy(

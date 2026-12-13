@@ -1,6 +1,7 @@
 package balancer
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -178,7 +179,7 @@ func TestActiveExcludedPinDoesNotConsumeSelectionSlot(t *testing.T) {
 	pinned.InFlight.Add(1)
 	previous := makeConnectionsState([]*balancerConn{pinned})
 
-	for _, shuffle := range []func(int, func(int, int)){noShuffle, reverseShuffle} {
+	for _, shuffle := range []func([]*balancerConn){noShuffle, reverseShuffle} {
 		selected, got := selectActiveEndpoints(t, previous, endpoints, priorities, 2, shuffle)
 		require.ElementsMatch(t, endpoints[:2], selected)
 		require.ElementsMatch(t, priorities[:2], got)
@@ -204,6 +205,28 @@ func TestSelectActiveEndpointsDoesNotTreatPinnedOverflowAsSticky(t *testing.T) {
 	)
 
 	require.Equal(t, endpoints[1:3], selected)
+}
+
+func TestAdaptiveConnectionsReusePeersAfterShrink(t *testing.T) {
+	b := newTestBalancer(t, config.New())
+	now := time.Now()
+	b.now = func() time.Time { return now }
+	endpoints := activeSetEndpoints(1, 2, 3, 4, 5, 6, 7, 8)
+	require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), endpoints, ""))
+	b.maybeGrow(b.connections(), 50)
+	peak := activeNodeIDs(b)
+	require.Len(t, peak, 4)
+
+	slices.Reverse(endpoints)
+	for _, want := range []int{3, 2} {
+		now = now.Add(time.Minute)
+		require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), endpoints, ""))
+		require.Len(t, activeNodeIDs(b), want)
+	}
+
+	now = now.Add(time.Second)
+	b.maybeGrow(b.connections(), 50)
+	require.ElementsMatch(t, peak, activeNodeIDs(b))
 }
 
 func TestMaybeGrowKeepsNewerSnapshot(t *testing.T) {
@@ -235,7 +258,7 @@ func selectActiveEndpoints(
 	endpoints []endpoint.Endpoint,
 	priorities []policy.EndpointPriority,
 	limit int,
-	shuffle func(int, func(int, int)),
+	shuffle func([]*balancerConn),
 ) ([]endpoint.Endpoint, []policy.EndpointPriority) {
 	connections := make([]*balancerConn, 0, len(endpoints))
 	for i, e := range endpoints {
@@ -273,10 +296,8 @@ func activeSetPriorities(endpoints []endpoint.Endpoint) []policy.EndpointPriorit
 	return result
 }
 
-func noShuffle(int, func(int, int)) {}
+func noShuffle([]*balancerConn) {}
 
-func reverseShuffle(n int, swap func(int, int)) {
-	for i, j := 0, n-1; i < j; i, j = i+1, j-1 {
-		swap(i, j)
-	}
+func reverseShuffle(candidates []*balancerConn) {
+	slices.Reverse(candidates)
 }

@@ -33,10 +33,11 @@ func SingleConn() policy.Policy {
 // the balancer tries to replace it from the last discovery response. If all
 // eligible endpoints are banned, ordinary RPCs can try any of them.
 //
-// [WithNodeID] can select an endpoint outside the active set. The driver
-// creates a gRPC channel on first use and retains it while discovery lists
-// the endpoint. The number of channels can therefore exceed the limit.
-// Zero disables the limit. Negative values are treated as zero.
+// [WithNodeID] and retries after a YDB UNAVAILABLE response can select
+// an endpoint outside the active set. The driver creates a gRPC channel
+// on first use and retains it while discovery lists the endpoint.
+// The number of channels can therefore exceed the limit.
+// With a zero or negative limit, the set can grow to all eligible endpoints.
 //
 // When creating a balancer, ydb.Open and Driver.With reject a limit of 1.
 // WithSharedBalancer uses the parent's balancer and ignores the local limit.
