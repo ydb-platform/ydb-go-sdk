@@ -15,6 +15,7 @@ type balancerConn struct {
 	*conn.Conn
 
 	priority policy.EndpointPriority
+	order    uint64
 	banned   atomic.Bool
 	// The first wrapper identifies uninterrupted membership in this balancer.
 	// Another driver can keep the channel alive after this balancer drops the node.
@@ -22,12 +23,16 @@ type balancerConn struct {
 }
 
 func newBalancerConn(cc *conn.Conn, priority policy.EndpointPriority, previous *balancerConn) *balancerConn {
-	first := cc
+	c := &balancerConn{Conn: cc, priority: priority, first: cc}
 	if previous != nil {
-		first = previous.first
+		c.first = previous.first
+		c.order = previous.order
+	} else {
+		// Reuse the same peers on repeated load spikes, even if discovery reorders them.
+		c.order = rand.Uint64()
 	}
 
-	return &balancerConn{Conn: cc, priority: priority, first: first}
+	return c
 }
 
 type connectionsState struct {

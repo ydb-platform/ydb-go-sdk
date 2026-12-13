@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -79,7 +78,7 @@ type Balancer struct {
 
 	// An empty snapshot means the balancer is open with no endpoints. Nil means closed.
 	connectionsState atomic.Pointer[connectionsState]
-	shuffle          func(int, func(int, int))
+	shuffle          func([]*balancerConn)
 	now              func() time.Time
 	inFlight         atomic.Int64 // RPCs reserved by this balancer, including streams.
 	busy             atomic.Bool  // Load reached the scale-down threshold between discovery samples.
@@ -403,7 +402,7 @@ func newBalancer(driverConfig *config.Config, pool *conn.Pool) *Balancer {
 		pool:            pool,
 		address:         "ydb:///" + driverConfig.Endpoint(),
 		localDCDetector: detectLocalDC,
-		shuffle:         rand.Shuffle,
+		shuffle:         shuffleCandidates,
 		now:             time.Now,
 	}
 

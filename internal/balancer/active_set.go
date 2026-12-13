@@ -164,7 +164,7 @@ func (b *Balancer) setActiveTarget(next *electionSnapshot, target int) {
 // interval allows us to remove endpoints from rotation.
 func (b *Balancer) maybeShrink(next *electionSnapshot) bool {
 	target := next.activeTarget
-	if target <= initialActiveTarget || b.nextShrink.IsZero() || b.now().Before(b.nextShrink) {
+	if target <= initialActiveTarget || b.now().Before(b.nextShrink) {
 		return false
 	}
 	busy := b.inFlight.Load() >= int64(target)*activeShrinkLoad
@@ -177,6 +177,12 @@ func (b *Balancer) maybeShrink(next *electionSnapshot) bool {
 	b.setActiveTarget(next, target-max(1, target/4))
 
 	return true
+}
+
+func shuffleCandidates(candidates []*balancerConn) {
+	slices.SortFunc(candidates, func(a, b *balancerConn) int {
+		return cmp.Compare(a.order, b.order)
+	})
 }
 
 func (b *Balancer) selectActive(
@@ -193,9 +199,7 @@ func (b *Balancer) selectActive(
 	if len(candidates) <= target {
 		return candidates
 	}
-	b.shuffle(len(candidates), func(i, j int) {
-		candidates[i], candidates[j] = candidates[j], candidates[i]
-	})
+	b.shuffle(candidates)
 	slices.SortStableFunc(candidates, func(a, b *balancerConn) int {
 		if a.priority.Priority != b.priority.Priority {
 			return cmp.Compare(a.priority.Priority, b.priority.Priority)
