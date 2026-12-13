@@ -38,6 +38,7 @@ import (
 
 	userBalancers "github.com/ydb-platform/ydb-go-sdk/v3/balancers"
 	"github.com/ydb-platform/ydb-go-sdk/v3/config"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/backoff"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer/policy"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/state"
@@ -46,6 +47,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/mock"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
+	"github.com/ydb-platform/ydb-go-sdk/v3/retry"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
@@ -148,7 +150,7 @@ func TestApplyDiscoveredEndpoints(t *testing.T) {
 	pin := endpoint.WithNodeID(ctx, 1, endpoint.WithFallback(false))
 	old, err := b.acquireConn(pin)
 	require.NoError(t, err)
-	defer old.InFlight.Add(-1)
+	defer b.releaseConn(old)
 
 	e3 := endpoint.New("e3.example:2135", endpoint.WithIPV6([]string{"2001:db8::3"}), endpoint.WithID(1))
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e2, e3}, ""))
@@ -243,10 +245,11 @@ func TestBanReplacesActiveNode(t *testing.T) {
 	endpoints := activeSetEndpoints(1, 2, 3, 4)
 	endpoints[3] = endpoints[3].Copy(endpoint.WithLocation("remote"))
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, endpoints[0].Location()))
+	b.connections().intN = func(int) int { return 0 }
 
 	pinned, err := b.acquireConn(endpoint.WithNodeID(ctx, 2, endpoint.WithFallback(false)))
 	require.NoError(t, err)
-	defer pinned.InFlight.Add(-1)
+	defer b.releaseConn(pinned)
 
 	first := b.connections().Next()
 	b.ban(ctx, first, errors.New("overloaded"))
@@ -256,15 +259,192 @@ func TestBanReplacesActiveNode(t *testing.T) {
 	b.ban(ctx, pinned, errors.New("overloaded"))
 	third := b.connections().Next()
 	require.EqualValues(t, 3, third.NodeID())
+
+	b.ban(ctx, third, errors.New("overloaded"))
+	require.Empty(t, activeNodeIDs(b))
 	_, err = b.nextConn(endpoint.WithNodeID(ctx, 1, endpoint.WithFallback(false)))
 	require.ErrorIs(t, err, ErrNoEndpoints)
 
-	b.ban(ctx, third, errors.New("overloaded"))
-	require.Same(t, third, b.connections().Next(), "keep the last candidate when all eligible nodes are banned")
 	b.clearBans(ctx)
-	require.Equal(t, []uint32{3}, activeNodeIDs(b))
-	b.ban(ctx, third, errors.New("overloaded"))
-	require.Same(t, first, b.connections().Next())
+	require.Len(t, activeNodeIDs(b), 1)
+	selected := b.connections().Next()
+	require.False(t, selected.banned.Load())
+	b.ban(ctx, selected, errors.New("overloaded"))
+	replacement := b.connections().Next()
+	require.NotNil(t, replacement)
+	require.NotSame(t, selected, replacement)
+}
+
+func TestBanReplacesActiveNodeByPriority(t *testing.T) {
+	ctx := t.Context()
+	p := userBalancers.Prefer(
+		userBalancers.PreferLocationsWithFallback(userBalancers.RandomChoice(), "local"),
+		func(candidate userBalancers.Endpoint) bool { return candidate.NodeID() != 1 },
+	)
+	b := newTestBalancer(t, config.New(config.WithBalancer(userBalancers.WithMaxConnections(p, 2))))
+	b.shuffle = noShuffle
+
+	endpoints := activeSetEndpoints(1, 2, 3, 4, 5)
+	for _, i := range []int{0, 2, 3, 4} {
+		endpoints[i] = endpoints[i].Copy(endpoint.WithLocation("local"))
+	}
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
+	require.ElementsMatch(t, []uint32{3, 4}, activeNodeIDs(b))
+
+	cause := errors.New("unavailable")
+	b.ban(ctx, b.connections().byKey(endpoints[2].Key()), cause)
+	require.ElementsMatch(t, []uint32{4, 5}, activeNodeIDs(b))
+
+	b.ban(ctx, b.connections().byKey(endpoints[3].Key()), cause)
+	require.ElementsMatch(t, []uint32{2, 5}, activeNodeIDs(b))
+	require.EqualValues(t, 5, b.connections().Next().NodeID())
+
+	b.ban(ctx, b.connections().byKey(endpoints[4].Key()), cause)
+	require.Equal(t, []uint32{2}, activeNodeIDs(b))
+	require.Equal(t, 2, b.connections().snapshot.Load().activeTarget)
+	require.EqualValues(t, 2, b.connections().Next().NodeID())
+}
+
+func TestRPCReachesRecoveredNodeBeforeDiscovery(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		cap    int
+		target int
+	}{
+		{name: "default", target: 2},
+		{name: "capped", cap: 1, target: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := t.Context()
+			p := userBalancers.PreferLocations(userBalancers.RandomChoice(), "local")
+			if test.cap > 0 {
+				p = userBalancers.WithMaxConnections(p, test.cap)
+			}
+			const unavailableMessage = "node unavailable"
+			unavailable := status.Error(codes.Unavailable, unavailableMessage)
+			endpoints := []endpoint.Endpoint{
+				endpoint.New("node-1", endpoint.WithID(1), endpoint.WithLocation("local")),
+				endpoint.New("node-2", endpoint.WithID(2), endpoint.WithLocation("local")),
+				endpoint.New("node-3", endpoint.WithID(3), endpoint.WithLocation("local")),
+				endpoint.New("node-4", endpoint.WithID(4), endpoint.WithLocation("local")),
+				endpoint.New("node-5", endpoint.WithID(5), endpoint.WithLocation("remote")),
+			}
+			var called string
+			recovered := false
+			cfg := config.New(config.WithBalancer(p), config.WithGrpcOptions(
+				grpc.WithTransportCredentials(insecure.NewCredentials()),
+				grpc.WithUnaryInterceptor(func(_ context.Context, _ string, _, _ any, cc *grpc.ClientConn,
+					_ grpc.UnaryInvoker, _ ...grpc.CallOption,
+				) error {
+					called = cc.Target()
+					if recovered && called == endpoints[0].Address() {
+						return nil
+					}
+
+					return unavailable
+				}),
+			))
+			b := newTestBalancer(t, cfg)
+			b.shuffle = noShuffle
+			require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
+			b.connections().intN = func(int) int { return 0 }
+			require.Equal(t, []uint32{1, 2}[:test.target], activeNodeIDs(b))
+
+			eligible := endpoints[:4]
+			for i, e := range eligible {
+				require.ErrorContains(t, b.Invoke(ctx, "/test/Method", nil, nil), unavailableMessage)
+				require.Equal(t, e.Address(), called)
+				snapshot := b.connections().snapshot.Load()
+				require.Equal(t, test.target, snapshot.activeTarget)
+				require.Len(t, snapshot.active, min(test.target, len(eligible)-i-1))
+				for _, active := range snapshot.active {
+					require.False(t, active.banned.Load())
+				}
+			}
+
+			recovered = true
+			var attempted []string
+			for i := range eligible {
+				b.connections().intN = func(n int) int { return min(i, n-1) }
+				err := b.Invoke(ctx, "/test/Method", nil, nil)
+				if called == endpoints[0].Address() {
+					require.NoError(t, err, "an evicted node can recover before discovery")
+				} else {
+					require.ErrorContains(t, err, unavailableMessage)
+				}
+				attempted = append(attempted, called)
+			}
+			require.ElementsMatch(t, []string{"node-1", "node-2", "node-3", "node-4"}, attempted)
+		})
+	}
+}
+
+func TestRetryAfterUnavailable(t *testing.T) {
+	random := userBalancers.RandomChoice()
+	for _, tt := range []struct {
+		name   string
+		policy policy.Policy
+		pin    uint32
+		want   []string
+	}{
+		{name: "default", policy: random, want: []string{"a", "b", "c"}},
+		{name: "room under cap", policy: userBalancers.WithMaxConnections(random, 3), want: []string{"a", "b", "c"}},
+		{name: "at cap", policy: userBalancers.WithMaxConnections(random, 2), want: []string{"a", "b", "a"}},
+		{name: "pinned", policy: random, pin: 2, want: []string{"b", "b", "b"}},
+		{name: "strict", policy: userBalancers.PreferLocations(random, "local"), want: []string{"a", "b", "a"}},
+		{name: "priority", policy: userBalancers.PreferLocationsWithFallback(random, "local"), want: []string{"a", "b", "a"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			if tt.pin != 0 {
+				ctx = endpoint.WithNodeID(ctx, tt.pin, endpoint.WithFallback(false))
+			}
+			var called []string
+			cfg := config.New(config.WithBalancer(tt.policy), config.WithGrpcOptions(
+				grpc.WithTransportCredentials(insecure.NewCredentials()),
+				grpc.WithUnaryInterceptor(func(_ context.Context, _ string, _, reply any, cc *grpc.ClientConn,
+					_ grpc.UnaryInvoker, _ ...grpc.CallOption,
+				) error {
+					called = append(called, cc.Target())
+					op := &Ydb_Operations.Operation{Ready: true, Status: Ydb.StatusIds_UNAVAILABLE}
+					if len(called) == 3 {
+						op.Status = Ydb.StatusIds_SUCCESS
+					}
+					reply.(*Ydb_Discovery.WhoAmIResponse).Operation = op
+
+					return nil
+				}),
+			))
+			b := newTestBalancer(t, cfg)
+			b.shuffle = noShuffle
+			endpoints := activeSetEndpoints(1, 2, 3, 4, 5)
+			for i := range 2 {
+				endpoints[i] = endpoints[i].Copy(endpoint.WithLocation("local"))
+			}
+			require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
+
+			for round := range 2 {
+				called = nil
+				b.connections().intN = func(n int) int {
+					// Keep P2C deterministic but vary the choice among three spares.
+					if round == 1 && n > 2 {
+						return n - 1
+					}
+
+					return 0
+				}
+				err := retry.Retry(ctx, func(ctx context.Context) error {
+					return b.Invoke(ctx, "/test/Method", nil, &Ydb_Discovery.WhoAmIResponse{})
+				}, retry.WithFastBackoff(backoff.New(backoff.WithSlotDuration(time.Nanosecond))))
+				require.NoError(t, err)
+				require.Equal(t, tt.want, called)
+			}
+			require.Equal(t, []uint32{1, 2}, activeNodeIDs(b))
+			for _, cc := range b.connections().All() {
+				require.False(t, cc.banned.Load())
+			}
+		})
+	}
 }
 
 func TestDiscoveryRestoresPreferredActiveNode(t *testing.T) {
@@ -292,7 +472,7 @@ func TestDiscoveryRestoresPreferredActiveNode(t *testing.T) {
 
 			fallback, err := b.acquireConn(ctx)
 			require.NoError(t, err)
-			defer fallback.InFlight.Add(-1)
+			defer b.releaseConn(fallback)
 			require.Equal(t, endpoints[1].Key(), fallback.Endpoint().Key())
 
 			if refresh.full {
@@ -317,9 +497,15 @@ func TestDiscoveryRestoresPreferredActiveNode(t *testing.T) {
 
 func TestAcquireConnDoesNotWaitForDiscoveryLock(t *testing.T) {
 	ctx := t.Context()
-	cfg := config.New(config.WithBalancer(userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 1)))
+	cfg := config.New(config.WithBalancer(userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 4)))
 	b := newTestBalancer(t, cfg)
-	require.NoError(t, b.applyDiscoveredEndpoints(ctx, activeSetEndpoints(1), ""))
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, activeSetEndpoints(1, 2, 3, 4), ""))
+	for range 49 {
+		cc, err := b.acquireConn(ctx)
+		require.NoError(t, err)
+		defer b.releaseConn(cc)
+	}
+	require.Len(t, activeNodeIDs(b), 2)
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -332,6 +518,7 @@ func TestAcquireConnDoesNotWaitForDiscoveryLock(t *testing.T) {
 	select {
 	case err := <-done:
 		require.NoError(t, err)
+		require.Len(t, activeNodeIDs(b), 2)
 	case <-time.After(5 * time.Second):
 		t.Fatal("connection selection blocked by the discovery lock")
 	}
@@ -584,6 +771,7 @@ func TestWithNodeIDCountsRPC(t *testing.T) {
 		t.Fatal("pinned RPC did not enter transport")
 	}
 	require.EqualValues(t, 1, target.InFlight.Load())
+	require.EqualValues(t, 1, b.inFlight.Load())
 	candidates := b.connections().snapshot.Load().rpcCandidates
 	require.Len(t, candidates, 2)
 	for _, candidate := range candidates {
@@ -593,6 +781,7 @@ func TestWithNodeIDCountsRPC(t *testing.T) {
 	close(release)
 	require.NoError(t, <-result)
 	require.Zero(t, target.InFlight.Load())
+	require.Zero(t, b.inFlight.Load())
 }
 
 func TestWithNodeIDUnavailable(t *testing.T) {
@@ -833,6 +1022,7 @@ func TestBalancer_Close(t *testing.T) {
 		b := newBalancer(cfg, pool)
 		require.NoError(t, b.Close(ctx))
 		require.ErrorIs(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e}, ""), errBalancerClosed)
+		b.clearBans(ctx)
 		require.Nil(t, b.connections())
 	})
 }
@@ -1078,7 +1268,7 @@ func TestBalancerSelectsHealthyFallbackAfterBans(t *testing.T) {
 		},
 	)
 	var bannedNodeIDs []uint32
-	cfg := config.New(config.WithTrace(trace.Driver{
+	cfg := config.New(config.WithBalancer(p), config.WithTrace(trace.Driver{
 		OnConnBan: func(info trace.DriverConnBanStartInfo) func(trace.DriverConnBanDoneInfo) {
 			bannedNodeIDs = append(bannedNodeIDs, info.Endpoint.NodeID())
 
@@ -1087,12 +1277,15 @@ func TestBalancerSelectsHealthyFallbackAfterBans(t *testing.T) {
 	}))
 	pool := conn.NewPool(ctx, cfg)
 	defer func() { require.NoError(t, pool.RemoveRef(ctx)) }()
-	balancer := &Balancer{driverConfig: cfg, pool: pool, policy: p}
+	balancer := newBalancer(cfg, pool)
+	balancer.shuffle = noShuffle
 	balancer.connectionsState.Store(balancer.newConnectionsStateWithPolicy(
 		[]*balancerConn{preferred, firstFallback, secondFallback}, policy.Info{},
 	))
+	require.Equal(t, []uint32{1, 2}, activeNodeIDs(balancer))
 
 	balancer.ban(ctx, preferred, errors.New("preferred unavailable"))
+	require.ElementsMatch(t, []uint32{2, 3}, activeNodeIDs(balancer))
 	selected, err := balancer.nextConn(ctx)
 	require.NoError(t, err)
 	require.True(t, selected == firstFallback || selected == secondFallback)
@@ -1268,6 +1461,7 @@ func TestStreamCreationErrorReleasesLoadOnce(t *testing.T) {
 			_, err := b.NewStream(endpoint.WithNodeID(t.Context(), 1), &grpc.StreamDesc{}, "/test")
 			require.ErrorIs(t, err, context.Canceled)
 			require.Zero(t, b.connections().connByNodeID[1].InFlight.Load())
+			require.Zero(t, b.inFlight.Load())
 		})
 	}
 }
@@ -1697,6 +1891,43 @@ func userBalancerConnWithPileState(
 	return testBalancerConn(t, e, banned)
 }
 
+func BenchmarkBanSeries(b *testing.B) {
+	const nodeCount = 1000
+	endpoints := make([]endpoint.Endpoint, nodeCount)
+	for i := range endpoints {
+		endpoints[i] = endpoint.New(fmt.Sprintf("node-%d:2135", i+1), endpoint.WithID(uint32(i+1)))
+	}
+	unavailable := status.Error(codes.Unavailable, "unavailable")
+	for _, maxConnections := range []int{0, 9} {
+		b.Run(fmt.Sprintf("%d/cap=%d", nodeCount, maxConnections), func(b *testing.B) {
+			ctx := b.Context()
+			p := userBalancers.WithMaxConnections(userBalancers.RandomChoice(), maxConnections)
+			balancer := newTestBalancer(b, config.New(config.WithBalancer(p)))
+			seen := make([]bool, nodeCount+1)
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				b.StopTimer()
+				clear(seen)
+				require.NoError(b, balancer.applyDiscoveredEndpoints(ctx, endpoints, ""))
+				b.StartTimer()
+				for range nodeCount {
+					cc, err := balancer.nextConn(ctx)
+					if err != nil {
+						b.Fatal(err)
+					}
+					if seen[cc.NodeID()] {
+						b.Fatalf("node %d selected after ban", cc.NodeID())
+					}
+					seen[cc.NodeID()] = true
+					balancer.banOnError(ctx, cc, unavailable)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkNextConn(b *testing.B) {
 	tests := []struct {
 		name        string
@@ -1794,7 +2025,7 @@ func benchmarkNextConn(b *testing.B, nodeCount, bannedCount int, balancerOption 
 		connections[i].banned.Store(true)
 	}
 	current := balancer.connections()
-	balancer.refreshActiveSet(current)
+	balancer.refreshActiveSet(current, *current.snapshot.Load())
 	for range nodeCount {
 		if _, err = balancer.nextConn(ctx); err != nil {
 			b.Fatal(err)
@@ -2019,13 +2250,13 @@ func dialWhoAmI(tb testing.TB, balancer *Balancer, nodeID uint32) {
 func (b *Balancer) nextConn(ctx context.Context) (*balancerConn, error) {
 	c, err := b.acquireConn(ctx)
 	if err == nil {
-		c.InFlight.Add(-1)
+		b.releaseConn(c)
 	}
 
 	return c, err
 }
 
-func newTestBalancer(t *testing.T, cfg *config.Config) *Balancer {
+func newTestBalancer(t testing.TB, cfg *config.Config) *Balancer {
 	t.Helper()
 
 	b := newBalancer(cfg, conn.NewPool(t.Context(), cfg))
@@ -2207,6 +2438,8 @@ func TestBalancerConnectionTTLParksTransportsAfterNetworkLoss(t *testing.T) {
 	balancer, err := New(ctx, cfg, pool, discoveryConfig.WithInterval(0))
 	require.NoError(t, err)
 
+	discovered := balancer.connections().All()
+	require.Len(t, discovered, len(nodeIDs))
 	dialWhoAmI(t, balancer, nodeIDs[0])
 	server.Close()
 
@@ -2237,9 +2470,11 @@ func TestBalancerConnectionTTLParksTransportsAfterNetworkLoss(t *testing.T) {
 		return true
 	}, 5*time.Second, 10*time.Millisecond)
 
-	require.ElementsMatch(t, nodeIDs, activeNodeIDs(balancer),
-		"parking must keep Discovery wrappers in the balancer",
-	)
+	for _, cc := range discovered {
+		require.Same(t, cc, balancer.connections().connByNodeID[cc.NodeID()],
+			"parking must keep Discovery wrappers in the balancer",
+		)
+	}
 	require.NoError(t, balancer.Close(ctx))
 
 	for _, nodeID := range nodeIDs {

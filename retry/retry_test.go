@@ -229,6 +229,25 @@ func TestOpWithRecover_WithPanic(t *testing.T) {
 	require.Equal(t, "test panic", mockCallback.received)
 }
 
+func TestRetryScopesUnavailableNodesToConsecutiveFailures(t *testing.T) {
+	var attempts [][]uint32
+	err := Retry(t.Context(), func(ctx context.Context) error {
+		attempts = append(attempts, xcontext.UnavailableNodes(ctx))
+		switch len(attempts) {
+		case 1, 2:
+			return xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_UNAVAILABLE), xerrors.WithNodeID(7))
+		case 3:
+			return xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_UNAVAILABLE), xerrors.WithNodeID(8))
+		case 4:
+			return xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_ABORTED), xerrors.WithNodeID(9))
+		default:
+			return nil
+		}
+	})
+	require.NoError(t, err)
+	require.Equal(t, [][]uint32{nil, {7}, nil, {8}, nil}, attempts)
+}
+
 func TestRetryWithResult(t *testing.T) {
 	ctx := xtest.Context(t)
 	t.Run("HappyWay", func(t *testing.T) {

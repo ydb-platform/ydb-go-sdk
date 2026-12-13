@@ -26,14 +26,18 @@ func SingleConn() policy.Policy {
 }
 
 // WithMaxConnections limits the number of discovered endpoints kept in the
-// balancer's active connection set. The limit is sticky across discovery
-// updates: healthy active endpoints are retained when possible. If an active
-// endpoint is banned, the balancer tries to replace it from the last discovery response.
+// balancer's active connection set. The set starts with up to two endpoints
+// and grows with concurrent RPCs. Discovery gradually shrinks the set
+// after sustained low load. Healthy active endpoints are retained
+// across discovery updates when possible. If an active endpoint is banned,
+// the balancer tries to replace it from the last discovery response. If all
+// eligible endpoints are banned, ordinary RPCs can try any of them.
 //
-// [WithNodeID] can select an endpoint outside the active set. The driver
-// creates a gRPC channel on first use and retains it while discovery lists
-// the endpoint. The number of channels can therefore exceed the limit.
-// Zero disables the limit. Negative values are treated as zero.
+// [WithNodeID] and retries after a YDB UNAVAILABLE response can select
+// an endpoint outside the active set. The driver creates a gRPC channel
+// on first use and retains it while discovery lists the endpoint.
+// The number of channels can therefore exceed the limit.
+// With a zero or negative limit, the set can grow to all eligible endpoints.
 func WithMaxConnections(p policy.Policy, maxConnections int) policy.Policy {
 	return policy.WithMaxConnections(p, maxConnections)
 }

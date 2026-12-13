@@ -3,6 +3,7 @@ package retry
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/backoff"
@@ -322,6 +323,8 @@ func RetryWithResult[T any](ctx context.Context, //nolint:revive,funlen
 		attempts int
 		lastErr  error
 
+		unavailable []uint32
+
 		code   = int64(0)
 		onDone = gtrace.RetryOnRetry(options.trace, &ctx,
 			options.call, options.label, options.idempotent, xcontext.IsNestedCall(ctx),
@@ -350,7 +353,7 @@ func RetryWithResult[T any](ctx context.Context, //nolint:revive,funlen
 			onAttemptDone := gtrace.RetryOnRetryAttempt(options.trace, &attemptCtx,
 				options.call, options.label, options.idempotent, attempts, nextBackoff,
 			)
-			v, err := opWithRecover(attemptCtx, options, op)
+			v, err := opWithRecover(xcontext.WithUnavailableNodes(attemptCtx, unavailable), options, op)
 			onAttemptDone(err)
 			ctx = attemptCtx
 
@@ -406,6 +409,12 @@ func RetryWithResult[T any](ctx context.Context, //nolint:revive,funlen
 				}
 			}
 
+			// A repeated node means the balancer ran out of alternatives. Start a new round.
+			if id := xerrors.UnavailableNodeID(err); id != 0 && !slices.Contains(unavailable, id) {
+				unavailable = append(unavailable, id)
+			} else {
+				unavailable = nil
+			}
 			lastErr = err
 			nextBackoff = delay
 		}

@@ -4,6 +4,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"sync/atomic"
+	"time"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer/policy"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
@@ -14,6 +15,7 @@ type balancerConn struct {
 	*conn.Conn
 
 	priority policy.EndpointPriority
+	order    uint64
 	banned   atomic.Bool
 	// The first wrapper identifies uninterrupted membership in this balancer.
 	// Another driver can keep the channel alive after this balancer drops the node.
@@ -21,16 +23,21 @@ type balancerConn struct {
 }
 
 func newBalancerConn(cc *conn.Conn, priority policy.EndpointPriority, previous *balancerConn) *balancerConn {
-	first := cc
+	c := &balancerConn{Conn: cc, priority: priority, first: cc}
 	if previous != nil {
-		first = previous.first
+		c.first = previous.first
+		c.order = previous.order
+	} else {
+		// Reuse the same peers on repeated load spikes, even if discovery reorders them.
+		c.order = rand.Uint64()
 	}
 
-	return &balancerConn{Conn: cc, priority: priority, first: first}
+	return c
 }
 
 type connectionsState struct {
 	discovered   []*balancerConn
+	eligible     int
 	connByKey    map[endpoint.Key]*balancerConn
 	connByNodeID map[uint32]*balancerConn
 	intN         func(int) int
@@ -40,6 +47,8 @@ type connectionsState struct {
 type electionSnapshot struct {
 	active        []*balancerConn
 	rpcCandidates []*balancerConn
+	activeTarget  int // Preserved across temporary endpoint shortages.
+	nextGrowth    time.Time
 }
 
 func (b *Balancer) makeConnectionsState(previous *connectionsState, connections []*balancerConn) *connectionsState {
@@ -63,7 +72,27 @@ func (b *Balancer) makeConnectionsState(previous *connectionsState, connections 
 		s.connByNodeID[key.NodeID] = selected
 	}
 
-	s.Refresh(b.selectActive(s, b.discoveryRanks(previous)))
+	for _, cc := range s.connByKey {
+		if !cc.priority.Excluded {
+			s.eligible++
+		}
+	}
+
+	next := electionSnapshot{activeTarget: initialActiveTarget}
+	if previous != nil {
+		if snapshot := previous.snapshot.Load(); snapshot != nil {
+			next.activeTarget = max(next.activeTarget, snapshot.activeTarget)
+			next.nextGrowth = snapshot.nextGrowth
+		}
+	}
+	next.activeTarget = b.capActiveTarget(next.activeTarget)
+	b.maybeShrink(&next)
+	var ranks map[endpoint.Key]activeSelectionRank
+	if s.eligible > next.activeTarget {
+		ranks = discoveryRanks(previous)
+	}
+	next.active = b.selectActive(s, ranks, next.activeTarget)
+	s.Refresh(next)
 
 	return s
 }
@@ -112,19 +141,12 @@ func (s *connectionsState) Next() *balancerConn {
 	return connection
 }
 
-// Refresh publishes the best unbanned priority group, or the banned group
-// when all candidates are banned.
-func (s *connectionsState) Refresh(active []*balancerConn) {
-	snapshot := &electionSnapshot{
-		active:        active,
-		rpcCandidates: make([]*balancerConn, 0, len(active)),
-	}
+// Refresh publishes the best active priority group. When all eligible endpoints are
+// banned, ordinary RPCs can probe any of them until discovery clears the bans.
+func (s *connectionsState) Refresh(snapshot electionSnapshot) {
+	snapshot.rpcCandidates = make([]*balancerConn, 0, len(snapshot.active))
 	minimumHealthyPriority := uint64(math.MaxUint64)
-	for _, connection := range active {
-		if connection.banned.Load() {
-			continue
-		}
-
+	for _, connection := range snapshot.active {
 		priority := connection.priority.Priority
 		switch {
 		case priority < minimumHealthyPriority:
@@ -134,8 +156,12 @@ func (s *connectionsState) Refresh(active []*balancerConn) {
 			snapshot.rpcCandidates = append(snapshot.rpcCandidates, connection)
 		}
 	}
-	if len(snapshot.rpcCandidates) == 0 {
-		snapshot.rpcCandidates = active
+	if len(snapshot.active) == 0 {
+		for _, cc := range s.discovered {
+			if !s.excluded(cc) {
+				snapshot.rpcCandidates = append(snapshot.rpcCandidates, cc)
+			}
+		}
 	}
-	s.snapshot.Store(snapshot)
+	s.snapshot.Store(&snapshot)
 }
