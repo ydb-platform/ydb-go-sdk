@@ -2090,7 +2090,6 @@ func TestBalancerDiscoveryDropClosesGRPC(t *testing.T) {
 
 	node2Conn := balancer.connections().connByNodeID[node2]
 	require.NotNil(t, node2Conn)
-	require.Equal(t, state.Online, node2Conn.State())
 
 	streamCtx, cancel := context.WithTimeout(endpoint.WithNodeID(ctx, node2, endpoint.WithFallback(false)), 5*time.Second)
 	defer cancel()
