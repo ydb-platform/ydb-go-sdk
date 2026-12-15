@@ -125,6 +125,26 @@ func TestIsTransportError(t *testing.T) {
 	}
 }
 
+func TestIsNonRetryableTransportError(t *testing.T) {
+	for _, tt := range []struct {
+		message string
+		want    bool
+	}{
+		{"grpc: message after decompression larger than max (200 vs. 100)", true},
+		{"grpc: received message after decompression larger than max 100", true},
+		{"grpc: message too large (4294967296 bytes)", true},
+		{"SERVER: Received message larger than max (200 vs. 100)", true},
+		{"SERVER: Sent message larger than max (200 vs. 100)", true},
+		{"received initial metadata size exceeds soft limit", false},
+		{"received metadata size exceeds hard limit", false},
+		{"node overloaded", false},
+	} {
+		err := grpcStatus.Error(grpcCodes.ResourceExhausted, tt.message)
+		require.Equal(t, tt.want, IsNonRetryableTransportError(err), tt.message)
+		require.Equal(t, tt.want, IsNonRetryableTransportError(WithStackTrace(Transport(err))), tt.message)
+	}
+}
+
 func TestGrpcError(t *testing.T) {
 	for _, err := range []error{
 		WithStackTrace(grpcStatus.Error(grpcCodes.Aborted, "")),
