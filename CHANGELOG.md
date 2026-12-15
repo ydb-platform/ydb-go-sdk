@@ -1,3 +1,4 @@
+## v3.159.7
 * Fixed automatic retries of oversized gRPC messages, including errors after decompression and during session creation.
 
 ## v3.159.6
