@@ -1,5 +1,8 @@
 * Changed the balancer to pessimize endpoints that return retryable gRPC `ResourceExhausted`. A strict node pin can still retry its required endpoint after this error. The endpoint stays available when this status reports an oversized message (including after decompression) or a C++ gRPC metadata size limit.
 
+## v3.159.6
+* Fixed implicit Query session retries getting stuck on endpoints that return `OVERLOADED` or `UNAVAILABLE` while a healthy endpoint is available.
+
 ## v3.159.5
 * Added counters for received and delivered messages and received bytes in topic readers and listeners, plus session errors in listeners. See [METRICS.md](METRICS.md).
 
