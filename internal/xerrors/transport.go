@@ -91,9 +91,8 @@ func (e *transportError) Unwrap() error {
 func (e *transportError) isMessageLargerThanMax() bool {
 	msg := e.status.Message()
 
-	return strings.Contains(msg, " message larger than max") ||
-		strings.Contains(msg, "message after decompression larger than max") ||
-		strings.Contains(msg, "grpc: message too large (")
+	return strings.Contains(msg, "trying to send message larger than max") ||
+		strings.Contains(msg, "received message larger than max")
 }
 
 func (e *transportError) Type() Type {

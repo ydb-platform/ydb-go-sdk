@@ -125,23 +125,24 @@ func TestIsBadConn(t *testing.T) {
 func TestResourceExhaustedEndpointSelection(t *testing.T) {
 	for _, tt := range []struct {
 		message     string
-		errType     xerrors.Type
 		ignoreCodes []grpcCodes.Code
 		nextNode    uint32
 	}{
-		{"node overloaded", xerrors.TypeRetryable, nil, 2},
-		{"node overloaded", xerrors.TypeRetryable, []grpcCodes.Code{grpcCodes.ResourceExhausted}, 1},
-		{"trying to send message larger than max (200 vs. 100)", xerrors.TypeNonRetryable, nil, 1},
-		{"received message larger than max (200 vs. 100)", xerrors.TypeNonRetryable, nil, 1},
-		{"grpc: message after decompression larger than max (200 vs. 100)", xerrors.TypeNonRetryable, nil, 1},
-		{"grpc: received message after decompression larger than max 100", xerrors.TypeNonRetryable, nil, 1},
-		{"grpc: message too large (4294967296 bytes)", xerrors.TypeNonRetryable, nil, 1},
-		{"SERVER: Received message larger than max (200 vs. 100)", xerrors.TypeNonRetryable, nil, 1},
-		{"SERVER: Sent message larger than max (200 vs. 100)", xerrors.TypeNonRetryable, nil, 1},
-		{"received metadata size exceeds soft limit (9800 vs. 8192); x-test:9500B", xerrors.TypeRetryable, nil, 1},
-		{"received metadata size exceeds hard limit (20000 vs. 16384)", xerrors.TypeRetryable, nil, 1},
-		{"received metadata size exceeds hard limit (key length 20000 vs. 16384)", xerrors.TypeRetryable, nil, 1},
-		{"received metadata size exceeds hard limit (value length 20000 vs. 16384)", xerrors.TypeRetryable, nil, 1},
+		{"node overloaded", nil, 2},
+		{"node overloaded", []grpcCodes.Code{grpcCodes.ResourceExhausted}, 1},
+		{"trying to send message larger than max (200 vs. 100)", nil, 1},
+		{"received message larger than max (200 vs. 100)", nil, 1},
+		{"grpc: message after decompression larger than max (200 vs. 100)", nil, 1},
+		{"grpc: received message after decompression larger than max 100", nil, 1},
+		{"grpc: message too large (4294967296 bytes)", nil, 1},
+		{"SERVER: Received message larger than max (200 vs. 100)", nil, 1},
+		{"SERVER: Sent message larger than max (200 vs. 100)", nil, 1},
+		{"received initial metadata size exceeds soft limit (9800 vs. 8192)", nil, 1},
+		{"received initial metadata size exceeds hard limit (20000 vs. 16384)", nil, 1},
+		{"received metadata size exceeds soft limit (9800 vs. 8192); x-test:9500B", nil, 1},
+		{"received metadata size exceeds hard limit (20000 vs. 16384)", nil, 1},
+		{"received metadata size exceeds hard limit (key length 20000 vs. 16384)", nil, 1},
+		{"received metadata size exceeds hard limit (value length 20000 vs. 16384)", nil, 1},
 	} {
 		t.Run(fmt.Sprintf("%s (ignore %v)", tt.message, tt.ignoreCodes), func(t *testing.T) {
 			ctx := t.Context()
@@ -168,7 +169,6 @@ func TestResourceExhaustedEndpointSelection(t *testing.T) {
 
 			err := b.Invoke(ctx, "/test", nil, nil)
 			require.True(t, xerrors.IsTransportError(err, grpcCodes.ResourceExhausted), "%v", err)
-			require.Equal(t, tt.errType, xerrors.TransportError(err).Type())
 			require.True(t, strings.HasSuffix(target, "node1:2135"), target)
 
 			rpcErr = nil

@@ -89,6 +89,14 @@ func IsBadConn(ctx context.Context, err error, ignoreCodes ...grpcCodes.Code) bo
 	return classifyBan(ctx, err, ignoreCodes...) != 0
 }
 
+// A request or response size limit says nothing about endpoint health.
+func isSizeLimit(message string) bool {
+	return strings.Contains(message, "metadata size exceeds ") ||
+		strings.Contains(message, " message larger than max") ||
+		strings.Contains(message, "message after decompression larger than max") ||
+		strings.Contains(message, "grpc: message too large (")
+}
+
 func classifyBan(ctx context.Context, err error, ignoreCodes ...grpcCodes.Code) uint32 {
 	if transport := xerrors.TransportError(err); transport != nil {
 		code := grpcCodes.Code(transport.Code())
@@ -96,9 +104,8 @@ func classifyBan(ctx context.Context, err error, ignoreCodes ...grpcCodes.Code) 
 			switch {
 			case slices.Contains(badCodes, code):
 				return banFailure
-			// A metadata size rejection can be retryable on the same healthy endpoint.
 			case code == grpcCodes.ResourceExhausted && transport.Type() == xerrors.TypeRetryable &&
-				!strings.Contains(grpcStatus.Convert(transport).Message(), "received metadata size exceeds "):
+				!isSizeLimit(grpcStatus.Convert(transport).Message()):
 				return banOverload
 			}
 		}
