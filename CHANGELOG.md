@@ -1,3 +1,5 @@
+* Fixed automatic retries of oversized gRPC messages, including errors after decompression and during session creation.
+
 ## v3.159.6
 * Fixed implicit Query session retries getting stuck on endpoints that return `OVERLOADED` or `UNAVAILABLE` while a healthy endpoint is available.
 
