@@ -1,3 +1,5 @@
+* Fixed `table.Session.Execute` ignoring `options.WithCommit()` when data queries are executed over the query client (`ydb.WithExecuteDataQueryOverQueryClient(true)`), so transactions were not committed when the option was passed
+
 ## v3.159.7
 * Fixed automatic retries of oversized gRPC messages, including errors after decompression and during session creation.
 
