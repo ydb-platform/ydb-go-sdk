@@ -44,6 +44,7 @@ func TestClientConcurrentResultSets(t *testing.T) {
 
 	t.Run("DoSessionQuery", func(t *testing.T) {
 		client := newMockClientCheckingConcurrentResultSets(t, explicitSessionConfig(), false)
+		t.Cleanup(func() { require.NoError(t, client.Close(context.Background())) })
 
 		err := client.Do(ctx, func(ctx context.Context, s query.Session) error {
 			r, err := s.Query(ctx, "SELECT 1")
@@ -79,6 +80,8 @@ func TestClientConcurrentResultSets(t *testing.T) {
 
 		client, err := newWithQueryServiceClient(ctx, queryService, nil, explicitSessionConfig())
 		require.NoError(t, err)
+
+		t.Cleanup(func() { require.NoError(t, client.Close(context.Background())) })
 
 		err = client.DoTx(ctx, func(ctx context.Context, tx query.TxActor) error {
 			r, err := tx.Query(ctx, "SELECT 1")

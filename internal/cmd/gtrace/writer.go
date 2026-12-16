@@ -459,14 +459,10 @@ func (w *Writer) compose(trace *Trace) {
 }
 
 func (w *Writer) composeHook(hook Hook, t1, t2, dst string) {
-	w.line(`{`)
+	w.line(`if h1, h2 := `, t1, `.`, hook.Name, `, `, t2, `.`, hook.Name, `; h1 != nil || h2 != nil {`)
 	w.block(func() {
-		h1 := w.declare("h1")
-		h2 := w.declare("h2")
-		w.line(h1, ` := `, t1, `.`, hook.Name)
-		w.line(h2, ` := `, t2, `.`, hook.Name)
 		w.code(dst, ` = `)
-		w.composeHookCall(hook.Func, h1, h2)
+		w.composeHookCall(hook.Func, "h1", "h2")
 	})
 	w.line(`}`)
 }
