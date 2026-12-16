@@ -20,13 +20,14 @@ var errCreate = errors.New("create error")
 // poolTestWriter is a writer implementation that tracks Close calls for tests.
 type poolTestWriter struct {
 	closed      atomic.Bool
+	closeErr    error
 	writeCalled atomic.Int64
 }
 
 func (w *poolTestWriter) Close(_ context.Context) error {
 	w.closed.Store(true)
 
-	return nil
+	return w.closeErr
 }
 
 func (w *poolTestWriter) WaitInitInfo(_ context.Context) (topicwriterinternal.InitialInfo, error) {
@@ -247,6 +248,28 @@ func TestPartitionWriterPool_CloseAllClosesIdleWriters(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, factory.writers[0].closed.Load())
 	require.Equal(t, 0, pool.idle.getWritersCount())
+}
+
+func TestPartitionWriterPool_CloseContinuesAfterErrors(t *testing.T) {
+	t.Parallel()
+
+	factory := &poolMockFactory{}
+	pool, cancel := newPoolForTest(t, factory)
+	defer cancel()
+
+	closeErr := errors.New("session failed")
+	for id := range int64(4) {
+		_, err := pool.get(id)
+		require.NoError(t, err)
+		factory.writers[id].closeErr = closeErr
+	}
+	pool.evict(2)
+	pool.evict(3)
+
+	require.ErrorIs(t, pool.close(xtest.Context(t)), closeErr)
+	for id, w := range factory.writers {
+		require.Truef(t, w.closed.Load(), "partition %d was left open", id)
+	}
 }
 
 func TestPartitionWriterPool_GetProducerIDFormat(t *testing.T) {

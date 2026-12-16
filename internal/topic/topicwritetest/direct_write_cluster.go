@@ -130,14 +130,14 @@ func (c *DirectWriteCluster) StreamWrite(server Ydb_Topic_V1.TopicService_Stream
 			})
 		}
 
-		return c.serveDirectSession(server, pwg.GetPartitionId())
+		return InitAndAckWrite(server, pwg.GetPartitionId())
 	}
 
 	return c.serveProbeSession(server)
 }
 
 func (c *DirectWriteCluster) serveProbeSession(server Ydb_Topic_V1.TopicService_StreamWriteServer) error {
-	if err := c.sendInitResponse(server, c.ProbePartitionID); err != nil {
+	if err := sendInitResponse(server, c.ProbePartitionID); err != nil {
 		return err
 	}
 
@@ -150,11 +150,13 @@ func (c *DirectWriteCluster) serveProbeSession(server Ydb_Topic_V1.TopicService_
 	return err
 }
 
-func (c *DirectWriteCluster) serveDirectSession(
+// InitAndAckWrite replies to an already received init request and acknowledges
+// the first write with sequence number 1.
+func InitAndAckWrite(
 	server Ydb_Topic_V1.TopicService_StreamWriteServer,
 	partitionID int64,
 ) error {
-	if err := c.sendInitResponse(server, partitionID); err != nil {
+	if err := sendInitResponse(server, partitionID); err != nil {
 		return err
 	}
 
@@ -189,7 +191,7 @@ func (c *DirectWriteCluster) serveDirectSession(
 	})
 }
 
-func (c *DirectWriteCluster) sendInitResponse(
+func sendInitResponse(
 	server Ydb_Topic_V1.TopicService_StreamWriteServer,
 	partitionID int64,
 ) error {

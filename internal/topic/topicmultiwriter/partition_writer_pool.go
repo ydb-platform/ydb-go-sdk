@@ -1,6 +1,7 @@
 package topicmultiwriter
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 
@@ -216,13 +217,21 @@ func (p *partitionWriterPool) close(ctx context.Context) error {
 		}
 	})
 
-	for _, writer := range writersToClose {
-		if err := writer.Close(ctx); err != nil {
-			return err
+	activeErr := closeWriters(ctx, writersToClose)
+	idleErr := p.idle.close(ctx)
+
+	return cmp.Or(activeErr, idleErr)
+}
+
+func closeWriters(ctx context.Context, writers []writer) error {
+	var firstErr error
+	for _, w := range writers {
+		if err := w.Close(ctx); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
 
-	return p.idle.close(ctx)
+	return firstErr
 }
 
 func (p *partitionWriterPool) getWritersCount() int {
