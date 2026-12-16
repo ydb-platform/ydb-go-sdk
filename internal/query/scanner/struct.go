@@ -55,7 +55,7 @@ func (s StructScanner) ScanStruct(dst any, opts ...ScanStructOption) (err error)
 	existingFields := make(map[string]struct{}, tt.NumField())
 	for i := 0; i < tt.NumField(); i++ {
 		name := fieldName(tt.Field(i), settings.TagName)
-		if name == "-" {
+		if name == "-" || !tt.Field(i).IsExported() { // reflect can not set unexported field
 			continue
 		}
 

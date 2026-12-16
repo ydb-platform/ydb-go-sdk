@@ -1,3 +1,5 @@
+* Fixed panic in `ScanStruct` of query rows on a struct with an unexported field, unexported fields are skipped now
+
 ## v3.159.7
 * Fixed automatic retries of oversized gRPC messages, including errors after decompression and during session creation.
 
