@@ -38,9 +38,7 @@ func Compose(lhs *trace.Driver, rhs *trace.Driver, opts ...DriverComposeOption) 
 			opt(&options)
 		}
 	}
-	{
-		h1 := lhs.OnInit
-		h2 := rhs.OnInit
+	if h1, h2 := lhs.OnInit, rhs.OnInit; h1 != nil || h2 != nil {
 		ret.OnInit = func(d trace.DriverInitStartInfo) func(trace.DriverInitDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -73,9 +71,7 @@ func Compose(lhs *trace.Driver, rhs *trace.Driver, opts ...DriverComposeOption) 
 			}
 		}
 	}
-	{
-		h1 := lhs.OnWith
-		h2 := rhs.OnWith
+	if h1, h2 := lhs.OnWith, rhs.OnWith; h1 != nil || h2 != nil {
 		ret.OnWith = func(d trace.DriverWithStartInfo) func(trace.DriverWithDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -108,9 +104,7 @@ func Compose(lhs *trace.Driver, rhs *trace.Driver, opts ...DriverComposeOption) 
 			}
 		}
 	}
-	{
-		h1 := lhs.OnClose
-		h2 := rhs.OnClose
+	if h1, h2 := lhs.OnClose, rhs.OnClose; h1 != nil || h2 != nil {
 		ret.OnClose = func(d trace.DriverCloseStartInfo) func(trace.DriverCloseDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -143,9 +137,7 @@ func Compose(lhs *trace.Driver, rhs *trace.Driver, opts ...DriverComposeOption) 
 			}
 		}
 	}
-	{
-		h1 := lhs.OnPoolNew
-		h2 := rhs.OnPoolNew
+	if h1, h2 := lhs.OnPoolNew, rhs.OnPoolNew; h1 != nil || h2 != nil {
 		ret.OnPoolNew = func(d trace.DriverConnPoolNewStartInfo) func(trace.DriverConnPoolNewDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -178,9 +170,7 @@ func Compose(lhs *trace.Driver, rhs *trace.Driver, opts ...DriverComposeOption) 
 			}
 		}
 	}
-	{
-		h1 := lhs.OnPoolRelease
-		h2 := rhs.OnPoolRelease
+	if h1, h2 := lhs.OnPoolRelease, rhs.OnPoolRelease; h1 != nil || h2 != nil {
 		ret.OnPoolRelease = func(d trace.DriverConnPoolReleaseStartInfo) func(trace.DriverConnPoolReleaseDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -213,9 +203,7 @@ func Compose(lhs *trace.Driver, rhs *trace.Driver, opts ...DriverComposeOption) 
 			}
 		}
 	}
-	{
-		h1 := lhs.OnResolve
-		h2 := rhs.OnResolve
+	if h1, h2 := lhs.OnResolve, rhs.OnResolve; h1 != nil || h2 != nil {
 		ret.OnResolve = func(d trace.DriverResolveStartInfo) func(trace.DriverResolveDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -248,9 +236,7 @@ func Compose(lhs *trace.Driver, rhs *trace.Driver, opts ...DriverComposeOption) 
 			}
 		}
 	}
-	{
-		h1 := lhs.OnConnStateChange
-		h2 := rhs.OnConnStateChange
+	if h1, h2 := lhs.OnConnStateChange, rhs.OnConnStateChange; h1 != nil || h2 != nil {
 		ret.OnConnStateChange = func(d trace.DriverConnStateChangeStartInfo) func(trace.DriverConnStateChangeDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -283,9 +269,7 @@ func Compose(lhs *trace.Driver, rhs *trace.Driver, opts ...DriverComposeOption) 
 			}
 		}
 	}
-	{
-		h1 := lhs.OnConnInvoke
-		h2 := rhs.OnConnInvoke
+	if h1, h2 := lhs.OnConnInvoke, rhs.OnConnInvoke; h1 != nil || h2 != nil {
 		ret.OnConnInvoke = func(d trace.DriverConnInvokeStartInfo) func(trace.DriverConnInvokeDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -318,9 +302,7 @@ func Compose(lhs *trace.Driver, rhs *trace.Driver, opts ...DriverComposeOption) 
 			}
 		}
 	}
-	{
-		h1 := lhs.OnConnNewStream
-		h2 := rhs.OnConnNewStream
+	if h1, h2 := lhs.OnConnNewStream, rhs.OnConnNewStream; h1 != nil || h2 != nil {
 		ret.OnConnNewStream = func(d trace.DriverConnNewStreamStartInfo) func(trace.DriverConnNewStreamDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -353,9 +335,7 @@ func Compose(lhs *trace.Driver, rhs *trace.Driver, opts ...DriverComposeOption) 
 			}
 		}
 	}
-	{
-		h1 := lhs.OnConnStreamRecvMsg
-		h2 := rhs.OnConnStreamRecvMsg
+	if h1, h2 := lhs.OnConnStreamRecvMsg, rhs.OnConnStreamRecvMsg; h1 != nil || h2 != nil {
 		ret.OnConnStreamRecvMsg = func(d trace.DriverConnStreamRecvMsgStartInfo) func(trace.DriverConnStreamRecvMsgDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -388,9 +368,7 @@ func Compose(lhs *trace.Driver, rhs *trace.Driver, opts ...DriverComposeOption) 
 			}
 		}
 	}
-	{
-		h1 := lhs.OnConnStreamSendMsg
-		h2 := rhs.OnConnStreamSendMsg
+	if h1, h2 := lhs.OnConnStreamSendMsg, rhs.OnConnStreamSendMsg; h1 != nil || h2 != nil {
 		ret.OnConnStreamSendMsg = func(d trace.DriverConnStreamSendMsgStartInfo) func(trace.DriverConnStreamSendMsgDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -423,9 +401,7 @@ func Compose(lhs *trace.Driver, rhs *trace.Driver, opts ...DriverComposeOption) 
 			}
 		}
 	}
-	{
-		h1 := lhs.OnConnStreamCloseSend
-		h2 := rhs.OnConnStreamCloseSend
+	if h1, h2 := lhs.OnConnStreamCloseSend, rhs.OnConnStreamCloseSend; h1 != nil || h2 != nil {
 		ret.OnConnStreamCloseSend = func(d trace.DriverConnStreamCloseSendStartInfo) func(trace.DriverConnStreamCloseSendDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -458,9 +434,7 @@ func Compose(lhs *trace.Driver, rhs *trace.Driver, opts ...DriverComposeOption) 
 			}
 		}
 	}
-	{
-		h1 := lhs.OnConnStreamFinish
-		h2 := rhs.OnConnStreamFinish
+	if h1, h2 := lhs.OnConnStreamFinish, rhs.OnConnStreamFinish; h1 != nil || h2 != nil {
 		ret.OnConnStreamFinish = func(info trace.DriverConnStreamFinishInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -477,44 +451,7 @@ func Compose(lhs *trace.Driver, rhs *trace.Driver, opts ...DriverComposeOption) 
 			}
 		}
 	}
-	{
-		h1 := lhs.OnConnDial
-		h2 := rhs.OnConnDial
-		ret.OnConnDial = func(d trace.DriverConnDialStartInfo) func(trace.DriverConnDialDoneInfo) {
-			if options.panicCallback != nil {
-				defer func() {
-					if e := recover(); e != nil {
-						options.panicCallback(e)
-					}
-				}()
-			}
-			var r, r1 func(trace.DriverConnDialDoneInfo)
-			if h1 != nil {
-				r = h1(d)
-			}
-			if h2 != nil {
-				r1 = h2(d)
-			}
-			return func(d trace.DriverConnDialDoneInfo) {
-				if options.panicCallback != nil {
-					defer func() {
-						if e := recover(); e != nil {
-							options.panicCallback(e)
-						}
-					}()
-				}
-				if r != nil {
-					r(d)
-				}
-				if r1 != nil {
-					r1(d)
-				}
-			}
-		}
-	}
-	{
-		h1 := lhs.OnConnBan
-		h2 := rhs.OnConnBan
+	if h1, h2 := lhs.OnConnBan, rhs.OnConnBan; h1 != nil || h2 != nil {
 		ret.OnConnBan = func(d trace.DriverConnBanStartInfo) func(trace.DriverConnBanDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -547,9 +484,7 @@ func Compose(lhs *trace.Driver, rhs *trace.Driver, opts ...DriverComposeOption) 
 			}
 		}
 	}
-	{
-		h1 := lhs.OnConnAllow
-		h2 := rhs.OnConnAllow
+	if h1, h2 := lhs.OnConnAllow, rhs.OnConnAllow; h1 != nil || h2 != nil {
 		ret.OnConnAllow = func(d trace.DriverConnAllowStartInfo) func(trace.DriverConnAllowDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -582,44 +517,7 @@ func Compose(lhs *trace.Driver, rhs *trace.Driver, opts ...DriverComposeOption) 
 			}
 		}
 	}
-	{
-		h1 := lhs.OnConnPark
-		h2 := rhs.OnConnPark
-		ret.OnConnPark = func(d trace.DriverConnParkStartInfo) func(trace.DriverConnParkDoneInfo) {
-			if options.panicCallback != nil {
-				defer func() {
-					if e := recover(); e != nil {
-						options.panicCallback(e)
-					}
-				}()
-			}
-			var r, r1 func(trace.DriverConnParkDoneInfo)
-			if h1 != nil {
-				r = h1(d)
-			}
-			if h2 != nil {
-				r1 = h2(d)
-			}
-			return func(d trace.DriverConnParkDoneInfo) {
-				if options.panicCallback != nil {
-					defer func() {
-						if e := recover(); e != nil {
-							options.panicCallback(e)
-						}
-					}()
-				}
-				if r != nil {
-					r(d)
-				}
-				if r1 != nil {
-					r1(d)
-				}
-			}
-		}
-	}
-	{
-		h1 := lhs.OnConnClose
-		h2 := rhs.OnConnClose
+	if h1, h2 := lhs.OnConnClose, rhs.OnConnClose; h1 != nil || h2 != nil {
 		ret.OnConnClose = func(d trace.DriverConnCloseStartInfo) func(trace.DriverConnCloseDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -652,9 +550,7 @@ func Compose(lhs *trace.Driver, rhs *trace.Driver, opts ...DriverComposeOption) 
 			}
 		}
 	}
-	{
-		h1 := lhs.OnRepeaterWakeUp
-		h2 := rhs.OnRepeaterWakeUp
+	if h1, h2 := lhs.OnRepeaterWakeUp, rhs.OnRepeaterWakeUp; h1 != nil || h2 != nil {
 		ret.OnRepeaterWakeUp = func(d trace.DriverRepeaterWakeUpStartInfo) func(trace.DriverRepeaterWakeUpDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -687,9 +583,7 @@ func Compose(lhs *trace.Driver, rhs *trace.Driver, opts ...DriverComposeOption) 
 			}
 		}
 	}
-	{
-		h1 := lhs.OnBalancerInit
-		h2 := rhs.OnBalancerInit
+	if h1, h2 := lhs.OnBalancerInit, rhs.OnBalancerInit; h1 != nil || h2 != nil {
 		ret.OnBalancerInit = func(d trace.DriverBalancerInitStartInfo) func(trace.DriverBalancerInitDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -722,9 +616,7 @@ func Compose(lhs *trace.Driver, rhs *trace.Driver, opts ...DriverComposeOption) 
 			}
 		}
 	}
-	{
-		h1 := lhs.OnBalancerClose
-		h2 := rhs.OnBalancerClose
+	if h1, h2 := lhs.OnBalancerClose, rhs.OnBalancerClose; h1 != nil || h2 != nil {
 		ret.OnBalancerClose = func(d trace.DriverBalancerCloseStartInfo) func(trace.DriverBalancerCloseDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -757,9 +649,7 @@ func Compose(lhs *trace.Driver, rhs *trace.Driver, opts ...DriverComposeOption) 
 			}
 		}
 	}
-	{
-		h1 := lhs.OnBalancerChooseEndpoint
-		h2 := rhs.OnBalancerChooseEndpoint
+	if h1, h2 := lhs.OnBalancerChooseEndpoint, rhs.OnBalancerChooseEndpoint; h1 != nil || h2 != nil {
 		ret.OnBalancerChooseEndpoint = func(d trace.DriverBalancerChooseEndpointStartInfo) func(trace.DriverBalancerChooseEndpointDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -792,9 +682,7 @@ func Compose(lhs *trace.Driver, rhs *trace.Driver, opts ...DriverComposeOption) 
 			}
 		}
 	}
-	{
-		h1 := lhs.OnBalancerClusterDiscoveryAttempt
-		h2 := rhs.OnBalancerClusterDiscoveryAttempt
+	if h1, h2 := lhs.OnBalancerClusterDiscoveryAttempt, rhs.OnBalancerClusterDiscoveryAttempt; h1 != nil || h2 != nil {
 		ret.OnBalancerClusterDiscoveryAttempt = func(d trace.DriverBalancerClusterDiscoveryAttemptStartInfo) func(trace.DriverBalancerClusterDiscoveryAttemptDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -827,9 +715,7 @@ func Compose(lhs *trace.Driver, rhs *trace.Driver, opts ...DriverComposeOption) 
 			}
 		}
 	}
-	{
-		h1 := lhs.OnBalancerUpdate
-		h2 := rhs.OnBalancerUpdate
+	if h1, h2 := lhs.OnBalancerUpdate, rhs.OnBalancerUpdate; h1 != nil || h2 != nil {
 		ret.OnBalancerUpdate = func(d trace.DriverBalancerUpdateStartInfo) func(trace.DriverBalancerUpdateDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -862,9 +748,7 @@ func Compose(lhs *trace.Driver, rhs *trace.Driver, opts ...DriverComposeOption) 
 			}
 		}
 	}
-	{
-		h1 := lhs.OnGetCredentials
-		h2 := rhs.OnGetCredentials
+	if h1, h2 := lhs.OnGetCredentials, rhs.OnGetCredentials; h1 != nil || h2 != nil {
 		ret.OnGetCredentials = func(d trace.DriverGetCredentialsStartInfo) func(trace.DriverGetCredentialsDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -1086,21 +970,6 @@ func onConnStreamFinish(t *trace.Driver, info trace.DriverConnStreamFinishInfo) 
 	}
 	fn(info)
 }
-func onConnDial(t *trace.Driver, d trace.DriverConnDialStartInfo) func(trace.DriverConnDialDoneInfo) {
-	fn := t.OnConnDial
-	if fn == nil {
-		return func(trace.DriverConnDialDoneInfo) {
-			return
-		}
-	}
-	res := fn(d)
-	if res == nil {
-		return func(trace.DriverConnDialDoneInfo) {
-			return
-		}
-	}
-	return res
-}
 func onConnBan(t *trace.Driver, d trace.DriverConnBanStartInfo) func(trace.DriverConnBanDoneInfo) {
 	fn := t.OnConnBan
 	if fn == nil {
@@ -1126,21 +995,6 @@ func onConnAllow(t *trace.Driver, d trace.DriverConnAllowStartInfo) func(trace.D
 	res := fn(d)
 	if res == nil {
 		return func(trace.DriverConnAllowDoneInfo) {
-			return
-		}
-	}
-	return res
-}
-func onConnPark(t *trace.Driver, d trace.DriverConnParkStartInfo) func(trace.DriverConnParkDoneInfo) {
-	fn := t.OnConnPark
-	if fn == nil {
-		return func(trace.DriverConnParkDoneInfo) {
-			return
-		}
-	}
-	res := fn(d)
-	if res == nil {
-		return func(trace.DriverConnParkDoneInfo) {
 			return
 		}
 	}
@@ -1436,19 +1290,6 @@ func DriverOnConnStreamFinish(t *trace.Driver, c context.Context, c1 trace.Call,
 	onConnStreamFinish(t, p)
 }
 // Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
-func DriverOnConnDial(t *trace.Driver, c *context.Context, c1 trace.Call, endpoint trace.EndpointInfo) func(error) {
-	var p trace.DriverConnDialStartInfo
-	p.Context = c
-	p.Call = c1
-	p.Endpoint = endpoint
-	res := onConnDial(t, p)
-	return func(e error) {
-		var p trace.DriverConnDialDoneInfo
-		p.Error = e
-		res(p)
-	}
-}
-// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 func DriverOnConnBan(t *trace.Driver, c *context.Context, c1 trace.Call, endpoint trace.EndpointInfo, state trace.ConnState, cause error) func(state trace.ConnState) {
 	var p trace.DriverConnBanStartInfo
 	p.Context = c
@@ -1474,19 +1315,6 @@ func DriverOnConnAllow(t *trace.Driver, c *context.Context, c1 trace.Call, endpo
 	return func(state trace.ConnState) {
 		var p trace.DriverConnAllowDoneInfo
 		p.State = state
-		res(p)
-	}
-}
-// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
-func DriverOnConnPark(t *trace.Driver, c *context.Context, c1 trace.Call, endpoint trace.EndpointInfo) func(error) {
-	var p trace.DriverConnParkStartInfo
-	p.Context = c
-	p.Call = c1
-	p.Endpoint = endpoint
-	res := onConnPark(t, p)
-	return func(e error) {
-		var p trace.DriverConnParkDoneInfo
-		p.Error = e
 		res(p)
 	}
 }

@@ -12,11 +12,12 @@ import (
 )
 
 type StreamListenerConfig struct {
+	trace.TopicReaderInfo
+
 	CheckError             topic.PublicCheckErrorRetryFunction
 	BufferSize             int
 	Decoders               *topicreadercommon.MultiDecoder
 	Selectors              []*topicreadercommon.PublicReadSelector
-	Consumer               string
 	ConnectWithoutConsumer bool
 	Tracer                 *trace.Topic
 
@@ -26,12 +27,12 @@ type StreamListenerConfig struct {
 
 func NewStreamListenerConfig() StreamListenerConfig {
 	return StreamListenerConfig{
-		BufferSize: topicreadercommon.DefaultBufferSize,
-		Decoders:   topicreadercommon.NewMultiDecoder(),
-		Selectors:  nil,
-		Consumer:   "",
-		readerID:   topicreadercommon.NextReaderID(),
-		Tracer:     &trace.Topic{},
+		BufferSize:      topicreadercommon.DefaultBufferSize,
+		Decoders:        topicreadercommon.NewMultiDecoder(),
+		Selectors:       nil,
+		TopicReaderInfo: trace.TopicReaderInfo{Listener: true},
+		readerID:        topicreadercommon.NextReaderID(),
+		Tracer:          &trace.Topic{},
 	}
 }
 
