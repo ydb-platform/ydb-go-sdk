@@ -49,7 +49,8 @@ CREATE TABLE IF NOT EXISTS %s (
 	AUTO_PARTITIONING_BY_SIZE = ENABLED,
 	AUTO_PARTITIONING_PARTITION_SIZE_MB = %d,
 	AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = %d,
-	AUTO_PARTITIONING_MAX_PARTITIONS_COUNT = %d
+	AUTO_PARTITIONING_MAX_PARTITIONS_COUNT = %d,
+	READ_REPLICAS_SETTINGS = "PER_AZ:1"
 )
 `
 
@@ -107,10 +108,7 @@ func (d *db) Read(ctx context.Context, id generator.RowID) (_ generator.Row, att
 						Param("$id").Uint64(id).
 						Build(),
 				),
-				query.WithTxControl(query.TxControl(
-					query.BeginTx(query.WithSnapshotReadOnly()),
-					query.CommitTx(),
-				)),
+				query.WithTxControl(query.StaleReadOnlyTxControl()),
 			)
 			if err != nil {
 				return err
