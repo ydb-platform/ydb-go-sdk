@@ -32,6 +32,25 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
+func TestPoolWithCreateItemOversizedMessage(t *testing.T) {
+	createErr := xerrors.Transport(grpcStatus.Error(grpcCodes.ResourceExhausted,
+		"grpc: message after decompression larger than max (200 vs. 100)"))
+	var creates int
+	p := mustNewPool(t, WithCreateItemFunc(func(context.Context) (*testItem, error) {
+		creates++
+		if creates == 1 {
+			return nil, createErr
+		}
+
+		return &testItem{}, nil
+	}))
+	defer mustClose(t, p)
+
+	err := p.With(t.Context(), func(context.Context, *testItem) error { return nil })
+	require.Equal(t, 1, creates)
+	require.ErrorIs(t, err, createErr)
+}
+
 func TestPoolWithPublishesBusyStats(t *testing.T) {
 	// Regression: https://github.com/ydb-platform/ydb-go-sdk/issues/2295
 	var stats Stats

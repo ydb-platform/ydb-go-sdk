@@ -106,33 +106,6 @@ func internalDriver(l Logger, d trace.Detailer) trace.Driver {
 				}
 			}
 		},
-		OnConnDial: func(info trace.DriverConnDialStartInfo) func(trace.DriverConnDialDoneInfo) {
-			if d.Details()&trace.DriverConnEvents == 0 {
-				return nil
-			}
-			ctx := withFromPtr(info.Context, TRACE, "ydb", "driver", "conn", "dial")
-			endpoint := safeEndpointString(info.Endpoint)
-			l.Log(ctx, "driver connection dial starting...",
-				kv.String("endpoint", endpoint),
-			)
-			start := time.Now()
-
-			return func(info trace.DriverConnDialDoneInfo) {
-				if info.Error == nil {
-					l.Log(ctx, "driver connection dial done",
-						kv.String("endpoint", endpoint),
-						kv.Latency(start),
-					)
-				} else {
-					l.Log(WithLevel(ctx, WARN), "driver connection dial failed",
-						kv.Error(info.Error),
-						kv.String("endpoint", endpoint),
-						kv.Latency(start),
-						kv.Version(),
-					)
-				}
-			}
-		},
 		OnConnStateChange: func(info trace.DriverConnStateChangeStartInfo) func(trace.DriverConnStateChangeDoneInfo) {
 			if d.Details()&trace.DriverConnEvents == 0 {
 				return nil

@@ -40,9 +40,7 @@ func Compose(lhs *trace.Coordination, rhs *trace.Coordination, opts ...Coordinat
 			opt(&options)
 		}
 	}
-	{
-		h1 := lhs.OnNew
-		h2 := rhs.OnNew
+	if h1, h2 := lhs.OnNew, rhs.OnNew; h1 != nil || h2 != nil {
 		ret.OnNew = func(c trace.CoordinationNewStartInfo) func(trace.CoordinationNewDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -75,9 +73,7 @@ func Compose(lhs *trace.Coordination, rhs *trace.Coordination, opts ...Coordinat
 			}
 		}
 	}
-	{
-		h1 := lhs.OnCreateNode
-		h2 := rhs.OnCreateNode
+	if h1, h2 := lhs.OnCreateNode, rhs.OnCreateNode; h1 != nil || h2 != nil {
 		ret.OnCreateNode = func(c trace.CoordinationCreateNodeStartInfo) func(trace.CoordinationCreateNodeDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -110,9 +106,7 @@ func Compose(lhs *trace.Coordination, rhs *trace.Coordination, opts ...Coordinat
 			}
 		}
 	}
-	{
-		h1 := lhs.OnAlterNode
-		h2 := rhs.OnAlterNode
+	if h1, h2 := lhs.OnAlterNode, rhs.OnAlterNode; h1 != nil || h2 != nil {
 		ret.OnAlterNode = func(c trace.CoordinationAlterNodeStartInfo) func(trace.CoordinationAlterNodeDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -145,9 +139,7 @@ func Compose(lhs *trace.Coordination, rhs *trace.Coordination, opts ...Coordinat
 			}
 		}
 	}
-	{
-		h1 := lhs.OnDropNode
-		h2 := rhs.OnDropNode
+	if h1, h2 := lhs.OnDropNode, rhs.OnDropNode; h1 != nil || h2 != nil {
 		ret.OnDropNode = func(c trace.CoordinationDropNodeStartInfo) func(trace.CoordinationDropNodeDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -180,9 +172,7 @@ func Compose(lhs *trace.Coordination, rhs *trace.Coordination, opts ...Coordinat
 			}
 		}
 	}
-	{
-		h1 := lhs.OnDescribeNode
-		h2 := rhs.OnDescribeNode
+	if h1, h2 := lhs.OnDescribeNode, rhs.OnDescribeNode; h1 != nil || h2 != nil {
 		ret.OnDescribeNode = func(c trace.CoordinationDescribeNodeStartInfo) func(trace.CoordinationDescribeNodeDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -215,9 +205,7 @@ func Compose(lhs *trace.Coordination, rhs *trace.Coordination, opts ...Coordinat
 			}
 		}
 	}
-	{
-		h1 := lhs.OnSession
-		h2 := rhs.OnSession
+	if h1, h2 := lhs.OnSession, rhs.OnSession; h1 != nil || h2 != nil {
 		ret.OnSession = func(c trace.CoordinationSessionStartInfo) func(trace.CoordinationSessionDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -250,9 +238,7 @@ func Compose(lhs *trace.Coordination, rhs *trace.Coordination, opts ...Coordinat
 			}
 		}
 	}
-	{
-		h1 := lhs.OnClose
-		h2 := rhs.OnClose
+	if h1, h2 := lhs.OnClose, rhs.OnClose; h1 != nil || h2 != nil {
 		ret.OnClose = func(c trace.CoordinationCloseStartInfo) func(trace.CoordinationCloseDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -285,9 +271,7 @@ func Compose(lhs *trace.Coordination, rhs *trace.Coordination, opts ...Coordinat
 			}
 		}
 	}
-	{
-		h1 := lhs.OnSessionNewStream
-		h2 := rhs.OnSessionNewStream
+	if h1, h2 := lhs.OnSessionNewStream, rhs.OnSessionNewStream; h1 != nil || h2 != nil {
 		ret.OnSessionNewStream = func(c trace.CoordinationSessionNewStreamStartInfo) func(trace.CoordinationSessionNewStreamDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -320,9 +304,7 @@ func Compose(lhs *trace.Coordination, rhs *trace.Coordination, opts ...Coordinat
 			}
 		}
 	}
-	{
-		h1 := lhs.OnSessionStarted
-		h2 := rhs.OnSessionStarted
+	if h1, h2 := lhs.OnSessionStarted, rhs.OnSessionStarted; h1 != nil || h2 != nil {
 		ret.OnSessionStarted = func(c trace.CoordinationSessionStartedInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -339,9 +321,7 @@ func Compose(lhs *trace.Coordination, rhs *trace.Coordination, opts ...Coordinat
 			}
 		}
 	}
-	{
-		h1 := lhs.OnSessionStartTimeout
-		h2 := rhs.OnSessionStartTimeout
+	if h1, h2 := lhs.OnSessionStartTimeout, rhs.OnSessionStartTimeout; h1 != nil || h2 != nil {
 		ret.OnSessionStartTimeout = func(c trace.CoordinationSessionStartTimeoutInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -358,9 +338,7 @@ func Compose(lhs *trace.Coordination, rhs *trace.Coordination, opts ...Coordinat
 			}
 		}
 	}
-	{
-		h1 := lhs.OnSessionKeepAliveTimeout
-		h2 := rhs.OnSessionKeepAliveTimeout
+	if h1, h2 := lhs.OnSessionKeepAliveTimeout, rhs.OnSessionKeepAliveTimeout; h1 != nil || h2 != nil {
 		ret.OnSessionKeepAliveTimeout = func(c trace.CoordinationSessionKeepAliveTimeoutInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -377,9 +355,7 @@ func Compose(lhs *trace.Coordination, rhs *trace.Coordination, opts ...Coordinat
 			}
 		}
 	}
-	{
-		h1 := lhs.OnSessionStopped
-		h2 := rhs.OnSessionStopped
+	if h1, h2 := lhs.OnSessionStopped, rhs.OnSessionStopped; h1 != nil || h2 != nil {
 		ret.OnSessionStopped = func(c trace.CoordinationSessionStoppedInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -396,9 +372,7 @@ func Compose(lhs *trace.Coordination, rhs *trace.Coordination, opts ...Coordinat
 			}
 		}
 	}
-	{
-		h1 := lhs.OnSessionStopTimeout
-		h2 := rhs.OnSessionStopTimeout
+	if h1, h2 := lhs.OnSessionStopTimeout, rhs.OnSessionStopTimeout; h1 != nil || h2 != nil {
 		ret.OnSessionStopTimeout = func(c trace.CoordinationSessionStopTimeoutInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -415,9 +389,7 @@ func Compose(lhs *trace.Coordination, rhs *trace.Coordination, opts ...Coordinat
 			}
 		}
 	}
-	{
-		h1 := lhs.OnSessionClientTimeout
-		h2 := rhs.OnSessionClientTimeout
+	if h1, h2 := lhs.OnSessionClientTimeout, rhs.OnSessionClientTimeout; h1 != nil || h2 != nil {
 		ret.OnSessionClientTimeout = func(c trace.CoordinationSessionClientTimeoutInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -434,9 +406,7 @@ func Compose(lhs *trace.Coordination, rhs *trace.Coordination, opts ...Coordinat
 			}
 		}
 	}
-	{
-		h1 := lhs.OnSessionServerExpire
-		h2 := rhs.OnSessionServerExpire
+	if h1, h2 := lhs.OnSessionServerExpire, rhs.OnSessionServerExpire; h1 != nil || h2 != nil {
 		ret.OnSessionServerExpire = func(c trace.CoordinationSessionServerExpireInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -453,9 +423,7 @@ func Compose(lhs *trace.Coordination, rhs *trace.Coordination, opts ...Coordinat
 			}
 		}
 	}
-	{
-		h1 := lhs.OnSessionServerError
-		h2 := rhs.OnSessionServerError
+	if h1, h2 := lhs.OnSessionServerError, rhs.OnSessionServerError; h1 != nil || h2 != nil {
 		ret.OnSessionServerError = func(c trace.CoordinationSessionServerErrorInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -472,9 +440,7 @@ func Compose(lhs *trace.Coordination, rhs *trace.Coordination, opts ...Coordinat
 			}
 		}
 	}
-	{
-		h1 := lhs.OnSessionReceive
-		h2 := rhs.OnSessionReceive
+	if h1, h2 := lhs.OnSessionReceive, rhs.OnSessionReceive; h1 != nil || h2 != nil {
 		ret.OnSessionReceive = func(c trace.CoordinationSessionReceiveStartInfo) func(trace.CoordinationSessionReceiveDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -507,9 +473,7 @@ func Compose(lhs *trace.Coordination, rhs *trace.Coordination, opts ...Coordinat
 			}
 		}
 	}
-	{
-		h1 := lhs.OnSessionReceiveUnexpected
-		h2 := rhs.OnSessionReceiveUnexpected
+	if h1, h2 := lhs.OnSessionReceiveUnexpected, rhs.OnSessionReceiveUnexpected; h1 != nil || h2 != nil {
 		ret.OnSessionReceiveUnexpected = func(c trace.CoordinationSessionReceiveUnexpectedInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -526,9 +490,7 @@ func Compose(lhs *trace.Coordination, rhs *trace.Coordination, opts ...Coordinat
 			}
 		}
 	}
-	{
-		h1 := lhs.OnSessionStop
-		h2 := rhs.OnSessionStop
+	if h1, h2 := lhs.OnSessionStop, rhs.OnSessionStop; h1 != nil || h2 != nil {
 		ret.OnSessionStop = func(c trace.CoordinationSessionStopInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -545,9 +507,7 @@ func Compose(lhs *trace.Coordination, rhs *trace.Coordination, opts ...Coordinat
 			}
 		}
 	}
-	{
-		h1 := lhs.OnSessionStart
-		h2 := rhs.OnSessionStart
+	if h1, h2 := lhs.OnSessionStart, rhs.OnSessionStart; h1 != nil || h2 != nil {
 		ret.OnSessionStart = func(c trace.CoordinationSessionStartStartInfo) func(trace.CoordinationSessionStartDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -580,9 +540,7 @@ func Compose(lhs *trace.Coordination, rhs *trace.Coordination, opts ...Coordinat
 			}
 		}
 	}
-	{
-		h1 := lhs.OnSessionSend
-		h2 := rhs.OnSessionSend
+	if h1, h2 := lhs.OnSessionSend, rhs.OnSessionSend; h1 != nil || h2 != nil {
 		ret.OnSessionSend = func(c trace.CoordinationSessionSendStartInfo) func(trace.CoordinationSessionSendDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {

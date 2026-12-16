@@ -121,7 +121,7 @@ type (
 		*internalDiscovery.Client
 
 		pool *conn.Pool
-		conn conn.Conn
+		conn *conn.Conn
 	}
 )
 
@@ -517,6 +517,7 @@ func (d *Driver) connect(ctx context.Context) error {
 					// prepend common params from root config
 					[]queryConfig.Option{
 						queryConfig.With(d.config.Common),
+						queryConfig.WithDatabase(d.Name()),
 						queryConfig.WithPoolName(d.Name()),
 					},
 					d.queryOptions...,
@@ -572,10 +573,10 @@ func (d *Driver) connect(ctx context.Context) error {
 	})
 
 	d.discovery = xsync.OnceValue(func() (*driverDiscoveryClient, error) {
-		bootstrap := d.pool.Get(endpoint.New(d.config.Endpoint()))
-		if bootstrap == nil {
+		bootstrap, err := d.pool.Get(endpoint.New(d.config.Endpoint()))
+		if err != nil {
 			return nil, xerrors.WithStackTrace(
-				fmt.Errorf("discovery bootstrap connection: %w", conn.ErrClosedPool),
+				fmt.Errorf("discovery bootstrap connection: %w", err),
 			)
 		}
 
@@ -631,8 +632,7 @@ func (d *Driver) connect(ctx context.Context) error {
 			append(
 				// prepend common params from root config
 				[]topicoptions.TopicOption{
-					topicoptions.WithOperationTimeout(d.config.OperationTimeout()),
-					topicoptions.WithOperationCancelAfter(d.config.OperationCancelAfter()),
+					internalTopic.With(d.config.Common),
 					internalTopic.WithGrpcMessageSize(d.config.GrpcMaxMessageSize()),
 				},
 				d.topicOptions...,

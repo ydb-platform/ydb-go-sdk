@@ -6,6 +6,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/pool"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/arrow"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/querytimestamp"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
@@ -17,6 +18,8 @@ const (
 
 type Config struct {
 	config.Common
+
+	databaseIdentity *querytimestamp.Identity
 
 	poolLimit             int
 	poolName              string
@@ -36,6 +39,10 @@ type Config struct {
 	protoWireDecoding   bool
 
 	trace *trace.Query
+}
+
+func (c *Config) DatabaseIdentity() *querytimestamp.Identity {
+	return c.databaseIdentity
 }
 
 func (c *Config) DefaultArrowDecoder() arrow.Decoder {

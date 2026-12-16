@@ -6,25 +6,23 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer/policy"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/state"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/mock"
 )
 
 func TestPreferNearestDC(t *testing.T) {
-	connections := []conn.Conn{
-		&mock.Conn{AddrField: "1", LocationField: "1", StateField: state.Online},
-		&mock.Conn{AddrField: "2", LocationField: "2", StateField: state.Online},
-		&mock.Conn{AddrField: "3", LocationField: "2", StateField: state.Online},
+	endpoints := []endpoint.Endpoint{
+		endpoint.New("1", endpoint.WithLocation("1")),
+		endpoint.New("2", endpoint.WithLocation("2")),
+		endpoint.New("3", endpoint.WithLocation("2")),
 	}
 	p := PreferNearestDC(RandomChoice())
-	priorities := p.Prioritize(policy.Info{SelfLocation: "2"}, connEndpoints(connections))
+	priorities := p.Prioritize(policy.Info{SelfLocation: "2"}, endpoints)
 
-	require.Len(t, priorities, len(connections))
-	require.Equal(t, 1, priorityGroupCount(priorities))
-	require.True(t, priorities[0].Excluded)
-	require.Equal(t, []conn.Conn{connections[1], connections[2]}, bestConnections(priorities, connections))
+	require.Equal(t, []policy.EndpointPriority{
+		{Key: endpoints[0].Key(), Excluded: true},
+		{Key: endpoints[1].Key()},
+		{Key: endpoints[2].Key()},
+	}, priorities)
 	require.True(t, p.DetectsNearestDC())
 }
 
@@ -76,18 +74,19 @@ func TestPreferPrimaryPileComposesWithNearestDC(t *testing.T) {
 }
 
 func TestPreferLocations(t *testing.T) {
-	connections := []conn.Conn{
-		&mock.Conn{AddrField: "1", LocationField: "zero", StateField: state.Online},
-		&mock.Conn{AddrField: "2", LocationField: "one", StateField: state.Online},
-		&mock.Conn{AddrField: "3", LocationField: "two", StateField: state.Online},
+	endpoints := []endpoint.Endpoint{
+		endpoint.New("1", endpoint.WithLocation("zero")),
+		endpoint.New("2", endpoint.WithLocation("one")),
+		endpoint.New("3", endpoint.WithLocation("two")),
 	}
 	p := PreferLocations(RandomChoice(), "two", "zero")
-	priorities := p.Prioritize(policy.Info{}, connEndpoints(connections))
+	priorities := p.Prioritize(policy.Info{}, endpoints)
 
-	require.Len(t, priorities, len(connections))
-	require.Equal(t, 1, priorityGroupCount(priorities))
-	require.True(t, priorities[1].Excluded)
-	require.Equal(t, []conn.Conn{connections[0], connections[2]}, bestConnections(priorities, connections))
+	require.Equal(t, []policy.EndpointPriority{
+		{Key: endpoints[0].Key()},
+		{Key: endpoints[1].Key(), Excluded: true},
+		{Key: endpoints[2].Key()},
+	}, priorities)
 	require.Equal(t, "Priority{Preferences=[Locations{TWO,ZERO}]}", p.String())
 }
 
@@ -182,17 +181,19 @@ func TestPreferLocationsRejectsEmptyList(t *testing.T) {
 }
 
 func TestCustomPrefer(t *testing.T) {
-	connections := []conn.Conn{
-		&mock.Conn{AddrField: "1", NodeIDField: 1, StateField: state.Online},
-		&mock.Conn{AddrField: "2", NodeIDField: 2, StateField: state.Online},
+	endpoints := []endpoint.Endpoint{
+		endpoint.New("1", endpoint.WithID(1)),
+		endpoint.New("2", endpoint.WithID(2)),
 	}
 	p := Prefer(RandomChoice(), func(candidate Endpoint) bool {
 		return candidate.NodeID()%2 == 0
 	})
-	priorities := p.Prioritize(policy.Info{}, connEndpoints(connections))
+	priorities := p.Prioritize(policy.Info{}, endpoints)
 
-	require.Len(t, priorities, len(connections))
-	require.Equal(t, []conn.Conn{connections[1]}, bestConnections(priorities, connections))
+	require.Equal(t, []policy.EndpointPriority{
+		{Key: endpoints[0].Key(), Excluded: true},
+		{Key: endpoints[1].Key()},
+	}, priorities)
 	require.Contains(t, p.String(), "Custom")
 }
 
@@ -234,51 +235,4 @@ func requireSamePolicySemantics(
 	require.Equal(t, expected.SingleConnection(), actual.SingleConnection())
 	require.Equal(t, expected.DetectsNearestDC(), actual.DetectsNearestDC())
 	require.Equal(t, expected.Prioritize(info, endpoints), actual.Prioritize(info, endpoints))
-}
-
-func bestConnections(priorities []policy.EndpointPriority, connections []conn.Conn) []conn.Conn {
-	minimum := ^uint64(0)
-	for _, candidate := range priorities {
-		if !candidate.Excluded {
-			minimum = min(minimum, candidate.Priority)
-		}
-	}
-	if minimum == ^uint64(0) {
-		return nil
-	}
-	best := make(map[endpoint.Key]struct{}, len(priorities))
-	for _, candidate := range priorities {
-		if !candidate.Excluded && candidate.Priority == minimum {
-			best[candidate.Key] = struct{}{}
-		}
-	}
-
-	result := make([]conn.Conn, 0, len(best))
-	for _, connection := range connections {
-		if _, ok := best[connection.Endpoint().Key()]; ok {
-			result = append(result, connection)
-		}
-	}
-
-	return result
-}
-
-func priorityGroupCount(priorities []policy.EndpointPriority) int {
-	groups := make(map[uint64]struct{})
-	for _, candidate := range priorities {
-		if !candidate.Excluded {
-			groups[candidate.Priority] = struct{}{}
-		}
-	}
-
-	return len(groups)
-}
-
-func connEndpoints(connections []conn.Conn) []endpoint.Endpoint {
-	result := make([]endpoint.Endpoint, 0, len(connections))
-	for _, connection := range connections {
-		result = append(result, connection.Endpoint())
-	}
-
-	return result
 }
