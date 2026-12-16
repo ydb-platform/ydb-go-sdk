@@ -27,6 +27,29 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
+func TestReceivedMessagesCountOnlyAcceptedBatches(t *testing.T) {
+	e := newTopicReaderTestEnv(t)
+	closed := errors.New("close after first batch")
+	var counts []int
+	e.reader.cfg.Trace.OnReaderReceivedMessages = func(info trace.TopicReaderMessagesInfo) {
+		require.Equal(t, "/test", info.Topic)
+		counts = append(counts, info.MessagesCount)
+		require.NoError(t, e.reader.batcher.Close(closed))
+	}
+	err := e.reader.onReadResponse(&rawtopicreader.ReadResponse{
+		BytesSize: 125,
+		PartitionData: []rawtopicreader.PartitionData{{
+			PartitionSessionID: e.partitionSessionID,
+			Batches: []rawtopicreader.Batch{
+				{MessageData: []rawtopicreader.MessageData{{Offset: 20}, {Offset: 21}}},
+				{MessageData: []rawtopicreader.MessageData{{Offset: 22}}},
+			},
+		}},
+	})
+	require.ErrorIs(t, err, closed)
+	require.Equal(t, []int{2}, counts)
+}
+
 func TestTopicStreamReaderImpl_BufferCounterOnStopPartition(t *testing.T) {
 	table := []struct {
 		name     string

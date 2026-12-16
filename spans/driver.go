@@ -7,11 +7,10 @@ import (
 	"hash/crc32"
 	"net"
 	"strconv"
-	"strings"
 	"sync/atomic"
 
+	internalDiscovery "github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/kv"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/repeater"
 	"github.com/ydb-platform/ydb-go-sdk/v3/meta"
 	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xstring"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
@@ -49,22 +48,6 @@ func driver(adapter Adapter) trace.Driver { //nolint:gocyclo,funlen
 					info.Error,
 				)
 			}
-		},
-		OnConnDial: func(info trace.DriverConnDialStartInfo) func(trace.DriverConnDialDoneInfo) {
-			// We don't create a child span for the gRPC dial — it would
-			// pollute the user-facing span tree. We only inject the W3C
-			// `traceparent` header so server-side YDB spans link to the
-			// caller's trace.
-			if adapter.Details()&trace.DriverConnEvents == 0 {
-				return nil
-			}
-			if traceID, valid := adapter.SpanFromContext(safeContextPtr(info.Context)).TraceID(); valid {
-				withContextPtr(info.Context, func(c context.Context) context.Context {
-					return meta.WithTraceParent(c, traceID)
-				})
-			}
-
-			return nil
 		},
 		OnConnInvoke: func(info trace.DriverConnInvokeStartInfo) func(trace.DriverConnInvokeDoneInfo) {
 			// The QueryService unary RPC. Instead of a child span, attach
@@ -208,24 +191,6 @@ func driver(adapter Adapter) trace.Driver { //nolint:gocyclo,funlen
 
 			start.Log(safeCall(call), attributes...)
 		},
-		OnConnPark: func(info trace.DriverConnParkStartInfo) func(trace.DriverConnParkDoneInfo) {
-			if adapter.Details()&trace.DriverConnEvents == 0 {
-				return nil
-			}
-
-			var (
-				call  = info.Call
-				start = adapter.SpanFromContext(safeContextPtr(info.Context))
-			)
-
-			return func(info trace.DriverConnParkDoneInfo) {
-				if info.Error != nil {
-					start.Log(safeCall(call), kv.Error(info.Error))
-				} else {
-					start.Log(safeCall(call))
-				}
-			}
-		},
 		OnConnClose: func(info trace.DriverConnCloseStartInfo) func(trace.DriverConnCloseDoneInfo) {
 			if adapter.Details()&trace.DriverConnEvents == 0 {
 				return nil
@@ -291,17 +256,7 @@ func driver(adapter Adapter) trace.Driver { //nolint:gocyclo,funlen
 			if adapter.Details()&trace.DriverBalancerEvents == 0 {
 				return nil
 			}
-			// Driver bootstrap fires the trace event from two places:
-			//   - clusterDiscoveryAttemptWithDial (outer, also responsible
-			//     for opening the gRPC connection)
-			//   - clusterDiscoveryAttempt (inner, called from the outer one)
-			// We only want a single ydb.Driver.Initialize span, and only on
-			// the very first init — periodic discovery refreshes triggered
-			// by the repeater come with EventTick / EventForce and must not
-			// produce a span.
-			isOuter := strings.HasSuffix(safeCall(info.Call), "clusterDiscoveryAttemptWithDial")
-			isInit := repeater.EventType(safeContextPtr(info.Context)) == repeater.EventInit
-			if !isOuter || !isInit {
+			if internalDiscovery.EventType(safeContextPtr(info.Context)) != internalDiscovery.EventInit {
 				return nil
 			}
 			start := childSpanWithReplaceCtx(

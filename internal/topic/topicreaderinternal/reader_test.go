@@ -14,7 +14,65 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicreadercommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xcontext"
 	xtest "github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
+	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
+
+func TestReaderCountsSuccessfulDeliveries(t *testing.T) {
+	base := NewMockbatchedStreamReader(gomock.NewController(t))
+	var counts []int
+	delivered := func(info trace.TopicReaderMessagesInfo) {
+		require.Equal(t, "orders", info.Topic)
+		counts = append(counts, info.MessagesCount)
+	}
+	reader := Reader{reader: base, tracer: &trace.Topic{OnReaderDeliveredMessages: delivered}}
+	session := newTestPartitionSessionReaderID(1, 1)
+	session.Topic = "orders"
+	one := mustNewBatch(session, []*topicreadercommon.PublicMessage{{}})
+	two := mustNewBatch(session, []*topicreadercommon.PublicMessage{{}, {}})
+	expired := newTestPartitionSessionReaderID(1, 2)
+	expired.Close()
+	base.EXPECT().ReadMessageBatch(gomock.Any(), gomock.Any()).
+		Return(mustNewBatch(expired, []*topicreadercommon.PublicMessage{{}}), nil)
+	base.EXPECT().ReadMessageBatch(gomock.Any(), gomock.Any()).Return(one, nil)
+	_, err := reader.ReadMessage(t.Context())
+	require.NoError(t, err)
+	base.EXPECT().ReadMessageBatch(gomock.Any(), gomock.Any()).Return(two, nil)
+	_, err = reader.ReadMessageBatch(t.Context())
+	require.NoError(t, err)
+	base.EXPECT().PopMessagesBatchTx(gomock.Any(), nil, gomock.Any()).Return(two, nil)
+	_, err = reader.PopBatchTx(t.Context(), nil)
+	require.NoError(t, err)
+	base.EXPECT().PopMessagesBatchTx(gomock.Any(), nil, gomock.Any()).Return(nil, context.Canceled)
+	_, err = reader.PopBatchTx(t.Context(), nil)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, []int{1, 2, 2}, counts)
+}
+
+func TestReaderTraceOptionEnablesDeliveries(t *testing.T) {
+	var delivered []int
+	// The connection stays pending until the test ends, then the reader closes itself.
+	connect := func(context.Context, int64, *trace.Topic) (topicreadercommon.RawTopicReaderStream, error) {
+		<-t.Context().Done()
+
+		return nil, t.Context().Err()
+	}
+	// Only a reader-level subscription, as with topicoptions.WithReaderTrace.
+	reader, err := NewReader(nil, connect, "consumer", []topicreadercommon.PublicReadSelector{{Path: "orders"}},
+		WithTrace(&trace.Topic{OnReaderDeliveredMessages: func(info trace.TopicReaderMessagesInfo) {
+			delivered = append(delivered, info.MessagesCount)
+		}}),
+	)
+	require.NoError(t, err)
+	require.Nil(t, reader.Tracer().OnReaderReceivedMessages)
+	require.Nil(t, reader.Tracer().OnReaderReceivedBytes)
+	base := NewMockbatchedStreamReader(gomock.NewController(t))
+	base.EXPECT().ReadMessageBatch(gomock.Any(), gomock.Any()).
+		Return(mustNewBatch(newTestPartitionSessionReaderID(1, 1), []*topicreadercommon.PublicMessage{{}, {}}), nil)
+	reader.reader = base
+	_, err = reader.ReadMessageBatch(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, []int{2}, delivered)
+}
 
 func TestReader_Close(t *testing.T) {
 	xtest.TestManyTimes(t, func(t testing.TB) {

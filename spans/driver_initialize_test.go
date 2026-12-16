@@ -7,7 +7,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/repeater"
+	internalDiscovery "github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
@@ -21,44 +21,20 @@ func (fakeEndpoint) LoadFactor() float32    { return 0 }
 func (fakeEndpoint) LastUpdated() time.Time { return time.Time{} }
 func (fakeEndpoint) LocalDC() bool          { return true }
 
-type fakeCall string
-
-func (c fakeCall) String() string { return string(c) }
-
 func TestDriverInitializeSpan(t *testing.T) {
-	const (
-		outerCallID = "github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer.(*Balancer).clusterDiscoveryAttemptWithDial"
-		innerCallID = "github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer.(*Balancer).clusterDiscoveryAttempt"
-	)
-
 	cases := []struct {
 		name      string
-		event     repeater.Event
-		callID    string
+		event     string
 		wantSpans int
 	}{
 		{
-			name:      "init outer: emits ydb.Driver.Initialize",
-			event:     repeater.EventInit,
-			callID:    outerCallID,
+			name:      "init",
+			event:     internalDiscovery.EventInit,
 			wantSpans: 1,
 		},
 		{
-			name:      "init inner: skipped (only outer is named)",
-			event:     repeater.EventInit,
-			callID:    innerCallID,
-			wantSpans: 0,
-		},
-		{
-			name:      "periodic tick: skipped (not initial)",
-			event:     repeater.EventTick,
-			callID:    outerCallID,
-			wantSpans: 0,
-		},
-		{
-			name:      "force refresh: skipped (not initial)",
-			event:     repeater.EventForce,
-			callID:    outerCallID,
+			name:      "periodic tick",
+			event:     internalDiscovery.EventTick,
 			wantSpans: 0,
 		},
 	}
@@ -68,11 +44,10 @@ func TestDriverInitializeSpan(t *testing.T) {
 			adapter := &recordingAdapter{}
 			d := driver(adapter)
 
-			ctx := repeater.WithEvent(context.Background(), tc.event)
+			ctx := internalDiscovery.WithEvent(context.Background(), tc.event)
 			done := d.OnBalancerClusterDiscoveryAttempt(
 				trace.DriverBalancerClusterDiscoveryAttemptStartInfo{
 					Context:  &ctx,
-					Call:     fakeCall(tc.callID),
 					Address:  "ydb:2136",
 					Database: "/local",
 				},

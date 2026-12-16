@@ -173,8 +173,9 @@ func WithDefaultQueryMode(mode QueryMode) ConnectorOption {
 		return xsql.WithQueryService(true)
 	}
 
-	return xsql.WithTableOptions(
-		xtable.WithDefaultQueryMode(modeToMode(mode)),
+	return xsql.Merge(
+		xsql.WithQueryService(false),
+		xsql.WithDefaultQueryMode(modeToMode(mode)),
 	)
 }
 

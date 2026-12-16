@@ -27,7 +27,7 @@ On **"update memory bank"** — review all core files in [`.agents/context/READM
 | Topic | File |
 |-------|------|
 | Style, API boundaries, dependencies | [`.agents/rules/coding-standards.md`](.agents/rules/coding-standards.md) |
-| Unit vs integration tests, local YDB | [`.agents/rules/testing.md`](.agents/rules/testing.md) |
+| Before adding tests or examples, check placement and Arcadia compatibility | [`.agents/rules/testing.md`](.agents/rules/testing.md) |
 | Changelog requirements | [`.agents/rules/changelog.md`](.agents/rules/changelog.md) |
 | Issue-first workflow, user boundaries | [`.agents/rules/workflow.md`](.agents/rules/workflow.md) |
 | Local dev, devcontainer, CI commands | [`.agents/rules/environment.md`](.agents/rules/environment.md) |
