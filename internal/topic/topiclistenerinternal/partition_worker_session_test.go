@@ -64,7 +64,9 @@ func TestPartitionWorkerStopCallbackReportsFailedSuccessorSession(t *testing.T) 
 				newMockMessageSender(), handler,
 				func(sessionID rawtopicreader.PartitionSessionID, err error) {
 					stopped <- stoppedWorker{sessionID: sessionID, err: err}
-				}, &trace.Topic{}, "test-listener")
+				}, &trace.Topic{}, "test-listener",
+				trace.TopicReaderInfo{Listener: true},
+			)
 			worker.Start(ctx)
 			t.Cleanup(func() { require.NoError(t, worker.Close(ctx, nil)) })
 			worker.AddRawServerMessage(firstSession, createTestStartPartitionRequest())
@@ -99,7 +101,9 @@ func TestPartitionWorkerReadContextLivesUntilSessionStops(t *testing.T) {
 		},
 	)
 	worker := NewPartitionWorker(session.StreamPartitionSessionID, session, newMockMessageSender(), handler,
-		func(rawtopicreader.PartitionSessionID, error) {}, &trace.Topic{}, "test-listener")
+		func(rawtopicreader.PartitionSessionID, error) {}, &trace.Topic{}, "test-listener",
+		trace.TopicReaderInfo{Listener: true},
+	)
 	require.NoError(t, worker.processUnifiedMessage(xtest.Context(t), unifiedMessage{BatchMessage: &batchMessage{
 		ServerMessageMetadata: rawtopiccommon.ServerMessageMetadata{Status: rawydb.StatusSuccess},
 		Batch:                 createTestBatch(t, session),
@@ -132,7 +136,9 @@ func TestPartitionWorkerRevocationDoesNotHideUnrelatedHandlerErrors(t *testing.T
 				},
 			)
 			worker := NewPartitionWorker(session.StreamPartitionSessionID, session, newMockMessageSender(), handler,
-				func(rawtopicreader.PartitionSessionID, error) {}, &trace.Topic{}, "test-listener")
+				func(rawtopicreader.PartitionSessionID, error) {}, &trace.Topic{}, "test-listener",
+				trace.TopicReaderInfo{Listener: true},
+			)
 			err := worker.processUnifiedMessage(xtest.Context(t), unifiedMessage{BatchMessage: &batchMessage{
 				ServerMessageMetadata: rawtopiccommon.ServerMessageMetadata{Status: rawydb.StatusSuccess},
 				Batch:                 createTestBatch(t, session),

@@ -111,6 +111,15 @@ type (
 		OnReaderReadMessages func(TopicReaderReadMessagesStartInfo) func(TopicReaderReadMessagesDoneInfo)
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnReaderUnknownGrpcMessage func(OnReadUnknownGrpcMessageInfo)
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnReaderReceivedMessages func(TopicReaderMessagesInfo)
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnReaderDeliveredMessages func(TopicReaderMessagesInfo)
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnReaderReceivedBytes func(TopicReaderReceivedBytesInfo)
+		// OnReaderSessionError reports a listener session failure that leads to a retry or stop.
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnReaderSessionError func(TopicReaderSessionErrorInfo)
 
 		// TopicWriterStreamLifeCycleEvents
 
@@ -310,6 +319,41 @@ type (
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicReaderReceiveDataResponseDoneInfo struct {
 		Error error
+	}
+
+	// TopicReaderInfo identifies a pull reader or a listener.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicReaderInfo struct {
+		Consumer   string
+		ReaderName string
+		Listener   bool
+	}
+
+	// TopicReaderMessagesInfo reports messages accepted into the reader queue or delivered to the application.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicReaderMessagesInfo struct {
+		Reader        TopicReaderInfo
+		Topic         string
+		MessagesCount int
+	}
+
+	// TopicReaderReceivedBytesInfo reports the size of a read response, including data the SDK discards.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicReaderReceivedBytesInfo struct {
+		Reader    TopicReaderInfo
+		BytesSize int
+	}
+
+	// TopicReaderSessionErrorInfo reports a session failure and whether the SDK retries or stops.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicReaderSessionErrorInfo struct {
+		Reader TopicReaderInfo
+		Retry  bool
+		Error  error
 	}
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals

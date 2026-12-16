@@ -28,8 +28,46 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table/options"
+	"github.com/ydb-platform/ydb-go-sdk/v3/table/result"
 	"github.com/ydb-platform/ydb-go-sdk/v3/testutil"
 )
+
+func TestSessionCancelsStreamOnFirstResponseError(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		call func(*Session, context.Context) (result.StreamResult, error)
+	}{
+		{
+			name: "StreamReadTable",
+			call: func(s *Session, ctx context.Context) (result.StreamResult, error) {
+				return s.StreamReadTable(ctx, "/table")
+			},
+		},
+		{
+			name: "StreamExecuteScanQuery",
+			call: func(s *Session, ctx context.Context) (result.StreamResult, error) {
+				return s.StreamExecuteScanQuery(ctx, "SELECT 1", nil)
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			recvErr := errors.New("first response failed")
+			conn := &failingStreamConn{recvErr: recvErr}
+			session := &Session{
+				client: Ydb_Table_V1.NewTableServiceClient(conn),
+				config: config.New(),
+			}
+			ctx := t.Context()
+
+			res, err := tt.call(session, ctx)
+
+			require.ErrorIs(t, err, recvErr)
+			require.Nil(t, res)
+			require.ErrorIs(t, conn.ctx.Err(), context.Canceled)
+			require.NoError(t, ctx.Err())
+		})
+	}
+}
 
 func TestSessionKeepAlive(t *testing.T) {
 	ctx, cancel := xcontext.WithCancel(context.Background())
@@ -982,4 +1020,23 @@ func TestCloseTableSessionSendsDeleteOnDoneContext(t *testing.T) {
 			require.Equal(t, 1, deleted)
 		})
 	}
+}
+
+type failingStreamConn struct {
+	grpc.ClientConnInterface
+
+	ctx     context.Context //nolint:containedctx
+	recvErr error
+}
+
+func (c *failingStreamConn) NewStream(
+	ctx context.Context, _ *grpc.StreamDesc, _ string, _ ...grpc.CallOption,
+) (grpc.ClientStream, error) {
+	c.ctx = ctx
+
+	return &testutil.ClientStream{
+		OnSendMsg:   func(any) error { return nil },
+		OnCloseSend: func() error { return nil },
+		OnRecvMsg:   func(any) error { return c.recvErr },
+	}, nil
 }

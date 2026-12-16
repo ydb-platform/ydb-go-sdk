@@ -201,7 +201,7 @@ func TestPartitionWorkerExpiredCommitAfterRevocationDoesNotStopPartition(t *test
 		})
 	worker := NewPartitionWorker(
 		session.StreamPartitionSessionID, session, listener, EventHandlerMock(e), nil,
-		listener.tracer, listener.listenerID,
+		listener.tracer, listener.listenerID, listener.cfg.TopicReaderInfo,
 	)
 
 	err := worker.processUnifiedMessage(sf.Context(e), unifiedMessage{BatchMessage: &batchMessage{
@@ -222,6 +222,7 @@ func TestPartitionWorkerRevokedQueuedBatchReturnsBufferCreditOnce(t *testing.T) 
 	worker := NewPartitionWorker(
 		session.StreamPartitionSessionID, session, sender, NewMockEventHandler(gomock.NewController(t)),
 		func(rawtopicreader.PartitionSessionID, error) {}, &trace.Topic{}, "test-listener",
+		trace.TopicReaderInfo{Listener: true},
 	)
 	worker.AddMessagesBatch(rawtopiccommon.ServerMessageMetadata{Status: rawydb.StatusSuccess}, batch)
 	session.Close()
