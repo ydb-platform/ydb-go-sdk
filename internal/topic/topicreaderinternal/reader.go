@@ -38,6 +38,7 @@ type Reader struct {
 	defaultBatchConfig ReadMessageBatchOptions
 	tracer             *trace.Topic
 	readerID           int64
+	readerInfo         trace.TopicReaderInfo
 }
 
 func (r *Reader) TopicOnReaderStart(consumer string, err error) {
@@ -107,14 +108,13 @@ func NewReader(
 		cfg.Trace,
 	)
 
-	res := Reader{
+	return Reader{
 		reader:             reader,
 		defaultBatchConfig: cfg.DefaultBatchConfig,
 		tracer:             cfg.Trace,
 		readerID:           readerID,
-	}
-
-	return res, nil
+		readerInfo:         cfg.TopicReaderInfo,
+	}, nil
 }
 
 func (r *Reader) WaitInit(ctx context.Context) error {
@@ -148,7 +148,12 @@ func (r *Reader) PopBatchTx(
 ) (*topicreadercommon.PublicBatch, error) {
 	batchOptions := r.getBatchOptions(opts)
 
-	return r.reader.PopMessagesBatchTx(ctx, tx, batchOptions)
+	batch, err := r.reader.PopMessagesBatchTx(ctx, tx, batchOptions)
+	if err == nil {
+		r.recordDelivery(batch)
+	}
+
+	return batch, err
 }
 
 // ReadMessage read exactly one message
@@ -185,8 +190,16 @@ func (r *Reader) ReadMessageBatch(
 		// if batch context is canceled - do not return it to client
 		// and read next batch
 		if batch.Context().Err() == nil {
+			r.recordDelivery(batch)
+
 			return batch, nil
 		}
+	}
+}
+
+func (r *Reader) recordDelivery(batch *topicreadercommon.PublicBatch) {
+	if r.tracer != nil && r.tracer.OnReaderDeliveredMessages != nil && !topicreadercommon.BatchIsEmpty(batch) {
+		gtrace.TopicOnReaderDeliveredMessages(r.tracer, r.readerInfo, batch.Topic(), len(batch.Messages))
 	}
 }
 
@@ -276,7 +289,7 @@ func WithCredentials(cred credentials.Credentials) PublicReaderOption {
 
 func WithTrace(tracer *trace.Topic) PublicReaderOption {
 	return func(cfg *ReaderConfig) {
-		cfg.Trace = gtrace.Compose(cfg.Trace, tracer)
+		cfg.Trace = gtrace.Compose(cfg.Trace, tracer, gtrace.WithTopicPanicCallback(cfg.PanicCallback()))
 	}
 }
 

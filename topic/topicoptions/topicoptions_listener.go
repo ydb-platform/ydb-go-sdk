@@ -11,6 +11,16 @@ import (
 // Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
 type ListenerOption func(cfg *topiclistenerinternal.StreamListenerConfig)
 
+// WithListenerReaderName sets the listener's reader.name metric attribute. An empty name defaults to "default".
+// Use a small set of stable logical names: each distinct name produces its own series.
+//
+// Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
+func WithListenerReaderName(name string) ListenerOption {
+	return func(cfg *topiclistenerinternal.StreamListenerConfig) {
+		cfg.ReaderName = name
+	}
+}
+
 // WithListenerBufferSizeBytes sets size of the internal read-ahead buffer in bytes.
 // Flow control matches topic reader: one shared BufferSize limits in-flight data
 // across all partitions. Default value is the same as for topic reader: 1 MiB.

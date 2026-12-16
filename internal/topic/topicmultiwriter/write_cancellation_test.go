@@ -185,17 +185,22 @@ func TestMultiWriterCloseDuringSplit(t *testing.T) {
 	for _, stage := range []string{"parent_close", "probe"} {
 		for _, expired := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/expired=%t", stage, expired), func(t *testing.T) {
+				var release chan struct{}
+				if expired {
+					// Keep split cleanup pending so successful shutdown cannot race the expired deadline.
+					release = make(chan struct{})
+				}
 				parent := &splitCloseWriter{
 					writer:  &overloadedSplitWriter{},
-					started: make(chan struct{}), release: make(chan struct{}), closed: make(chan struct{}),
+					started: make(chan struct{}), release: release, closed: make(chan struct{}),
 				}
 				probe := &splitBaselineProbe{started: make(chan struct{}), release: make(chan struct{})}
 				probeWriter := &splitCloseWriter{
-					writer: probe, started: make(chan struct{}), release: make(chan struct{}), closed: make(chan struct{}),
+					writer: probe, started: make(chan struct{}), release: release, closed: make(chan struct{}),
 				}
-				close(probeWriter.release)
 				started := parent.started
 				if stage == "probe" {
+					parent.release = make(chan struct{})
 					close(parent.release)
 					started = probe.started
 				}
@@ -212,6 +217,7 @@ func TestMultiWriterCloseDuringSplit(t *testing.T) {
 				}
 				err := w.Close(closeCtx)
 				if expired {
+					close(release)
 					require.ErrorIs(t, err, context.DeadlineExceeded)
 				} else {
 					require.NoError(t, err)
@@ -346,9 +352,10 @@ func (w *splitCloseWriter) Close(ctx context.Context) error {
 	w.closeCalls.Add(1)
 	w.once.Do(func() {
 		close(w.started)
-		select {
-		case <-w.release:
-		case <-ctx.Done():
+		if w.release != nil {
+			<-w.release
+		} else {
+			<-ctx.Done()
 		}
 		_ = w.writer.Close(ctx)
 		close(w.closed)
