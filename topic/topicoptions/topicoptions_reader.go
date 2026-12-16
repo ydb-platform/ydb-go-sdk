@@ -6,7 +6,6 @@ import (
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicreadercommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicreaderinternal"
 	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topictypes"
@@ -26,6 +25,16 @@ func ReadTopic(path string) ReadSelectors {
 
 // ReaderOption options for topic reader
 type ReaderOption = topicreaderinternal.PublicReaderOption
+
+// WithReaderName sets the reader.name metric attribute. An empty name defaults to "default".
+// Use a small set of stable logical names: each distinct name produces its own series.
+//
+// Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
+func WithReaderName(name string) ReaderOption {
+	return func(cfg *topicreaderinternal.ReaderConfig) {
+		cfg.ReaderName = name
+	}
+}
 
 // WithReaderOperationTimeout
 //
@@ -273,9 +282,7 @@ func WithReaderGetPartitionStartOffset(f GetPartitionStartOffsetFunc) ReaderOpti
 //
 // Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
 func WithReaderTrace(t trace.Topic) ReaderOption { //nolint:gocritic
-	return func(cfg *topicreaderinternal.ReaderConfig) {
-		cfg.Trace = gtrace.Compose(cfg.Trace, &t)
-	}
+	return topicreaderinternal.WithTrace(&t)
 }
 
 // WithReaderUpdateTokenInterval set custom interval for send update token message to the server

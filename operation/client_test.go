@@ -1,18 +1,20 @@
-package operation
+package operation_test
 
 import (
 	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"github.com/ydb-platform/ydb-go-genproto/Ydb_Operation_V1"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Operations"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Query"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Table"
-	"google.golang.org/grpc"
+	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
+
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/mock"
+	"github.com/ydb-platform/ydb-go-sdk/v3/operation"
 )
 
 func TestClientGet(t *testing.T) {
@@ -46,28 +48,17 @@ func TestClientGet(t *testing.T) {
 				op.Metadata = md
 			}
 
-			c := &Client{operationServiceClient: &getOperationStub{operation: op}}
+			cc := mock.NewMockClientConnInterface(gomock.NewController(t))
+			cc.EXPECT().Invoke(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+				SetArg(3, Ydb_Operations.GetOperationResponse{Operation: op})
 
-			got, err := c.Get(context.Background(), "operation-id")
+			ctx := context.Background()
+			got, err := operation.New(ctx, cc).Get(ctx, "operation-id")
 			require.NoError(t, err)
-			require.Equal(t, &operation{
-				ID:            "operation-id",
-				Ready:         true,
-				Status:        "SUCCESS",
-				ConsumedUnits: 1.5,
-			}, got)
+			require.Equal(t, "operation-id", got.ID)
+			require.True(t, got.Ready)
+			require.Equal(t, "SUCCESS", got.Status)
+			require.Equal(t, 1.5, got.ConsumedUnits)
 		})
 	}
-}
-
-type getOperationStub struct {
-	Ydb_Operation_V1.OperationServiceClient
-
-	operation *Ydb_Operations.Operation
-}
-
-func (s *getOperationStub) GetOperation(
-	context.Context, *Ydb_Operations.GetOperationRequest, ...grpc.CallOption,
-) (*Ydb_Operations.GetOperationResponse, error) {
-	return &Ydb_Operations.GetOperationResponse{Operation: s.operation}, nil
 }

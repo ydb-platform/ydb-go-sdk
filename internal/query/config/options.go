@@ -6,10 +6,17 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/arrow"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/gtrace"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/querytimestamp"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
 type Option func(*Config)
+
+func WithDatabase(database string) Option {
+	return func(c *Config) {
+		c.databaseIdentity = querytimestamp.NewIdentity(database)
+	}
+}
 
 func WithProtoWireDecoding(enabled bool) Option {
 	return func(c *Config) {
