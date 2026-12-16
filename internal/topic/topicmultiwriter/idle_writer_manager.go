@@ -139,7 +139,14 @@ func (m *idleWriterManager) close(ctx context.Context) error {
 		m.idleWritersMap = make(map[int64]*writerWrapper)
 	})
 
-	return closeWriters(ctx, writersToClose)
+	var firstErr error
+	for _, writer := range writersToClose {
+		if err := writer.Close(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+
+	return firstErr
 }
 
 func (m *idleWriterManager) getWritersCount() int {

@@ -88,15 +88,13 @@ func (p *MultiWriter) Write(ctx context.Context, messages []topicwriterinternal.
 	return nil
 }
 
-func (p *MultiWriter) Close(ctx context.Context) (err error) {
+func (p *MultiWriter) Close(ctx context.Context) error {
 	if p.closed.Swap(true) {
 		return ErrAlreadyClosed
 	}
 
 	defer func() {
-		if poolErr := p.orchestrator.writerPool.close(ctx); err == nil {
-			err = poolErr
-		}
+		_ = p.orchestrator.writerPool.close(ctx)
 	}()
 
 	flushErr := p.orchestrator.flush(ctx)

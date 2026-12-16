@@ -571,27 +571,6 @@ func TestMultiWriter_ErrAlreadyClosed(t *testing.T) {
 	require.ErrorIs(t, err, ErrAlreadyClosed)
 }
 
-func TestMultiWriter_CloseReturnsPartitionError(t *testing.T) {
-	t.Parallel()
-
-	ctx := xtest.Context(t)
-	factory := &poolMockFactory{}
-	w := newTestMultiWriterWithCustomWritersFactory(t, func(context.Context, string) (topictypes.TopicDescription, error) {
-		return topictypes.TopicDescription{Partitions: []topictypes.PartitionInfo{
-			{PartitionID: 0, Active: true},
-		}}, nil
-	}, factory)
-	t.Cleanup(func() { _ = w.Close(context.Background()) })
-
-	require.NoError(t, w.WaitInit(ctx))
-	_, err := w.orchestrator.writerPool.get(0)
-	require.NoError(t, err)
-	closeErr := errors.New("partition close failed")
-	factory.writers[0].closeErr = closeErr
-
-	require.ErrorIs(t, w.Close(ctx), closeErr)
-}
-
 func TestMultiWriter_WaitInit_Success(t *testing.T) {
 	t.Parallel()
 
