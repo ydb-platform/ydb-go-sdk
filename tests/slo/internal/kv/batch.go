@@ -54,7 +54,9 @@ func (w *BatchWorkload) Setup(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			_, err = w.db.WriteBatch(ctx, []generator.Row{row})
+			writeCtx, cancel := context.WithTimeout(ctx, LifecycleTimeout)
+			defer cancel()
+			_, err = w.db.WriteBatch(writeCtx, []generator.Row{row})
 
 			return err
 		})
@@ -84,7 +86,9 @@ func (w *BatchWorkload) Run(ctx context.Context) error {
 				ids = append(ids, uint64(rand.Intn(int(w.params.PrefillCount)))) //nolint:gosec
 			}
 			span := w.fw.Metrics.Start(framework.OperationTypeRead)
-			_, attempts, err := w.db.ReadBatch(ctx, ids)
+			reqCtx, cancel := context.WithTimeout(ctx, w.params.ReadTimeout)
+			defer cancel()
+			_, attempts, err := w.db.ReadBatch(reqCtx, ids)
 			span.Finish(err, attempts)
 			if err != nil && ctx.Err() == nil {
 				w.fw.Logger.Errorf("read failed: %v", err)
@@ -106,7 +110,9 @@ func (w *BatchWorkload) Run(ctx context.Context) error {
 				rows = append(rows, row)
 			}
 			span := w.fw.Metrics.Start(framework.OperationTypeWrite)
-			attempts, err := w.db.WriteBatch(ctx, rows)
+			reqCtx, cancel := context.WithTimeout(ctx, w.params.WriteTimeout)
+			defer cancel()
+			attempts, err := w.db.WriteBatch(reqCtx, rows)
 			span.Finish(err, attempts)
 			if err != nil && ctx.Err() == nil {
 				w.fw.Logger.Errorf("write failed: %v", err)

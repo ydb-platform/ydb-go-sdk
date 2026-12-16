@@ -58,8 +58,6 @@ const dropTableQuery = `DROP TABLE %s`
 type db struct {
 	driver            *ydb.Driver
 	tablePath         string // "`path`" with backticks for Query API
-	readTimeout       time.Duration
-	writeTimeout      time.Duration
 	partitionSize     uint
 	minPartitionCount uint
 	maxPartitionCount uint
@@ -83,8 +81,6 @@ func NewStorage(ctx context.Context, fw *framework.Framework) (framework.Workloa
 	return kv.New(fw, params, &db{
 		driver:            driver,
 		tablePath:         fmt.Sprintf("`%s`", params.TablePath),
-		readTimeout:       params.ReadTimeout,
-		writeTimeout:      params.WriteTimeout,
 		partitionSize:     params.PartitionSize,
 		minPartitionCount: params.MinPartitionCount,
 		maxPartitionCount: params.MaxPartitionCount,
@@ -95,9 +91,6 @@ func (d *db) Read(ctx context.Context, id generator.RowID) (_ generator.Row, att
 	if err := ctx.Err(); err != nil {
 		return generator.Row{}, 0, err
 	}
-
-	ctx, cancel := context.WithTimeout(ctx, d.readTimeout)
-	defer cancel()
 
 	var row generator.Row
 
@@ -165,9 +158,6 @@ func (d *db) Write(ctx context.Context, row generator.Row) (attempts int, _ erro
 		return 0, err
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, d.writeTimeout)
-	defer cancel()
-
 	err := d.driver.Query().Do(ctx,
 		func(ctx context.Context, session query.Session) error {
 			return session.Exec(ctx,
@@ -197,7 +187,7 @@ func (d *db) Write(ctx context.Context, row generator.Row) (attempts int, _ erro
 }
 
 func (d *db) CreateTable(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, d.writeTimeout)
+	ctx, cancel := context.WithTimeout(ctx, kv.LifecycleTimeout)
 	defer cancel()
 
 	return d.driver.Query().Do(ctx,
@@ -223,7 +213,7 @@ func (d *db) DropTable(ctx context.Context) error {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, d.writeTimeout)
+	ctx, cancel := context.WithTimeout(ctx, kv.LifecycleTimeout)
 	defer cancel()
 
 	return d.driver.Query().Do(ctx,

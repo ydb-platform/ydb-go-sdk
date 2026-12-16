@@ -59,7 +59,6 @@ jobs:
             command: "-batch-size=10"
           - name: native-table-node-hints
             path: native/table-node-hints
-            command: "-min-partition-count=10"
             metrics_yaml: |
               metrics:
                 - name: node_hints_misses
@@ -67,7 +66,6 @@ jobs:
                   query: sum by(ref) (workload_node_hints_misses)
           - name: native-query-node-hints
             path: native/query-node-hints
-            command: "-min-partition-count=10"
             metrics_yaml: |
               metrics:
                 - name: node_hints_misses

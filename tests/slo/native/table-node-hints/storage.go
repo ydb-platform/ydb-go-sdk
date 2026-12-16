@@ -130,7 +130,9 @@ func (s *Storage) Setup(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			_, err = s.writeBatch(ctx, []generator.Row{e})
+			writeCtx, cancel := context.WithTimeout(ctx, kv.LifecycleTimeout)
+			defer cancel()
+			_, err = s.writeBatch(writeCtx, []generator.Row{e})
 
 			return err
 		})
@@ -178,7 +180,9 @@ func (s *Storage) Run(ctx context.Context) error {
 				ids = append(ids, row.ID)
 			}
 			span := s.fw.Metrics.Start(framework.OperationTypeRead)
-			_, attempts, err := s.readBatch(ctx, ids)
+			reqCtx, cancel := context.WithTimeout(ctx, s.params.ReadTimeout)
+			defer cancel()
+			_, attempts, err := s.readBatch(reqCtx, ids)
 			span.Finish(err, attempts)
 			if err != nil && ctx.Err() == nil {
 				s.fw.Logger.Errorf("read failed: %v", err)
@@ -200,7 +204,9 @@ func (s *Storage) Run(ctx context.Context) error {
 				rows = append(rows, row)
 			}
 			span := s.fw.Metrics.Start(framework.OperationTypeWrite)
-			attempts, err := s.writeBatch(ctx, rows)
+			reqCtx, cancel := context.WithTimeout(ctx, s.params.WriteTimeout)
+			defer cancel()
+			attempts, err := s.writeBatch(reqCtx, rows)
 			span.Finish(err, attempts)
 			if err != nil && ctx.Err() == nil {
 				s.fw.Logger.Errorf("write failed: %v", err)
@@ -285,9 +291,6 @@ func (s *Storage) writeBatch(ctx context.Context, e []generator.Row) (attempts i
 	if s.nodeSelector != nil {
 		reqCtx = s.nodeSelector.Load().WithNodeHint(ctx, e[0].ID)
 	}
-	reqCtx, cancel := context.WithTimeout(reqCtx, s.params.WriteTimeout)
-	defer cancel()
-
 	err := s.db.Table().BulkUpsert(
 		reqCtx,
 		s.params.TablePath,
@@ -326,9 +329,6 @@ func (s *Storage) readBatch(ctx context.Context, rowIDs []generator.RowID) (_ []
 	if s.nodeSelector != nil {
 		reqCtx = s.nodeSelector.Load().WithNodeHint(ctx, rowIDs[0])
 	}
-	reqCtx, cancel := context.WithTimeout(reqCtx, s.params.ReadTimeout)
-	defer cancel()
-
 	res, err := s.db.Table().ReadRows(reqCtx, s.params.TablePath, types.ListValue(keys...), []options.ReadRowsOption{},
 		table.WithRetryOptions([]retry.Option{ //nolint:staticcheck
 			retry.WithTrace(t),
@@ -374,7 +374,7 @@ func (s *Storage) readBatch(ctx context.Context, rowIDs []generator.RowID) (_ []
 }
 
 func (s *Storage) createTable(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, s.params.WriteTimeout)
+	ctx, cancel := context.WithTimeout(ctx, kv.LifecycleTimeout)
 	defer cancel()
 
 	return s.db.Query().Do(ctx,
@@ -390,7 +390,7 @@ func (s *Storage) dropTable(ctx context.Context) error {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, s.params.WriteTimeout)
+	ctx, cancel := context.WithTimeout(ctx, kv.LifecycleTimeout)
 	defer cancel()
 
 	return s.db.Query().Do(ctx,

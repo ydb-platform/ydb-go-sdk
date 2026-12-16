@@ -14,7 +14,7 @@ SLO is the type of test where app based on ydb-sdk is tested against falling YDB
 
 The workload runs in a single mode: creates table, fills with initial data, runs read/write workers, then drops table.
 
-All configuration is done via environment variables.
+Connection and run settings use environment variables. Workload settings use command-line flags.
 
 ### Run example:
 
@@ -38,21 +38,23 @@ export PROMETHEUS_URL=http://ydb-prometheus:9090
 - `WORKLOAD_REF` - workload ref label (e.g., `current`, `baseline` for A/B comparison)
 - `WORKLOAD_NAME` - workload name (used as label in metrics and table path prefix)
 - `WORKLOAD_DURATION` - run time in seconds (default: 600)
-- `WORKLOAD_SHUTDOWN_TIME` - graceful shutdown time in seconds (default: 30)
-
-- `WORKLOAD_BATCH_SIZE` - batch size for bulk operations (default: 1)
-- `WORKLOAD_PARTITION_SIZE` - partition size in MB (default: 1)
-- `WORKLOAD_INITIAL_DATA_COUNT` - initial rows count (default: 1000)
-- `WORKLOAD_MIN_PARTITIONS_COUNT` - minimum partitions (default: 6)
-- `WORKLOAD_MAX_PARTITIONS_COUNT` - maximum partitions (default: 1000)
-
-- `WORKLOAD_READ_RPS` - read RPS (default: 1000)
-- `WORKLOAD_WRITE_RPS` - write RPS (default: 100)
-- `WORKLOAD_READ_TIMEOUT` - read timeout in ms (default: 10000)
-- `WORKLOAD_WRITE_TIMEOUT` - write timeout in ms (default: 10000)
 
 - `OTEL_EXPORTER_OTLP_ENDPOINT` - OTLP endpoint for metrics
 - `PROMETHEUS_URL` - Prometheus endpoint
+
+### Workload flags
+
+- `-batch-size` - batch size for workloads that support bulk operations
+- `-partition-size` - target partition size in MB (default: 1)
+- `-prefill-count` - initial row count (default: 1000)
+- `-min-partition-count` - initial and minimum partition count (default: 30)
+- `-max-partition-count` - maximum partition count (default: 1000)
+- `-read-rps` - read RPS (default: 1000)
+- `-write-rps` - write RPS (default: 100)
+- `-read-timeout` - timeout for each measured read in ms (default: 100)
+- `-write-timeout` - timeout for each measured write in ms (default: 100)
+
+Initial data writes and table operations that use a per-operation timeout have a 10-second budget.
 
 ## Authentication
 
