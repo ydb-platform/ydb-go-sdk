@@ -1040,3 +1040,70 @@ func (c *failingStreamConn) NewStream(
 		OnRecvMsg:   func(any) error { return c.recvErr },
 	}, nil
 }
+
+func TestSessionExecuteWithIgnoreTruncated(t *testing.T) {
+	ctx := xtest.Context(t)
+	b := StubBuilder{
+		T: t,
+		cc: testutil.NewBalancer(
+			testutil.WithInvokeHandlers(
+				testutil.InvokeHandlers{
+					testutil.TableCreateSession: func(any) (proto.Message, error) {
+						return &Ydb_Table.CreateSessionResult{
+							SessionId: testutil.SessionID(),
+						}, nil
+					},
+					testutil.TablePrepareDataQuery: func(any) (proto.Message, error) {
+						return &Ydb_Table.PrepareQueryResult{}, nil
+					},
+					testutil.TableExecuteDataQuery: func(any) (proto.Message, error) {
+						return &Ydb_Table.ExecuteQueryResult{
+							TxMeta: &Ydb_Table.TransactionMeta{},
+							ResultSets: []*Ydb.ResultSet{{
+								Truncated: true,
+							}},
+						}, nil
+					},
+				},
+			),
+		),
+	}
+	s, err := b.createSession(ctx)
+	require.NoError(t, err)
+	stmt, err := s.Prepare(ctx, "SELECT 1")
+	require.NoError(t, err)
+
+	for _, tt := range []struct {
+		name    string
+		execute func(opts ...options.ExecuteDataQueryOption) (result.Result, error)
+	}{
+		{
+			name: "Session",
+			execute: func(opts ...options.ExecuteDataQueryOption) (result.Result, error) {
+				_, res, err := s.Execute(ctx, table.DefaultTxControl(), "SELECT 1", nil, opts...)
+
+				return res, err
+			},
+		},
+		{
+			name: "Statement",
+			execute: func(opts ...options.ExecuteDataQueryOption) (result.Result, error) {
+				_, res, err := stmt.Execute(ctx, table.DefaultTxControl(), nil, opts...)
+
+				return res, err
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			res, err := tt.execute()
+			require.NoError(t, err)
+			require.True(t, res.NextResultSet(ctx))
+			require.ErrorIs(t, res.Err(), result.ErrTruncated)
+
+			res, err = tt.execute(options.WithIgnoreTruncated())
+			require.NoError(t, err)
+			require.True(t, res.NextResultSet(ctx))
+			require.NoError(t, res.Err())
+		})
+	}
+}
