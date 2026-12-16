@@ -220,6 +220,15 @@ func BatchIsEmpty(b *PublicBatch) bool {
 	return b == nil || len(b.Messages) == 0
 }
 
+// BatchMetricSnapshot captures the topic and size before the queue can hand the batch to the application.
+func BatchMetricSnapshot(b *PublicBatch, enabled bool) (topic string, count int) {
+	if !enabled || BatchIsEmpty(b) {
+		return "", 0
+	}
+
+	return b.Topic(), len(b.Messages)
+}
+
 func BatchGetPartitionSession(item *PublicBatch) *PartitionSession {
 	return item.partitionSession()
 }

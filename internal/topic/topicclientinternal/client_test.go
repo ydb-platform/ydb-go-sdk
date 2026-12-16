@@ -19,7 +19,27 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/retry"
 	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topicoptions"
 	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topicreader"
+	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
+
+func TestTopicTracePreservesReaderSubscriptions(t *testing.T) {
+	unrelated := topicoptions.WithTrace(trace.Topic{OnReaderStart: func(trace.TopicReaderStartInfo) {}})
+	cfg := newTopicConfig(unrelated)
+	require.Nil(t, cfg.Trace.OnReaderReceivedMessages)
+	require.Nil(t, cfg.Trace.OnReaderReceivedBytes)
+	require.Nil(t, cfg.Trace.OnReaderSessionError)
+	require.Nil(t, cfg.Trace.OnReaderDeliveredMessages)
+
+	var delivered int
+	topicoptions.WithTrace(trace.Topic{OnReaderDeliveredMessages: func(info trace.TopicReaderMessagesInfo) {
+		delivered += info.MessagesCount
+	}})(&cfg)
+	unrelated(&cfg)
+
+	require.Nil(t, cfg.Trace.OnReaderSessionError)
+	cfg.Trace.OnReaderDeliveredMessages(trace.TopicReaderMessagesInfo{MessagesCount: 3})
+	require.Equal(t, 3, delivered)
+}
 
 func TestCommitOffsetErrors(t *testing.T) {
 	withSessionID := []topicoptions.CommitOffsetOption{

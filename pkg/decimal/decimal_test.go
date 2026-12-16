@@ -322,6 +322,27 @@ func TestParse(t *testing.T) {
 			expected:  big.NewInt(0).Neg(Inf()),
 		},
 		{
+			name:      "leading zeros are not counted as integral digits",
+			s:         "010",
+			precision: 2,
+			scale:     0,
+			expected:  big.NewInt(10),
+		},
+		{
+			name:      "negative with leading zeros and fraction",
+			s:         "-0010.5",
+			precision: 3,
+			scale:     1,
+			expected:  big.NewInt(-105),
+		},
+		{
+			name:      "leading zero does not hide integral overflow",
+			s:         "05",
+			precision: 1,
+			scale:     1,
+			expected:  Inf(),
+		},
+		{
 			name:      "rounding up when digit > 5",
 			s:         "1.236",
 			precision: 22,
@@ -379,6 +400,37 @@ func TestParse(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, 0, tt.expected.Cmp(result), "expected %v, got %v", tt.expected, result)
 			}
+		})
+	}
+}
+
+func TestParseOverflowReturnsCopy(t *testing.T) {
+	for _, tt := range []struct {
+		s         string
+		precision uint32
+		scale     uint32
+	}{
+		{s: "10", precision: 1, scale: 0},
+		{s: "-10", precision: 1, scale: 0},
+		{s: "05", precision: 1, scale: 1},
+		{s: "-05", precision: 1, scale: 1},
+	} {
+		t.Run(tt.s, func(t *testing.T) {
+			want := Inf()
+			if tt.s[0] == '-' {
+				want.Neg(want)
+			}
+
+			got, err := Parse(tt.s, tt.precision, tt.scale)
+			require.NoError(t, err)
+			require.Equal(t, 0, want.Cmp(got))
+			// Restore shared state if the regression is present.
+			defer got.Set(want)
+			got.SetInt64(0)
+
+			next, err := Parse(tt.s, tt.precision, tt.scale)
+			require.NoError(t, err)
+			require.Equal(t, 0, want.Cmp(next), "mutating a previous result changed infinity")
 		})
 	}
 }
@@ -589,6 +641,22 @@ func TestFormat(t *testing.T) {
 			scale:             9,
 			trimTrailingZeros: true,
 			expected:          "123",
+		},
+		{
+			name:              "integer with zero scale and trim keeps integer zeros",
+			x:                 big.NewInt(100),
+			precision:         22,
+			scale:             0,
+			trimTrailingZeros: true,
+			expected:          "100",
+		},
+		{
+			name:              "trim keeps integer zeros and drops fractional zeros",
+			x:                 big.NewInt(10000000000),
+			precision:         22,
+			scale:             9,
+			trimTrailingZeros: true,
+			expected:          "10",
 		},
 		{
 			name:      "negative number",

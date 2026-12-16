@@ -1,70 +1,141 @@
 package balancer
 
 import (
-	"context"
-	"slices"
+	"math"
+	"math/rand/v2"
+	"sync/atomic"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer/policy"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xrand"
 )
 
+type balancerConn struct {
+	*conn.Conn
+
+	priority policy.EndpointPriority
+	banned   atomic.Bool
+	// The first wrapper identifies uninterrupted membership in this balancer.
+	// Another driver can keep the channel alive after this balancer drops the node.
+	first *conn.Conn
+}
+
+func newBalancerConn(cc *conn.Conn, priority policy.EndpointPriority, previous *balancerConn) *balancerConn {
+	first := cc
+	if previous != nil {
+		first = previous.first
+	}
+
+	return &balancerConn{Conn: cc, priority: priority, first: first}
+}
+
 type connectionsState struct {
-	connByNodeID map[uint32]conn.Conn
-	elector      *endpointElector
-
-	all        []conn.Conn
-	quarantine []conn.Conn
+	discovered   []*balancerConn
+	connByKey    map[endpoint.Key]*balancerConn
+	connByNodeID map[uint32]*balancerConn
+	intN         func(int) int
+	snapshot     atomic.Pointer[electionSnapshot]
 }
 
-func newConnectionsStateWithPriorities(
-	connections []conn.Conn,
-	priorities []policy.EndpointPriority,
-	quarantine []conn.Conn,
-	rand xrand.Rand,
-) *connectionsState {
-	connectionsByKey := make(map[endpoint.Key]conn.Conn, len(connections))
-	for _, connection := range connections {
-		connectionsByKey[connection.Endpoint().Key()] = connection
-	}
-	result := &connectionsState{
-		connByNodeID: connsToNodeIDMap(connections),
-		all:          append([]conn.Conn(nil), connections...),
-		quarantine:   quarantine,
-	}
-	result.elector = newEndpointElector(priorities, connectionsByKey, rand)
-
-	return result
+type electionSnapshot struct {
+	active        []*balancerConn
+	rpcCandidates []*balancerConn
 }
 
-func (s *connectionsState) All() []conn.Conn {
+func (b *Balancer) makeConnectionsState(previous *connectionsState, connections []*balancerConn) *connectionsState {
+	s := &connectionsState{
+		discovered:   connections,
+		connByKey:    make(map[endpoint.Key]*balancerConn, len(connections)),
+		connByNodeID: make(map[uint32]*balancerConn, len(connections)),
+		intN:         rand.IntN,
+	}
+	for _, discovered := range connections {
+		key := discovered.priority.Key
+		selected := discovered
+		if old := s.connByKey[key]; old != nil && !old.priority.Excluded &&
+			(discovered.priority.Excluded || old.priority.Priority < discovered.priority.Priority) {
+			selected = old
+		}
+		s.connByKey[key] = selected
+		// A node pin identifies a YDB process. All addresses advertised for its
+		// NodeID reach that process, so we keep one address per NodeID.
+		// This keeps pin lookup simple at the cost of failover between its ports.
+		s.connByNodeID[key.NodeID] = selected
+	}
+
+	s.Refresh(b.selectActive(s, b.discoveryRanks(previous)))
+
+	return s
+}
+
+// All returns a read-only view of the discovered connections.
+func (s *connectionsState) All() []*balancerConn {
 	if s == nil {
 		return nil
 	}
 
-	return slices.Clone(s.all)
+	return s.discovered
 }
 
-func (s *connectionsState) preferConnection(ctx context.Context) conn.Conn {
-	if nodeID, hasPreferredEndpoint := endpoint.ContextNodeID(ctx); hasPreferredEndpoint {
-		connection := s.connByNodeID[nodeID]
-		if connection != nil && isConnectionStateUsable(connection.State(), false) {
-			return connection
-		}
-	}
-
-	return nil
-}
-
-func connsToNodeIDMap(connections []conn.Conn) map[uint32]conn.Conn {
-	if len(connections) == 0 {
+func (s *connectionsState) byKey(key endpoint.Key) *balancerConn {
+	if s == nil {
 		return nil
 	}
-	nodes := make(map[uint32]conn.Conn, len(connections))
-	for _, connection := range connections {
-		nodes[connection.Endpoint().NodeID()] = connection
+
+	return s.connByKey[key]
+}
+
+func (s *connectionsState) excluded(cc *balancerConn) bool {
+	return cc.priority.Excluded || s.connByKey[cc.priority.Key] != cc
+}
+
+func (s *connectionsState) Next() *balancerConn {
+	snapshot := s.snapshot.Load()
+	if snapshot == nil || len(snapshot.rpcCandidates) == 0 {
+		return nil
 	}
 
-	return nodes
+	connectionCount := len(snapshot.rpcCandidates)
+	if connectionCount == 1 {
+		return snapshot.rpcCandidates[0]
+	}
+	first := s.intN(connectionCount)
+	second := s.intN(connectionCount - 1)
+	if second >= first {
+		second++
+	}
+	connection := snapshot.rpcCandidates[first]
+	if other := snapshot.rpcCandidates[second]; other.InFlight.Load() < connection.InFlight.Load() {
+		connection = other
+	}
+
+	return connection
+}
+
+// Refresh publishes the best unbanned priority group, or the banned group
+// when all candidates are banned.
+func (s *connectionsState) Refresh(active []*balancerConn) {
+	snapshot := &electionSnapshot{
+		active:        active,
+		rpcCandidates: make([]*balancerConn, 0, len(active)),
+	}
+	minimumHealthyPriority := uint64(math.MaxUint64)
+	for _, connection := range active {
+		if connection.banned.Load() {
+			continue
+		}
+
+		priority := connection.priority.Priority
+		switch {
+		case priority < minimumHealthyPriority:
+			minimumHealthyPriority = priority
+			snapshot.rpcCandidates = append(snapshot.rpcCandidates[:0], connection)
+		case priority == minimumHealthyPriority:
+			snapshot.rpcCandidates = append(snapshot.rpcCandidates, connection)
+		}
+	}
+	if len(snapshot.rpcCandidates) == 0 {
+		snapshot.rpcCandidates = active
+	}
+	s.snapshot.Store(snapshot)
 }

@@ -15,7 +15,7 @@ on:
         description: "GitHub issue number where the SLO results will be reported"
         required: true
       baseline_ref:
-        description: "Baseline commit/branch/tag to compare against (leave empty to auto-detect merge-base with main)"
+        description: "Baseline ref in master history (defaults to the merge base with master)"
         required: false
       slo_workload_duration_seconds:
         description: "Duration of the SLO workload in seconds"
@@ -112,20 +112,27 @@ jobs:
         uses: actions/checkout@v5
         with:
           path: current
+          persist-credentials: false
           fetch-depth: 0
 
-      - name: Determine baseline commit
+      - name: Prepare baseline checkout
         id: baseline
         env:
+          REQUESTED_BASELINE: ${{ inputs.baseline_ref }}
           CURRENT_REF: ${{ github.head_ref || github.ref_name }}
         run: |
           cd current
-          if [[ -n "${{ inputs.baseline_ref }}" ]]; then
-            BASELINE="${{ inputs.baseline_ref }}"
+          if [[ -n "$REQUESTED_BASELINE" ]]; then
+            BASELINE=$(git rev-parse --verify --end-of-options "$REQUESTED_BASELINE^{commit}" ||
+              git rev-parse --verify --end-of-options "refs/remotes/origin/$REQUESTED_BASELINE^{commit}")
+            if ! git merge-base --is-ancestor "$BASELINE" refs/remotes/origin/master; then
+              echo "::error::The requested baseline must be part of master history."
+              exit 1
+            fi
           else
-            BASELINE=$(git merge-base HEAD origin/master)
+            BASELINE=$(git merge-base HEAD refs/remotes/origin/master)
           fi
-          echo "sha=$BASELINE" >> $GITHUB_OUTPUT
+          git worktree add --detach ../baseline "$BASELINE"
 
           # Try to determine a human-readable ref name for baseline
           # Check if baseline is on master
@@ -147,13 +154,6 @@ jobs:
             BASELINE_REF="${BASELINE_REF}@${BASELINE:0:7}"
           fi
           echo "ref=$BASELINE_REF" >> $GITHUB_OUTPUT
-
-      - name: Checkout baseline version
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ steps.baseline.outputs.sha }}
-          path: baseline
-          fetch-depth: 1
 
       - name: Build current workload image
         uses: docker/build-push-action@v7
