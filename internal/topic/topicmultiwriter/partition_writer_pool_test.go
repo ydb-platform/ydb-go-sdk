@@ -257,19 +257,31 @@ func TestPartitionWriterPool_CloseContinuesAfterErrors(t *testing.T) {
 	pool, cancel := newPoolForTest(t, factory)
 	defer cancel()
 
-	closeErr := errors.New("session failed")
-	for id := range int64(4) {
-		_, err := pool.get(id)
+	activeErr := errors.New("active session failed")
+	idleErr := errors.New("idle session failed")
+	for id, closeErr := range []error{activeErr, activeErr, idleErr, idleErr} {
+		_, err := pool.get(int64(id))
 		require.NoError(t, err)
 		factory.writers[id].closeErr = closeErr
 	}
 	pool.evict(2)
 	pool.evict(3)
 
-	require.ErrorIs(t, pool.close(xtest.Context(t)), closeErr)
+	require.ErrorIs(t, pool.close(xtest.Context(t)), activeErr)
 	for id, w := range factory.writers {
 		require.Truef(t, w.closed.Load(), "partition %d was left open", id)
 	}
+}
+
+func TestCloseWritersReturnsFirstError(t *testing.T) {
+	t.Parallel()
+
+	firstErr := errors.New("first session failed")
+	writers := []writer{
+		&poolTestWriter{closeErr: firstErr},
+		&poolTestWriter{closeErr: errors.New("second session failed")},
+	}
+	require.ErrorIs(t, closeWriters(xtest.Context(t), writers), firstErr)
 }
 
 func TestPartitionWriterPool_GetProducerIDFormat(t *testing.T) {

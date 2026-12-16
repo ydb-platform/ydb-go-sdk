@@ -1,4 +1,4 @@
-* Fixed multi-partition topic writers (`topicoptions.WithWriteToManyPartitions`) leaving active and idle sessions open when closing another partition failed.
+* Fixed multi-partition topic writers (`topicoptions.WithWriteToManyPartitions`) to attempt closing every active and idle session and return the first error.
 
 ## v3.159.7
 * Fixed automatic retries of oversized gRPC messages, including errors after decompression and during session creation.
