@@ -1,3 +1,5 @@
+* Fixed transactional topic writer ignoring `ydb.WithGrpcMaxMessageSize`, so a batch of messages larger than the limit was sent as one gRPC message and failed with `ResourceExhausted` instead of being split into several write requests
+
 ## v3.159.7
 * Fixed automatic retries of oversized gRPC messages, including errors after decompression and during session creation.
 
