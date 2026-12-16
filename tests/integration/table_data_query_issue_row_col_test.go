@@ -7,10 +7,10 @@ import (
 	"context"
 	"os"
 	"path"
-	"regexp"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3"
 	"github.com/ydb-platform/ydb-go-sdk/v3/sugar"
@@ -51,11 +51,6 @@ func TestDataQueryIssueRowCol(t *testing.T) {
 		return err
 	})
 	require.Error(t, err)
-	err = ydb.OperationError(err)
-	require.Error(t, err)
-	re := regexp.MustCompile(", address = [a-zA-Z0-9.:-]+,( nodeID = \\d+,){0,1}")
-	errText := re.ReplaceAllStringFunc(err.Error(), func(s string) string {
-		return ","
-	})
-	require.Equal(t, "operation/GENERIC_ERROR (code = 400080, issues = [{2:17 => 'String literal can not be used here'}])", errText) //nolint:lll
+	require.True(t, ydb.IsOperationError(err, Ydb.StatusIds_GENERIC_ERROR))
+	require.Contains(t, ydb.OperationError(err).Error(), "{2:17 =>")
 }

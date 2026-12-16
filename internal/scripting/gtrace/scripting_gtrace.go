@@ -38,9 +38,7 @@ func Compose(lhs *trace.Scripting, rhs *trace.Scripting, opts ...ScriptingCompos
 			opt(&options)
 		}
 	}
-	{
-		h1 := lhs.OnExecute
-		h2 := rhs.OnExecute
+	if h1, h2 := lhs.OnExecute, rhs.OnExecute; h1 != nil || h2 != nil {
 		ret.OnExecute = func(s trace.ScriptingExecuteStartInfo) func(trace.ScriptingExecuteDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -73,9 +71,7 @@ func Compose(lhs *trace.Scripting, rhs *trace.Scripting, opts ...ScriptingCompos
 			}
 		}
 	}
-	{
-		h1 := lhs.OnStreamExecute
-		h2 := rhs.OnStreamExecute
+	if h1, h2 := lhs.OnStreamExecute, rhs.OnStreamExecute; h1 != nil || h2 != nil {
 		ret.OnStreamExecute = func(s trace.ScriptingStreamExecuteStartInfo) func(trace.ScriptingStreamExecuteIntermediateInfo) func(trace.ScriptingStreamExecuteDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -124,9 +120,7 @@ func Compose(lhs *trace.Scripting, rhs *trace.Scripting, opts ...ScriptingCompos
 			}
 		}
 	}
-	{
-		h1 := lhs.OnExplain
-		h2 := rhs.OnExplain
+	if h1, h2 := lhs.OnExplain, rhs.OnExplain; h1 != nil || h2 != nil {
 		ret.OnExplain = func(s trace.ScriptingExplainStartInfo) func(trace.ScriptingExplainDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -159,9 +153,7 @@ func Compose(lhs *trace.Scripting, rhs *trace.Scripting, opts ...ScriptingCompos
 			}
 		}
 	}
-	{
-		h1 := lhs.OnClose
-		h2 := rhs.OnClose
+	if h1, h2 := lhs.OnClose, rhs.OnClose; h1 != nil || h2 != nil {
 		ret.OnClose = func(s trace.ScriptingCloseStartInfo) func(trace.ScriptingCloseDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {

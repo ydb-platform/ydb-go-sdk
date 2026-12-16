@@ -1,5 +1,87 @@
 * Fixed truncation of a `database/sql` query at the U+FFFD character or an invalid UTF-8 byte by the bind lexer
 
+## v3.159.7
+* Fixed automatic retries of oversized gRPC messages, including errors after decompression and during session creation.
+
+## v3.159.6
+* Fixed implicit Query session retries getting stuck on endpoints that return `OVERLOADED` or `UNAVAILABLE` while a healthy endpoint is available.
+
+## v3.159.5
+* Added counters for received and delivered messages and received bytes in topic readers and listeners, plus session errors in listeners. See [METRICS.md](METRICS.md).
+
+## v3.159.4
+* Fixed unary Topic operations ignoring driver retry settings and Topic trace hooks ignoring the driver's panic callback.
+
+## v3.159.3
+* Changed `WithMaxConnections` and strict endpoint preferences to retain channels for previously used endpoints while discovery still lists them. The active set limit still applies to normal endpoint selection. Duplicate discovery entries now count as one candidate per endpoint key even without a limit. `OnBalancerUpdate` now reports additions and removals across all discovered endpoints.
+* When discovery lists multiple addresses for the same node, direct topic writes can keep retrying if the selected address is unavailable, even while another address for that node is reachable.
+
+## v3.159.2
+* Fixed excessive goroutine usage in large clusters by creating pooled gRPC channels on the first RPC to each endpoint. Channel configuration errors now surface on that RPC.
+
+## v3.159.1
+* Fixed redundant compression of topic writer messages by reusing the cached encoded payload
+
+## v3.159.0
+* Added automatic long polling for endpoint discovery when supported by the server. A local poll deadline clears bans and keeps the current snapshot
+* Changed `OnBalancerUpdate` to start after the balancer publishes a snapshot. Rejected updates no longer change `driver.balancer.endpoints` or increment `driver.balancer.updates`
+* Removed the extra discovery cycle before closing unused endpoint channels. Removing the last reference now interrupts active RPCs immediately
+* Deferred channel creation for endpoints excluded by a strict balancing policy until a caller requests the node by ID
+* Changed pooled channels to use `grpc.NewClient`. Pooled channels, including those used by `Driver.Discovery()`, ignore blocking dial options such as `grpc.WithBlock`. Initial and background discovery by the balancer and username/password login still use `grpc.DialContext`
+* Changed endpoint bans to be local to each balancer. When `WithMaxConnections` limits the active set, the balancer tries to replace a banned node using the last discovery response. Bans no longer trigger discovery. Drivers created with `Driver.With` still share gRPC channels and their load counters
+* Changed `OnConnStateChange` and `driver.conns` to track open gRPC transports. Endpoint bans are reported separately through `OnConnBan` and `driver.conn.banned`
+* Deprecated `trace.Driver.OnConnDial` and `trace.Driver.OnConnPark`. The driver no longer emits these events
+* Changed `WithConnectionTTL` to use gRPC idle mode so active streams keep their transport open even between messages. An unset or zero TTL previously disabled SDK idle parking and now uses the gRPC idle timeout (30 minutes by default). To keep idle transports open, leave the TTL unset and pass `ydb.With(config.WithGrpcOptions(grpc.WithIdleTimeout(0)))`
+* Added `query.WithStrictSerializableReadWrite` and `query.StrictSerializableReadWriteTxControl`, exposed optional commit timestamps from Query Service transactions and execute results, and added `VirtualTimestamp.Compare` for values from the same Query client
+
+## v3.158.15
+* Fixed nil pointer dereference panic in `ydb.WithCertificate`, `ydb.WithCertificatesFromFile` and `ydb.WithCertificatesFromPem` when they are applied after `ydb.WithTLSConfig` and the TLS config passed to `ydb.WithTLSConfig` has no `RootCAs`
+* Fixed `ydb.WithConnectionString` with a connection string without user info, which dropped static credentials set earlier by `ydb.WithStaticCredentials`, `ydb.WithStaticCredentialsLogin` or `ydb.WithStaticCredentialsPassword`
+
+## v3.158.14
+* Fixed stream context cleanup when reading the first scripting, table read or scan query response fails
+* Fixed lost operation and context errors in Discovery().Discover
+* Fixed duplicate `OnBalancerClusterDiscoveryAttempt` events. `driver.balancer.discoveries` now counts each attempt once, including dial failures
+
+## v3.158.13
+* Fixed `topic.Client.Create` not sending operation params (sync operation mode, `ydb.WithOperationTimeout` and `ydb.WithOperationCancelAfter` values) in the create topic request
+* Fixed `sugar.Result`, which dropped non-EOF errors of `NextResultSet` and `NextRow` and always returned `nil` from `Err()`, so a failed read looked like a normal end of rows
+
+## v3.158.12
+* Fixed corrupted non-ASCII characters in `sugar.KV.Keys` patterns that contain a character class (for example `ключ[12]`), so such patterns matched no keys
+* Fixed panic `reflect.Value.Bytes of unaddressable byte array` in `database/sql` query arguments of a byte array type (for example `[32]byte`), which are now bound as `String` like byte slices
+
+## v3.158.11
+* Fixed scanning of a `NULL` optional value into a non-pointer destination: the destination kept its previous value instead of being reset to the zero value
+
+## v3.158.10
+* Fixed panic in `types.ZeroValue` for `Date32`, `Datetime64`, `Timestamp64`, `Interval64`, `Void`, `EmptyList` and `EmptyDict` types
+
+## v3.158.9
+* Fixed `Date32` value built from a `time.Time` before the Unix epoch with a non-midnight time of day: it was rounded to the next day (for example `1969-12-31T12:00:00Z` became `1970-01-01`)
+
+## v3.158.8
+* Fixed `operation.Client.Get`, which returned an error for any operation whose metadata is not `Ydb.Query.ExecuteScriptMetadata` (for example a build index operation) and did not fill `ID` and `ConsumedUnits` of the result
+
+## v3.158.7
+* Fixed `ydb.WithDefaultQueryMode` connector option being ignored for `data`, `scan`, `scheme` and `scripting` modes: the option now selects the table service processor, as the `go_query_mode` DSN parameter does
+
+## v3.158.6
+* Fixed `options.WithAlterColumnFamilies` filling `add_column_families` instead of `alter_column_families` in the alter table request
+
+## v3.158.5
+* Fixed `db.Discovery().WhoAmI()`, which did not request user groups from the server, so `WhoAmI.Groups` was always empty
+
+## v3.158.4
+* Fixed `decimal.Parse` returning shared infinity values on overflow, so modifying a result no longer changes subsequent decimal operations
+
+## v3.158.3
+* Fixed `decimal.Parse` for a string with leading zeros, which were counted as integral digits (for example `010` with precision 2 was parsed as `inf`)
+* Fixed `decimal.Format` and `decimal.Decimal.Format` with `trimTrailingZeros`, which removed trailing zeros of the integer part (for example `1` instead of `10`)
+* Fixed the type of `types.ZeroValue` for a `Dict` type: the value reported the dict value type (for example `Utf8`) instead of `Dict<Int32,Utf8>`
+* Fixed `topicoptions.AlterWithAutoPartitioningWriteSpeedStabilizationWindow`, `AlterWithAutoPartitioningWriteSpeedUpUtilizationPercent` and `AlterWithAutoPartitioningWriteSpeedDownUtilizationPercent` sending an unspecified `set_strategy` in the alter topic request, which replaced the auto partitioning strategy of the topic
+* Fixed direct Query Service protobuf wire decoding accepting malformed known message fields that are unused by the scanned column type
+
 ## v3.158.2
 * Reduced Query Service row-index allocations when `ydb.WithQueryProtoWireDecoding(true)` is enabled
 

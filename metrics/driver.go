@@ -4,7 +4,7 @@ import (
 	"strconv"
 	"sync"
 
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/repeater"
+	internalDiscovery "github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/version"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
@@ -112,7 +112,7 @@ func driver(config Config) (t trace.Driver) {
 	t.OnBalancerClusterDiscoveryAttempt = func(info trace.DriverBalancerClusterDiscoveryAttemptStartInfo) func(
 		trace.DriverBalancerClusterDiscoveryAttemptDoneInfo,
 	) {
-		eventType := repeater.EventType(safeContextPtr(info.Context))
+		eventType := internalDiscovery.EventType(safeContextPtr(info.Context))
 
 		return func(info trace.DriverBalancerClusterDiscoveryAttemptDoneInfo) {
 			if config.Details()&trace.DriverBalancerEvents == 0 {
@@ -126,7 +126,7 @@ func driver(config Config) (t trace.Driver) {
 		}
 	}
 	t.OnBalancerUpdate = func(info trace.DriverBalancerUpdateStartInfo) func(trace.DriverBalancerUpdateDoneInfo) {
-		eventType := repeater.EventType(safeContextPtr(info.Context))
+		eventType := internalDiscovery.EventType(safeContextPtr(info.Context))
 
 		return func(info trace.DriverBalancerUpdateDoneInfo) {
 			if config.Details()&trace.DriverBalancerEvents == 0 {

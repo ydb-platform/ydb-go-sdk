@@ -127,6 +127,7 @@ func (m *MessageWithDataContent) encodeRawContent(codec rawtopiccommon.Codec) ([
 		return nil, xerrors.WithStackTrace(errNoRawContent)
 	}
 
+	m.HasEncodedContent = false
 	m.BufEncoded.Reset()
 
 	_, err := m.Encoders.EncodeBytes(codec, &m.BufEncoded, m.RawBuf.Bytes())
@@ -139,6 +140,7 @@ func (m *MessageWithDataContent) encodeRawContent(codec rawtopiccommon.Codec) ([
 	}
 
 	m.BufCodec = codec
+	m.HasEncodedContent = true
 
 	return m.BufEncoded.Bytes(), nil
 }
