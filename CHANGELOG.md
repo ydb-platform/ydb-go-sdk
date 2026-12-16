@@ -1,3 +1,5 @@
+* Fixed `query.Client.ExecuteScript` not sending operation params (`ydb.WithOperationTimeout` and `ydb.WithOperationCancelAfter` values) in the execute script request
+
 ## v3.159.7
 * Fixed automatic retries of oversized gRPC messages, including errors after decompression and during session creation.
 
