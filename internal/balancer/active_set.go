@@ -76,7 +76,7 @@ func (b *Balancer) selectActive(
 
 			return -1
 		}
-		// Keep the last active nodes as a fallback when all candidates are banned.
+		// Keep the last active nodes so they stay preferred when bans are cleared.
 		if !aBanned && a.priority.Priority != b.priority.Priority {
 			return cmp.Compare(a.priority.Priority, b.priority.Priority)
 		}
