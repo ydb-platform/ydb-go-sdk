@@ -21,11 +21,15 @@ var errCreate = errors.New("create error")
 type poolTestWriter struct {
 	closed      atomic.Bool
 	closeErr    error
+	onClose     func()
 	writeCalled atomic.Int64
 }
 
 func (w *poolTestWriter) Close(_ context.Context) error {
 	w.closed.Store(true)
+	if w.onClose != nil {
+		w.onClose()
+	}
 
 	return w.closeErr
 }
@@ -68,11 +72,15 @@ func (f *poolMockFactory) Create(cfg topicwriterinternal.WriterReconnectorConfig
 	return w, nil
 }
 
-func newPoolForTest(t *testing.T, factory *poolMockFactory) (*partitionWriterPool, context.CancelFunc) {
+func newPoolForTest(t *testing.T, factory *poolMockFactory) *partitionWriterPool {
 	t.Helper()
 
 	ctx, cancel := context.WithCancel(xtest.Context(t))
 	bg := background.NewWorker(ctx, "pool-test")
+	t.Cleanup(func() {
+		cancel()
+		_ = bg.Close(context.Background(), nil)
+	})
 
 	writerCfg := &topicwriterinternal.WriterReconnectorConfig{}
 	cfg := &MultiWriterConfig{
@@ -81,7 +89,7 @@ func newPoolForTest(t *testing.T, factory *poolMockFactory) (*partitionWriterPoo
 	}
 	cfg.writersFactory = factory
 
-	pool := newPartitionWriterPool(
+	return newPartitionWriterPool(
 		ctx,
 		cfg,
 		writerCfg,
@@ -92,8 +100,6 @@ func newPoolForTest(t *testing.T, factory *poolMockFactory) (*partitionWriterPoo
 		func() {},
 		func(err error) {},
 	)
-
-	return pool, cancel
 }
 
 func TestSenderStepReturnsNonOverloadedWriterInitError(t *testing.T) {
@@ -144,8 +150,7 @@ func TestPartitionWriterPool_CreateDirectWriterSeedsDirectWritePartition(t *test
 	t.Parallel()
 
 	factory := &poolMockFactory{}
-	pool, cancel := newPoolForTest(t, factory)
-	defer cancel()
+	pool := newPoolForTest(t, factory)
 
 	pool.cfg.DirectWrite = true
 
@@ -158,8 +163,7 @@ func TestPartitionWriterPool_GetCreatesWriterAndReturnsSameOnSecondGet(t *testin
 	t.Parallel()
 
 	factory := &poolMockFactory{}
-	pool, cancel := newPoolForTest(t, factory)
-	defer cancel()
+	pool := newPoolForTest(t, factory)
 
 	w1, err := pool.get(1)
 	require.NoError(t, err)
@@ -178,8 +182,7 @@ func TestPartitionWriterPool_GetReturnsFromIdleAfterEvict(t *testing.T) {
 	t.Parallel()
 
 	factory := &poolMockFactory{}
-	pool, cancel := newPoolForTest(t, factory)
-	defer cancel()
+	pool := newPoolForTest(t, factory)
 
 	w1, err := pool.get(1)
 	require.NoError(t, err)
@@ -196,8 +199,7 @@ func TestPartitionWriterPool_GetReturnsFromIdleAfterEvict(t *testing.T) {
 
 func TestPartitionWriterPool_RemoveKeepsReplacement(t *testing.T) {
 	factory := &poolMockFactory{}
-	pool, cancel := newPoolForTest(t, factory)
-	defer cancel()
+	pool := newPoolForTest(t, factory)
 	old, err := pool.get(1)
 	require.NoError(t, err)
 	pool.discard(1, old)
@@ -214,8 +216,7 @@ func TestPartitionWriterPool_CloseAllClosesAllWriters(t *testing.T) {
 	t.Parallel()
 
 	factory := &poolMockFactory{}
-	pool, cancel := newPoolForTest(t, factory)
-	defer cancel()
+	pool := newPoolForTest(t, factory)
 
 	_, err := pool.get(1)
 	require.NoError(t, err)
@@ -223,8 +224,7 @@ func TestPartitionWriterPool_CloseAllClosesAllWriters(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, factory.writers, 2)
 
-	err = pool.close(xtest.Context(t))
-	require.NoError(t, err)
+	pool.close(xtest.Context(t))
 
 	require.True(t, factory.writers[0].closed.Load())
 	require.True(t, factory.writers[1].closed.Load())
@@ -234,8 +234,7 @@ func TestPartitionWriterPool_CloseAllClosesIdleWriters(t *testing.T) {
 	t.Parallel()
 
 	factory := &poolMockFactory{}
-	pool, cancel := newPoolForTest(t, factory)
-	defer cancel()
+	pool := newPoolForTest(t, factory)
 
 	_, err := pool.get(1)
 	require.NoError(t, err)
@@ -244,8 +243,7 @@ func TestPartitionWriterPool_CloseAllClosesIdleWriters(t *testing.T) {
 	pool.evict(1)
 	require.Equal(t, 1, pool.idle.getWritersCount())
 
-	err = pool.close(xtest.Context(t))
-	require.NoError(t, err)
+	pool.close(xtest.Context(t))
 	require.True(t, factory.writers[0].closed.Load())
 	require.Equal(t, 0, pool.idle.getWritersCount())
 }
@@ -254,45 +252,73 @@ func TestPartitionWriterPool_CloseContinuesAfterErrors(t *testing.T) {
 	t.Parallel()
 
 	factory := &poolMockFactory{}
-	pool, cancel := newPoolForTest(t, factory)
-	defer cancel()
+	pool := newPoolForTest(t, factory)
 
 	closeErr := errors.New("session close failed")
-	for id := range int64(4) {
-		_, err := pool.get(id)
+	var closeCalls [4]int
+	for id := range closeCalls {
+		_, err := pool.get(int64(id))
 		require.NoError(t, err)
 		factory.writers[id].closeErr = closeErr
+		factory.writers[id].onClose = func() { closeCalls[id]++ }
 	}
 	pool.evict(2)
 	pool.evict(3)
 
-	_ = pool.close(xtest.Context(t))
-	for id, w := range factory.writers {
-		require.Truef(t, w.closed.Load(), "partition %d was left open", id)
+	pool.close(xtest.Context(t))
+	for id, calls := range closeCalls {
+		require.Equalf(t, 1, calls, "Close calls for partition %d", id)
 	}
+}
+
+func TestMultiWriter_CloseAfterCancelClosesEachWriterOnce(t *testing.T) {
+	t.Parallel()
+
+	factory := &poolMockFactory{}
+	w, ctx := newMultiWriterForSplitRace(t, factory)
+	pool := w.orchestrator.writerPool
+
+	const activePartition, idlePartition = 0, 1
+	_, err := pool.get(activePartition)
+	require.NoError(t, err)
+	_, err = pool.get(idlePartition)
+	require.NoError(t, err)
+	pool.evict(idlePartition)
+
+	active, idle := factory.writers[0], factory.writers[1]
+	activeCloseCalls, idleCloseCalls := 0, 0
+	active.closeErr = context.Canceled
+	active.onClose = func() {
+		activeCloseCalls++
+		// A late ACK can try to evict the writer while Close is running.
+		pool.evict(activePartition)
+	}
+	idle.onClose = func() { idleCloseCalls++ }
+
+	closeCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	_ = w.Close(closeCtx)
+	require.Equal(t, 1, activeCloseCalls, "active writer")
+	require.Equal(t, 1, idleCloseCalls, "idle writer")
 }
 
 func TestPartitionWriterPool_GetProducerIDFormat(t *testing.T) {
 	t.Parallel()
 
 	factory := &poolMockFactory{}
-	pool, cancel := newPoolForTest(t, factory)
-	defer cancel()
+	pool := newPoolForTest(t, factory)
 
 	_, err := pool.get(5)
 	require.NoError(t, err)
 	require.Equal(t, []string{"test-prefix-5"}, factory.producerIDs)
 	require.Equal(t, []int64{5}, factory.partitionIDs)
-
-	cancel()
 }
 
 func TestPartitionWriterPool_GetReturnsErrorWhenCreateFails(t *testing.T) {
 	t.Parallel()
 
 	factory := &poolMockFactory{returnError: true}
-	pool, cancel := newPoolForTest(t, factory)
-	defer cancel()
+	pool := newPoolForTest(t, factory)
 
 	w, err := pool.get(1)
 	require.ErrorIs(t, err, errCreate)
@@ -304,8 +330,7 @@ func TestPartitionWriterPool_DetachTransfersOwnership(t *testing.T) {
 	for _, state := range []string{"active", "idle"} {
 		t.Run(state, func(t *testing.T) {
 			factory := &poolMockFactory{}
-			pool, cancel := newPoolForTest(t, factory)
-			defer cancel()
+			pool := newPoolForTest(t, factory)
 			w, err := pool.get(1)
 			require.NoError(t, err)
 			if state == "idle" {
@@ -315,7 +340,7 @@ func TestPartitionWriterPool_DetachTransfersOwnership(t *testing.T) {
 			require.Same(t, w, pool.detach(1))
 			require.Zero(t, pool.getWritersCount())
 			require.Nil(t, pool.detach(1))
-			require.NoError(t, pool.close(xtest.Context(t)))
+			pool.close(xtest.Context(t))
 			require.False(t, factory.writers[0].closed.Load(), "the detached writer belongs to the caller")
 			require.NoError(t, w.Close(xtest.Context(t)))
 		})

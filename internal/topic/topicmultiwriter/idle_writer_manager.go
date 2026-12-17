@@ -126,7 +126,7 @@ func (m *idleWriterManager) run() {
 	}
 }
 
-func (m *idleWriterManager) close(ctx context.Context) error {
+func (m *idleWriterManager) close(ctx context.Context) {
 	var writersToClose []writer
 	m.mu.WithLock(func() {
 		writersToClose = make([]writer, 0, len(m.idleWritersMap))
@@ -139,14 +139,9 @@ func (m *idleWriterManager) close(ctx context.Context) error {
 		m.idleWritersMap = make(map[int64]*writerWrapper)
 	})
 
-	var firstErr error
 	for _, writer := range writersToClose {
-		if err := writer.Close(ctx); err != nil && firstErr == nil {
-			firstErr = err
-		}
+		_ = writer.Close(ctx)
 	}
-
-	return firstErr
 }
 
 func (m *idleWriterManager) getWritersCount() int {

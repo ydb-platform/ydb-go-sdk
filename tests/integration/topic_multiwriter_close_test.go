@@ -55,14 +55,16 @@ func TestTopicMultiWriter_CloseAfterPartitionFailure(t *testing.T) {
 
 	require.NoError(t, write(0))
 	idle := recorder.LastSession()
-	require.Error(t, write(1))
+	err = write(1)
+	require.True(t, ydb.IsOperationError(err, Ydb.StatusIds_UNAUTHORIZED), "Write: expected UNAUTHORIZED, got %v", err)
 	select {
 	case <-idle.Done:
 		t.Fatal("partition 0 stream closed before Close")
 	default:
 	}
 
-	_ = w.Close(ctx)
+	err = w.Close(ctx)
+	require.True(t, ydb.IsOperationError(err, Ydb.StatusIds_UNAUTHORIZED), "Close: expected UNAUTHORIZED, got %v", err)
 	select {
 	case <-idle.Done:
 	default:
