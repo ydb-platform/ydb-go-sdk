@@ -235,6 +235,47 @@ func TestTransactionalTopicWriterCountsAcknowledgementBeforeRollback(t *testing.
 	}
 }
 
+func TestTransactionalTopicWriterSessionErrorScope(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		options     []topicoptions.WriterOption
+		wantMetrics bool
+	}{
+		{name: "single writer", wantMetrics: true},
+		{name: "multiwriter", options: []topicoptions.WriterOption{topicoptions.WithWriteToManyPartitions()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			transaction := &topicTestTransaction{Identifier: tx.ID("test-transaction")}
+			registry := newRecordingRegistry()
+			server := &topicWriterTestServer{initFailure: Ydb.StatusIds_UNAUTHORIZED}
+			dsn := topicmock.GrpcMockTopicConnString(fixenv.New(t), server)
+			db, err := ydb.Open(ctx, dsn, WithTraces(recordingConfig{
+				registry: registry, details: trace.TopicWriterStreamEvents | trace.TopicWriterStreamLifeCycleEvents,
+			}))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close(context.Background()) })
+			writer, err := db.Topic().StartTransactionalWriter(transaction, "orders", tc.options...)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = transaction.Rollback(context.Background()) })
+
+			err = writer.Write(ctx, topicwriter.Message{Data: strings.NewReader("payload")})
+			require.True(t, ydb.IsOperationError(err, Ydb.StatusIds_UNAUTHORIZED), "write returned %v", err)
+			if !tc.wantMetrics {
+				requireNoTopicWriterCounters(t, registry)
+
+				return
+			}
+			labels := map[string]string{
+				"endpoint": db.Endpoint(), "database": db.Name(), "topic": "/local/orders", "writer_name": "default",
+				"retry_decision": "stop", "status_code": "UNAUTHORIZED", "error_type": "ydb_error",
+			}
+			require.Len(t, registry.series("ydb.topic.writer.session.errors"), 1)
+			require.Equal(t, float64(1), registry.value("ydb.topic.writer.session.errors", labels))
+		})
+	}
+}
+
 func TestTopicWriterSessionErrorWhenInitTimesOut(t *testing.T) {
 	ctx := t.Context()
 	registry := newRecordingRegistry()
@@ -1045,6 +1086,7 @@ func cancelFirstTopicInitSend(block *atomic.Bool) grpc.StreamClientInterceptor {
 
 type cancelTopicInitStream struct {
 	grpc.ClientStream
+
 	done <-chan struct{}
 }
 
@@ -1085,6 +1127,7 @@ type topicWriterTestServer struct {
 	stallFirstInit bool
 	failed         atomic.Bool
 	transaction    *topicTestTransaction
+	initFailure    Ydb.StatusIds_StatusCode
 }
 
 func (s *topicWriterTestServer) DescribeTopic(
@@ -1099,6 +1142,9 @@ func (s *topicWriterTestServer) DescribeTopic(
 func (s *topicWriterTestServer) StreamWrite(stream Ydb_Topic_V1.TopicService_StreamWriteServer) error {
 	if _, err := stream.Recv(); err != nil {
 		return err
+	}
+	if s.initFailure != 0 {
+		return stream.Send(&Ydb_Topic.StreamWriteMessage_FromServer{Status: s.initFailure})
 	}
 	if s.stallFirstInit && s.failed.CompareAndSwap(false, true) {
 		<-stream.Context().Done()

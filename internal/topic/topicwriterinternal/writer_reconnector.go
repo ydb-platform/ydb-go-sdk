@@ -529,6 +529,7 @@ func (w *WriterReconnector) Close(ctx context.Context) error {
 	if flushErr != nil {
 		return flushErr
 	}
+
 	return closeErr
 }
 
