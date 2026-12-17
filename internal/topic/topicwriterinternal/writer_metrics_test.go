@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
@@ -155,51 +156,34 @@ func TestWriterCounterEventsSkipPartitionWriters(t *testing.T) {
 	w.reportReconnectDecision(ctx, false, failure, false)
 }
 
-func TestWriterCloseWaitsForWrittenMetric(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		cancelClose bool
-	}{
-		{name: "record final acknowledgement"},
-		{name: "cancel while recording", cancelClose: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			recording, release := make(empty.Chan), make(empty.Chan)
-			var written atomic.Int64
-			ctx, cancel := context.WithCancel(xtest.Context(t))
-			defer cancel()
-			w := newTestWriterStopped(WithTrace(&trace.Topic{
-				OnWriterWrittenMessages: func(info trace.TopicWriterWrittenMessagesInfo) {
-					close(recording)
-					<-release
-					written.Add(int64(info.MessagesCount))
-				},
-			}))
-			w.firstConnectionHandled.Store(true)
-			require.NoError(t, w.Write(ctx, newTestMessages(1)))
-			acked := make(chan error, 1)
-			go func() { acked <- w.queue.AcksReceived([]rawtopicwriter.WriteAck{{SeqNo: 1}}) }()
-			<-recording
+func TestWriterCloseReturnsWhileAcknowledgementMetricIsRecording(t *testing.T) {
+	recording, release := make(empty.Chan), make(empty.Chan)
+	var written atomic.Int64
+	ctx, cancel := context.WithCancel(xtest.Context(t))
+	defer cancel()
+	finishMetric := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(finishMetric)
+	w := newTestWriterStopped(WithTrace(&trace.Topic{
+		OnWriterWrittenMessages: func(info trace.TopicWriterWrittenMessagesInfo) {
+			close(recording)
+			<-release
+			written.Add(int64(info.MessagesCount))
+		},
+	}))
+	w.firstConnectionHandled.Store(true)
+	require.NoError(t, w.Write(ctx, newTestMessages(1)))
+	acked := make(chan error, 1)
+	go func() { acked <- w.queue.AcksReceived([]rawtopicwriter.WriteAck{{SeqNo: 1}}) }()
+	<-recording
 
-			go func() {
-				<-w.queue.closedChan
-				if tc.cancelClose {
-					cancel()
-				} else {
-					close(release)
-				}
-			}()
-			err := w.Close(ctx)
-			if tc.cancelClose {
-				close(release)
-				require.ErrorIs(t, err, context.Canceled)
-			} else {
-				require.NoError(t, err)
-				require.Equal(t, int64(1), written.Load())
-			}
-			require.NoError(t, waitQueueResult(t, acked))
-		})
-	}
+	go func() {
+		<-w.queue.closedChan
+		cancel()
+	}()
+	require.NoError(t, w.Close(ctx))
+	finishMetric()
+	require.NoError(t, waitQueueResult(t, acked))
+	require.Equal(t, int64(1), written.Load())
 }
 
 func TestWriterSessionErrorEvents(t *testing.T) {

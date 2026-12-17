@@ -262,7 +262,6 @@ func newWriterReconnectorStopped(
 	res.queue.OnAckReceived = res.onAckReceived
 	res.queue.AckCallback = res.cfg.OnAckReceivedCallback
 	if !cfg.MultiMode {
-		// A multiwriter reports acknowledgements of its partition writers itself.
 		res.queue.tracer, res.queue.writer = cfg.Tracer, cfg.writerInfo()
 	}
 
@@ -529,11 +528,7 @@ func (w *WriterReconnector) Close(ctx context.Context) error {
 	if flushErr != nil {
 		return flushErr
 	}
-	if closeErr != nil {
-		return closeErr
-	}
-
-	return w.queue.waitWrittenMetrics(ctx)
+	return closeErr
 }
 
 func (w *WriterReconnector) close(ctx context.Context, reason error) (resErr error) {

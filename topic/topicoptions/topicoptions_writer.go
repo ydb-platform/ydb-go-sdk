@@ -308,7 +308,6 @@ func WithWriterStartTimeout(timeout time.Duration) WriterOption {
 
 // WithWriterTrace installs synchronous trace hooks for the writer.
 // To request shutdown from a hook, signal the goroutine that owns the writer and return.
-// Calling Close inside the hook can block while Close waits for the hook to finish.
 func WithWriterTrace(t trace.Topic) WriterOption { //nolint:gocritic
 	return topicwriterinternal.WithTrace(&t)
 }

@@ -164,7 +164,7 @@ type (
 		OnWriterAcceptedMessages func(TopicWriterAcceptedMessagesInfo)
 		// OnWriterWrittenMessages runs synchronously when a single writer matches acknowledgements,
 		// including transactional acknowledgements.
-		// Close waits for this hook to return. To request shutdown, signal the writer's owner and return.
+		// To request shutdown, signal the writer's owner and return.
 		//
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnWriterWrittenMessages func(TopicWriterWrittenMessagesInfo)

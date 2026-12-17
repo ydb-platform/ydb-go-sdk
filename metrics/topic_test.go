@@ -131,10 +131,22 @@ func TestTopicWriterCountersUseDriverLabels(t *testing.T) {
 			t.Cleanup(func() { _ = db.Close(context.Background()) })
 
 			opts := append(tc.writerMode, topicoptions.WithWriterName("billing"), topicoptions.WithWriterWaitServerAck(true))
+			const messages = 3
+			counted := make(chan struct{})
+			if tc.wantMetrics {
+				var matched atomic.Int64
+				opts = append(opts, topicoptions.WithWriterTrace(trace.Topic{
+					OnWriterWrittenMessages: func(info trace.TopicWriterWrittenMessagesInfo) {
+						if matched.Add(int64(info.MessagesCount)) == messages {
+							close(counted)
+						}
+					},
+				}))
+			}
 			writer, err := db.Topic().StartWriter("orders", opts...)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = writer.Close(context.Background()) })
-			for range 3 {
+			for range messages {
 				require.NoError(t, writer.Write(ctx, topicwriter.Message{Data: strings.NewReader(payload)}))
 			}
 			require.NoError(t, writer.Close(ctx))
@@ -144,6 +156,7 @@ func TestTopicWriterCountersUseDriverLabels(t *testing.T) {
 
 				return
 			}
+			xtest.WaitChannelClosed(t, counted)
 			labels := map[string]string{
 				"endpoint": db.Endpoint(), "database": db.Name(), "topic": "/local/orders", "writer_name": "billing",
 			}

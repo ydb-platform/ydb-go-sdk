@@ -47,8 +47,6 @@ type messageQueue struct {
 	lastWrittenIndex          int
 	lastSentIndex             int
 	lastSeqNo                 int64
-	pendingWrittenMetrics     int
-	writtenMetricsDone        empty.Chan
 
 	messagesByOrder map[int]*queuedMessage
 	seqNoToOrderID  map[int64]int
@@ -163,18 +161,12 @@ func (q *messageQueue) AcksReceived(acks []rawtopicwriter.WriteAck) error {
 	ackReceivedCounter := 0
 	q.m.Lock()
 	defer func() {
-		recordWritten := ackReceivedCounter > 0 && q.tracer != nil && q.tracer.OnWriterWrittenMessages != nil
-		if recordWritten {
-			// Register before unlocking: Close can already see all matched messages as acknowledged.
-			q.pendingWrittenMetrics++
-		}
 		q.m.Unlock()
 
 		if q.OnAckReceived != nil {
 			q.OnAckReceived(ackReceivedCounter)
 		}
-		if recordWritten {
-			defer q.finishWrittenMetric()
+		if ackReceivedCounter > 0 && q.tracer != nil {
 			gtrace.TopicOnWriterWrittenMessages(q.tracer, q.writer, ackReceivedCounter)
 		}
 	}()
@@ -194,30 +186,6 @@ func (q *messageQueue) AcksReceived(acks []rawtopicwriter.WriteAck) error {
 	}
 
 	return nil
-}
-
-func (q *messageQueue) finishWrittenMetric() {
-	q.m.Lock()
-	defer q.m.Unlock()
-
-	q.pendingWrittenMetrics--
-	if q.pendingWrittenMetrics == 0 && q.writtenMetricsDone != nil {
-		close(q.writtenMetricsDone)
-	}
-}
-
-// waitWrittenMetrics is called after Close, which sets writtenMetricsDone once.
-func (q *messageQueue) waitWrittenMetrics(ctx context.Context) error {
-	if q.writtenMetricsDone == nil {
-		return nil
-	}
-
-	select {
-	case <-q.writtenMetricsDone:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
 }
 
 func (q *messageQueue) ackReceivedNeedLock(seqNo int64) error {
@@ -270,9 +238,6 @@ func (q *messageQueue) Close(err error) error {
 
 	q.closed = true
 	q.closedErr = err
-	if q.pendingWrittenMetrics > 0 {
-		q.writtenMetricsDone = make(empty.Chan)
-	}
 	close(q.closedChan)
 
 	return nil
