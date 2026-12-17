@@ -76,7 +76,7 @@ jobs:
             const { owner, repo } = context.repo;
             const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: metadata.pr });
             const labels = new Set(pr.labels.map(label => label.name));
-            if (pr.state !== 'open' || pr.base.ref !== 'master' ||
+            if ((pr.state !== 'open' && pr.merged !== true) || pr.base.ref !== 'master' ||
                 pr.head.sha !== metadata.head_sha ||
                 !(labels.has('run_benchmarks') || labels.has('run_sdk_benchmarks') || labels.has('run_intergration_benchmarks'))) {
               core.info('Pull request changed or benchmark label was removed; skipping stale report');
@@ -114,7 +114,7 @@ jobs:
             const { owner, repo } = context.repo;
             const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: metadata.pr });
             const labels = new Set(pr.labels.map(label => label.name));
-            if (pr.state !== 'open' || pr.base.ref !== 'master' ||
+            if ((pr.state !== 'open' && pr.merged !== true) || pr.base.ref !== 'master' ||
                 pr.head.sha !== metadata.head_sha ||
                 !(labels.has('run_benchmarks') || labels.has('run_sdk_benchmarks') || labels.has('run_intergration_benchmarks'))) {
               core.info('Pull request changed while rendering; skipping stale report');

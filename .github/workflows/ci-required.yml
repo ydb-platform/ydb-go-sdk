@@ -1,0 +1,30 @@
+name: CI required
+
+on:
+  pull_request:
+    branches: [master]
+    types: [opened, reopened, synchronize, labeled, unlabeled]
+
+permissions:
+  actions: read
+  checks: read
+  contents: read
+  statuses: read
+
+concurrency:
+  group: ci-required-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  ci-required:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Test CI gate
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/scripts -p test_ci_required.py
+      - name: Wait for applicable CI checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/ci_required.py

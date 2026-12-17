@@ -3,6 +3,13 @@
 # all repositories on Codecov. You may adjust the settings
 # below in your own codecov.yml in your repository.
 #
+# Publish coverage independently of the required CI job that reads these checks.
+codecov:
+  require_ci_to_pass: false
+  notify:
+    wait_for_ci: false
+    manual_trigger: true
+
 coverage:
   status:
     project:
