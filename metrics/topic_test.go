@@ -302,11 +302,16 @@ func TestTopicWriterSessionErrorWhenInitSendTimesOut(t *testing.T) {
 		name         string
 		stop         bool
 		grpcCanceled bool
+		direct       bool
 	}{
 		{name: "EOF triggers a retry after the deadline"},
 		{name: "EOF during local stop", stop: true},
 		{name: "gRPC cancellation triggers a retry after the deadline", grpcCanceled: true},
 		{name: "gRPC cancellation during local stop", grpcCanceled: true, stop: true},
+		{name: "direct probe retries after EOF", direct: true},
+		{name: "direct probe stops after EOF", direct: true, stop: true},
+		{name: "direct probe retries after gRPC cancellation", direct: true, grpcCanceled: true},
+		{name: "direct probe stops after gRPC cancellation", direct: true, grpcCanceled: true, stop: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -340,12 +345,27 @@ func TestTopicWriterSessionErrorWhenInitSendTimesOut(t *testing.T) {
 			if tc.stop {
 				opts = append(opts, topicoptions.WithWriterStartTimeout(-1))
 			}
+			retrying := make(chan struct{})
+			if tc.direct {
+				markRetry := sync.OnceFunc(func() { close(retrying) })
+				opts = append(opts, topicoptions.WithWriterDirectWrite(true), topicoptions.WithWriterTrace(trace.Topic{
+					OnWriterSessionError: func(info trace.TopicWriterSessionErrorInfo) {
+						if info.Retry {
+							markRetry()
+						}
+					},
+				}))
+			}
 			blockFirstSend.Store(true)
 			writer, err := db.Topic().StartWriter("orders", opts...)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = writer.Close(context.Background()) })
 
-			err = writer.WaitInit(ctx)
+			if tc.direct && !tc.stop {
+				xtest.WaitChannelClosedWithTimeout(t, retrying, 5*time.Second)
+			} else {
+				err = writer.WaitInit(ctx)
+			}
 			if tc.stop {
 				if tc.grpcCanceled {
 					require.True(t, xerrors.IsTransportError(err, grpcCodes.Canceled), "WaitInit returned %v", err)
@@ -366,47 +386,75 @@ func TestTopicWriterSessionErrorWhenInitSendTimesOut(t *testing.T) {
 	}
 }
 
-func TestTopicWriterReportsServerCancellationWhenInitCleanupTimesOut(t *testing.T) {
-	ctx := t.Context()
-	registry := newRecordingRegistry()
-	dsn := topicmock.GrpcMockTopicConnString(fixenv.New(t), &cancellingTopicWriterTestServer{})
-	db, err := ydb.Open(ctx, dsn,
-		WithTraces(recordingConfig{registry: registry, details: trace.TopicWriterStreamLifeCycleEvents}),
-		ydb.WithTraceDriver(trace.Driver{
-			OnConnStreamCloseSend: func(
-				info trace.DriverConnStreamCloseSendStartInfo,
-			) func(trace.DriverConnStreamCloseSendDoneInfo) {
-				<-(*info.Context).Done()
-
-				return nil
-			},
-		}),
-	)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close(context.Background()) })
-	var serverCancelledBeforeTimeout atomic.Bool
-	writer, err := db.Topic().StartWriter("orders",
-		topicoptions.WithWriterConnectTimeout(400*time.Millisecond),
-		topicoptions.WithWriterStartTimeout(-1),
-		topicoptions.WithWriterTrace(trace.Topic{
-			OnWriterReceiveGRPCMessage: func(info trace.TopicWriterReceiveGRPCMessageInfo) {
-				if xerrors.IsTransportError(info.Error, grpcCodes.Canceled) && (*info.Context).Err() == nil {
+func TestTopicWriterReportsServerCancellationBeforeLocalTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		duringSend bool
+	}{
+		{name: "timer expires during cleanup"},
+		{name: "timer expires in the send trace", duringSend: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			registry := newRecordingRegistry()
+			dsn := topicmock.GrpcMockTopicConnString(fixenv.New(t), &cancellingTopicWriterTestServer{})
+			var serverCancelledBeforeTimeout atomic.Bool
+			observeServerCancellation := func(ctx context.Context, err error) bool {
+				cancelled := xerrors.IsTransportError(err, grpcCodes.Canceled) && ctx.Err() == nil
+				if cancelled {
 					serverCancelledBeforeTimeout.Store(true)
 				}
-			},
-		}),
-	)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = writer.Close(context.Background()) })
 
-	err = writer.WaitInit(ctx)
-	require.True(t, xerrors.IsTransportError(err, grpcCodes.Canceled), "WaitInit returned %v", err)
-	require.True(t, serverCancelledBeforeTimeout.Load())
-	labels := map[string]string{
-		"endpoint": db.Endpoint(), "database": db.Name(), "topic": "/local/orders", "writer_name": "default",
-		"retry_decision": "stop", "status_code": "Canceled", "error_type": "transport_error",
+				return cancelled
+			}
+			driverOptions := []ydb.Option{
+				WithTraces(recordingConfig{registry: registry, details: trace.TopicWriterStreamLifeCycleEvents}),
+			}
+			var writerTrace trace.Topic
+			if tc.duringSend {
+				driverOptions = append(driverOptions, ydb.With(config.WithGrpcOptions(
+					grpc.WithChainStreamInterceptor(receiveTopicServerErrorDuringSend),
+				)))
+				writerTrace.OnWriterSentGRPCMessage = func(info trace.TopicWriterSentGRPCMessageInfo) {
+					if observeServerCancellation(*info.Context, info.Error) {
+						<-(*info.Context).Done()
+					}
+				}
+			} else {
+				driverOptions = append(driverOptions, ydb.WithTraceDriver(trace.Driver{
+					OnConnStreamCloseSend: func(
+						info trace.DriverConnStreamCloseSendStartInfo,
+					) func(trace.DriverConnStreamCloseSendDoneInfo) {
+						<-(*info.Context).Done()
+
+						return nil
+					},
+				}))
+				writerTrace.OnWriterReceiveGRPCMessage = func(info trace.TopicWriterReceiveGRPCMessageInfo) {
+					observeServerCancellation(*info.Context, info.Error)
+				}
+			}
+			db, err := ydb.Open(ctx, dsn, driverOptions...)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close(context.Background()) })
+			writer, err := db.Topic().StartWriter("orders",
+				topicoptions.WithWriterConnectTimeout(400*time.Millisecond),
+				topicoptions.WithWriterStartTimeout(-1),
+				topicoptions.WithWriterTrace(writerTrace),
+			)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = writer.Close(context.Background()) })
+
+			err = writer.WaitInit(ctx)
+			require.True(t, xerrors.IsTransportError(err, grpcCodes.Canceled), "WaitInit returned %v", err)
+			require.True(t, serverCancelledBeforeTimeout.Load())
+			labels := map[string]string{
+				"endpoint": db.Endpoint(), "database": db.Name(), "topic": "/local/orders", "writer_name": "default",
+				"retry_decision": "stop", "status_code": "Canceled", "error_type": "transport_error",
+			}
+			require.Equal(t, float64(1), registry.value("ydb.topic.writer.session.errors", labels))
+		})
 	}
-	require.Equal(t, float64(1), registry.value("ydb.topic.writer.session.errors", labels))
 }
 
 func TestTopicWriterSessionErrorsFollowDetailChanges(t *testing.T) {
@@ -1141,6 +1189,30 @@ func (s cancelTopicInitStream) SendMsg(any) error {
 	<-s.done
 
 	return grpcStatus.Error(grpcCodes.Canceled, "initialization cancelled")
+}
+
+func receiveTopicServerErrorDuringSend(
+	ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string,
+	streamer grpc.Streamer, opts ...grpc.CallOption,
+) (grpc.ClientStream, error) {
+	stream, err := streamer(ctx, desc, cc, method, opts...)
+	if err == nil && strings.HasSuffix(method, "/StreamWrite") {
+		return readTopicInitErrorStream{ClientStream: stream}, nil
+	}
+
+	return stream, err
+}
+
+type readTopicInitErrorStream struct {
+	grpc.ClientStream
+}
+
+func (s readTopicInitErrorStream) SendMsg(message any) error {
+	if err := s.ClientStream.SendMsg(message); err != nil {
+		return err
+	}
+
+	return s.ClientStream.RecvMsg(&Ydb_Topic.StreamWriteMessage_FromServer{})
 }
 
 type cancellingTopicWriterTestServer struct {

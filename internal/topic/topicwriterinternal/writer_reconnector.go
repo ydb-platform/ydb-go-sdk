@@ -123,10 +123,12 @@ func (cfg *WriterReconnectorConfig) validateDirectWrite() error {
 
 // probeWriterPartition opens a short-lived proxy StreamWrite session, sends InitRequest,
 // reads InitResponse, and returns the assigned partition ID.
-func (cfg *WriterReconnectorConfig) probeWriterPartition(ctx context.Context) (int64, error) {
+func (cfg *WriterReconnectorConfig) probeWriterPartition(ctx context.Context) (
+	partitionID int64, initSendTimedOut bool, err error,
+) {
 	stream, err := cfg.rawTopicClient.StreamWrite(ctx, cfg.Tracer)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	defer func() {
 		_ = stream.CloseSend()
@@ -138,24 +140,24 @@ func (cfg *WriterReconnectorConfig) probeWriterPartition(ctx context.Context) (i
 		WriteSessionMeta: cfg.writerMeta,
 		Partitioning:     cfg.partitioning,
 	}
-	if err = stream.Send(&req); err != nil {
-		return 0, err
+	if initSendTimedOut, err = sendInitRequest(ctx, stream, &req); err != nil {
+		return 0, initSendTimedOut, err
 	}
 
 	recvMessage, err := stream.Recv()
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
 	result, ok := recvMessage.(*rawtopicwriter.InitResult)
 	if !ok {
-		return 0, xerrors.WithStackTrace(fmt.Errorf(
+		return 0, false, xerrors.WithStackTrace(fmt.Errorf(
 			"ydb: direct write: probe init response has unexpected type: %T",
 			recvMessage,
 		))
 	}
 
-	return result.PartitionID, nil
+	return result.PartitionID, false, nil
 }
 
 func NewWriterReconnectorConfig(options ...PublicWriterOption) WriterReconnectorConfig {
@@ -704,10 +706,12 @@ func (w *WriterReconnector) lookupPartitionLocation(
 	return location, nil
 }
 
-func (w *WriterReconnector) resolveDirectWritePartition(ctx context.Context) (int64, error) {
+func (w *WriterReconnector) resolveDirectWritePartition(ctx context.Context) (
+	partitionID int64, initSendTimedOut bool, err error,
+) {
 	if partitionID, ok := w.cfg.PartitionID(); ok &&
 		w.cfg.partitioning.Type == rawtopicwriter.PartitioningPartitionID {
-		return partitionID, nil
+		return partitionID, false, nil
 	}
 
 	return w.cfg.probeWriterPartition(xcontext.MergeContexts(ctx, w.cfg.LogContext))
@@ -743,9 +747,9 @@ func (w *WriterReconnector) startWriteStream(
 ) (_ *SingleStreamWriter, initSendTimedOut bool, err error) {
 	singleStreamConfig := w.cfg.WritersCommonConfig
 	if w.cfg.directWriteEnabled {
-		partitionID, err := w.resolveDirectWritePartition(connectCtx)
+		partitionID, probeSendTimedOut, err := w.resolveDirectWritePartition(connectCtx)
 		if err != nil {
-			return nil, false, err
+			return nil, probeSendTimedOut, err
 		}
 
 		location, err := w.lookupPartitionLocation(connectCtx, partitionID)

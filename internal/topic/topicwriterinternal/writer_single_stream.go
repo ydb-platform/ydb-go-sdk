@@ -145,8 +145,8 @@ func (w *SingleStreamWriter) initStream(ctx context.Context) (initSendTimedOut b
 	}()
 
 	req := w.createInitRequest()
-	if err = w.cfg.stream.Send(&req); err != nil {
-		return errors.Is(context.Cause(ctx), errConnTimeout), err
+	if initSendTimedOut, err = sendInitRequest(ctx, w.cfg.stream, &req); err != nil {
+		return initSendTimedOut, err
 	}
 	recvMessage, err := w.cfg.stream.Recv()
 	if err != nil {
@@ -181,6 +181,19 @@ func (w *SingleStreamWriter) initStream(ctx context.Context) (initSendTimedOut b
 	w.CodecsFromServer = result.SupportedCodecs
 
 	return false, nil
+}
+
+func sendInitRequest(
+	ctx context.Context, stream RawTopicWriterStream, req *rawtopicwriter.InitRequest,
+) (timedOut bool, err error) {
+	if raw, ok := stream.(*rawtopicwriter.StreamWriter); ok {
+		cause, err := raw.SendInit(ctx, req)
+
+		return errors.Is(cause, errConnTimeout), err
+	}
+	err = stream.Send(req)
+
+	return err != nil && errors.Is(context.Cause(ctx), errConnTimeout), err
 }
 
 func (w *SingleStreamWriter) createInitRequest() rawtopicwriter.InitRequest {

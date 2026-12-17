@@ -215,6 +215,35 @@ func TestWriterReconnector_SessionErrorAfterConnectTimeout(t *testing.T) {
 	}
 }
 
+func TestWriterReconnector_KeepsServerCancellationWhenInitSendCleanupTimesOut(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var events []trace.TopicWriterSessionErrorInfo
+		serverErr := xerrors.Transport(status.Error(codes.Canceled, "server cancelled"))
+		w := newTestWriterStopped(
+			WithConnectTimeout(time.Second),
+			WithStartTimeout(-1),
+			recordWriterSessionErrors(&events),
+			WithConnectFunc(func(ctx context.Context, _ *trace.Topic) (RawTopicWriterStream, error) {
+				stream := NewMockRawTopicWriterStream(gomock.NewController(t))
+				stream.EXPECT().Endpoint().Return(nil).AnyTimes()
+				stream.EXPECT().Send(gomock.Any()).Return(serverErr)
+				stream.EXPECT().CloseSend().DoAndReturn(func() error {
+					<-ctx.Done()
+
+					return nil
+				})
+
+				return stream, nil
+			}),
+		)
+		w.start()
+		require.ErrorIs(t, w.WaitInit(t.Context()), serverErr)
+		require.Len(t, events, 1)
+		require.False(t, events[0].Retry)
+		require.ErrorIs(t, events[0].Error, serverErr)
+	})
+}
+
 func TestWriterReconnector_RetriesInitResponseAfterConnectTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
