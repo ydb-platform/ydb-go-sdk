@@ -260,10 +260,14 @@ func TestBanReplacesActiveNode(t *testing.T) {
 	_, err = b.nextConn(endpoint.WithNodeID(ctx, 1, endpoint.WithFallback(false)))
 	require.ErrorIs(t, err, ErrNoEndpoints)
 
+	b.connections().intN = func(int) int { return 0 }
 	b.ban(ctx, third, errors.New("overloaded"))
 	require.ElementsMatch(t, []*balancerConn{first, pinned, third}, b.connections().snapshot.Load().rpcCandidates)
 	require.Equal(t, []uint32{3}, activeNodeIDs(b))
+	b.ban(ctx, third, errors.New("late failure"))
+	require.Same(t, first, b.connections().Next())
 	b.clearBans(ctx)
+	require.Same(t, third, b.connections().Next())
 	require.Equal(t, []uint32{3}, activeNodeIDs(b))
 	b.ban(ctx, third, errors.New("overloaded"))
 	require.Same(t, first, b.connections().Next())
@@ -305,14 +309,27 @@ func TestRPCReachesRecoveredNodeWithOpenStream(t *testing.T) {
 			_, err = stream.Recv()
 			require.NoError(t, err)
 
+			draws := &electorDrawsRand{t: t, draws: []int{i, 1 - i}, limits: []int{2, 2}}
+			b.connections().intN = draws.Int
 			for range 2 {
 				_, err = client.Check(ctx, req)
 				require.True(t, xerrors.IsTransportError(err, codes.Unavailable))
 			}
-			b.connections().intN = func(n int) int { return i % n }
+			for range 2 {
+				_, err = client.Check(ctx, req)
+				require.NoError(t, err)
+			}
+
+			recovered = endpoints[1-i]
+			_, err = client.Check(ctx, req)
+			require.True(t, xerrors.IsTransportError(err, codes.Unavailable))
 			_, err = client.Check(ctx, req)
 			require.NoError(t, err)
-			require.Equal(t, []string{endpoints[0].Address(), endpoints[1].Address(), recovered.Address()}, targets)
+			require.Equal(t, 1, draws.calls)
+			require.Equal(t, []string{
+				endpoints[0].Address(), endpoints[1].Address(),
+				endpoints[i].Address(), endpoints[i].Address(), endpoints[i].Address(), recovered.Address(),
+			}, targets)
 		})
 	}
 }
