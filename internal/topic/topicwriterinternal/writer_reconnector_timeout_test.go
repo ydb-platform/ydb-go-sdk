@@ -167,11 +167,21 @@ func TestWriterReconnector_SessionErrorAfterConnectTimeout(t *testing.T) {
 						if connectErr != nil {
 							return nil, io.ErrUnexpectedEOF
 						}
-						<-ctx.Done()
-						connectErr = tc.transportErr
-						if !tc.contextLost {
-							connectErr = errors.Join(ctx.Err(), connectErr)
+						if tc.contextLost {
+							stream := NewMockRawTopicWriterStream(gomock.NewController(t))
+							stream.EXPECT().Endpoint().Return(nil).AnyTimes()
+							stream.EXPECT().Send(gomock.Any()).DoAndReturn(func(rawtopicwriter.ClientMessage) error {
+								<-ctx.Done()
+								connectErr = tc.transportErr
+
+								return connectErr
+							})
+							stream.EXPECT().CloseSend().Return(nil)
+
+							return stream, nil
 						}
+						<-ctx.Done()
+						connectErr = errors.Join(ctx.Err(), tc.transportErr)
 
 						return nil, connectErr
 					}),
