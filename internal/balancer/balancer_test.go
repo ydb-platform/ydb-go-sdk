@@ -260,7 +260,8 @@ func TestBanReplacesActiveNode(t *testing.T) {
 	require.ErrorIs(t, err, ErrNoEndpoints)
 
 	b.ban(ctx, third, errors.New("overloaded"))
-	require.Same(t, third, b.connections().Next(), "keep the last candidate when all eligible nodes are banned")
+	require.ElementsMatch(t, []*balancerConn{first, pinned, third}, b.connections().snapshot.Load().rpcCandidates)
+	require.Equal(t, []uint32{3}, activeNodeIDs(b))
 	b.clearBans(ctx)
 	require.Equal(t, []uint32{3}, activeNodeIDs(b))
 	b.ban(ctx, third, errors.New("overloaded"))

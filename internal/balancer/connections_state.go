@@ -112,8 +112,7 @@ func (s *connectionsState) Next() *balancerConn {
 	return connection
 }
 
-// Refresh publishes the best unbanned priority group, or the banned group
-// when all candidates are banned.
+// Refresh publishes the best unbanned priority group.
 func (s *connectionsState) Refresh(active []*balancerConn) {
 	snapshot := &electionSnapshot{
 		active:        active,
@@ -135,7 +134,12 @@ func (s *connectionsState) Refresh(active []*balancerConn) {
 		}
 	}
 	if len(snapshot.rpcCandidates) == 0 {
-		snapshot.rpcCandidates = active
+		// An endpoint evicted from the active set may recover before discovery.
+		for _, cc := range s.discovered {
+			if !s.excluded(cc) {
+				snapshot.rpcCandidates = append(snapshot.rpcCandidates, cc)
+			}
+		}
 	}
 	s.snapshot.Store(snapshot)
 }
