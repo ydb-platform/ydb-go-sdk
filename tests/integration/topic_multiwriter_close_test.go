@@ -21,12 +21,31 @@ import (
 )
 
 func TestTopicMultiWriter_CloseAfterPartitionFailure(t *testing.T) {
+	const healthyPartition, rejectedPartition = 0, 1
 	scope := newScope(t)
+	ctx := scope.Ctx
+	writer, streams := startMultiWriterWithRejectedPartition(scope, rejectedPartition)
+
+	require.NoError(t, writeToPartition(ctx, writer, healthyPartition))
+	healthyStream := streams.LastSession()
+	requirePartitionInitRejected(t, writeToPartition(ctx, writer, rejectedPartition))
+	requireStreamOpen(t, healthyStream)
+
+	requirePartitionInitRejected(t, writer.Close(ctx))
+	requireStreamClosed(t, healthyStream)
+}
+
+func startMultiWriterWithRejectedPartition(
+	scope *scopeT, partitionID int64,
+) (*topicwriter.Writer, *topicwritetest.StreamWriteRecorder) {
+	t := scope.T()
+	t.Helper()
+
 	recorder := topicwritetest.NewStreamWriteRecorder()
 	stopper := NewGrpcStopper(nil)
 	stopper.onRecvMsg = func(_ context.Context, message any) error {
 		if reply, ok := message.(*Ydb_Topic.StreamWriteMessage_FromServer); ok {
-			if init := reply.GetInitResponse(); init != nil && init.GetPartitionId() == 1 {
+			if init := reply.GetInitResponse(); init != nil && init.GetPartitionId() == partitionID {
 				reply.Status = Ydb.StatusIds_UNAUTHORIZED
 			}
 		}
@@ -37,8 +56,7 @@ func TestTopicMultiWriter_CloseAfterPartitionFailure(t *testing.T) {
 	db := scope.Driver(ydb.With(config.WithGrpcOptions(
 		grpc.WithChainStreamInterceptor(recorder.Interceptor(), stopper.StreamClientInterceptor),
 	)))
-	ctx := scope.Ctx
-	w, err := db.Topic().StartWriter(scope.TopicPath(topicoptions.CreateWithMinActivePartitions(2)),
+	writer, err := db.Topic().StartWriter(scope.TopicPath(topicoptions.CreateWithMinActivePartitions(2)),
 		topicoptions.WithWriteToManyPartitions(
 			topicoptions.WithWriterPartitionByPartitionID(),
 			topicoptions.WithWriterIdleTimeout(value.InfiniteDuration),
@@ -47,27 +65,36 @@ func TestTopicMultiWriter_CloseAfterPartitionFailure(t *testing.T) {
 		topicoptions.WithWriterWaitServerAck(true),
 	)
 	require.NoError(t, err)
-	defer func() { _ = w.Close(ctx) }()
+	t.Cleanup(func() { _ = writer.Close(scope.Ctx) })
 
-	write := func(id int64) error {
-		return w.Write(ctx, topicwriter.Message{PartitionID: id, SeqNo: 1, Data: strings.NewReader("order")})
-	}
+	return writer, recorder
+}
 
-	require.NoError(t, write(0))
-	idle := recorder.LastSession()
-	err = write(1)
-	require.True(t, ydb.IsOperationError(err, Ydb.StatusIds_UNAUTHORIZED), "Write: expected UNAUTHORIZED, got %v", err)
+func writeToPartition(ctx context.Context, writer *topicwriter.Writer, partitionID int64) error {
+	return writer.Write(ctx, topicwriter.Message{PartitionID: partitionID, SeqNo: 1, Data: strings.NewReader("order")})
+}
+
+func requirePartitionInitRejected(t *testing.T, err error) {
+	t.Helper()
+	require.True(t, ydb.IsOperationError(err, Ydb.StatusIds_UNAUTHORIZED), "expected UNAUTHORIZED, got %v", err)
+}
+
+func requireStreamOpen(t *testing.T, stream topicwritetest.StreamWriteSession) {
+	t.Helper()
+
 	select {
-	case <-idle.Done:
-		t.Fatal("partition 0 stream closed before Close")
+	case <-stream.Done:
+		t.Fatal("healthy partition stream closed before Close")
 	default:
 	}
+}
 
-	err = w.Close(ctx)
-	require.True(t, ydb.IsOperationError(err, Ydb.StatusIds_UNAUTHORIZED), "Close: expected UNAUTHORIZED, got %v", err)
+func requireStreamClosed(t *testing.T, stream topicwritetest.StreamWriteSession) {
+	t.Helper()
+
 	select {
-	case <-idle.Done:
+	case <-stream.Done:
 	default:
-		t.Fatal("Close left the idle stream for partition 0 open")
+		t.Fatal("Close left the healthy partition stream open")
 	}
 }
