@@ -1,4 +1,5 @@
 * Fixed retries getting stuck on the last active endpoints after all eligible endpoints were banned with `WithMaxConnections`.
+* Fixed multi-partition topic writers (`topicoptions.WithWriteToManyPartitions`) leaving active and idle sessions open when closing another partition failed.
 
 ## v3.159.7
 * Fixed automatic retries of oversized gRPC messages, including errors after decompression and during session creation.
