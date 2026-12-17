@@ -50,10 +50,12 @@ func (m mapper) Obj2Table(_ string) string { return m.tableName }
 func (m mapper) Table2Obj(_ string) string { return m.objectName }
 
 type db struct {
-	xe        *xorm.Engine
-	sqlDB     *sql.DB
-	connector ydb.SQLConnector
-	driver    *ydb.Driver
+	xe           *xorm.Engine
+	sqlDB        *sql.DB
+	connector    ydb.SQLConnector
+	driver       *ydb.Driver
+	readTimeout  time.Duration
+	writeTimeout time.Duration
 }
 
 func NewStorage(ctx context.Context, fw *framework.Framework) (framework.Workload, error) {
@@ -102,10 +104,12 @@ func NewStorage(ctx context.Context, fw *framework.Framework) (framework.Workloa
 	})
 
 	return kv.New(fw, params, &db{
-		xe:        xe,
-		sqlDB:     sqlDB,
-		connector: connector,
-		driver:    driver,
+		xe:           xe,
+		sqlDB:        sqlDB,
+		connector:    connector,
+		driver:       driver,
+		readTimeout:  params.ReadTimeout,
+		writeTimeout: params.WriteTimeout,
 	}), nil
 }
 
@@ -113,6 +117,9 @@ func (d *db) Read(ctx context.Context, entryID generator.RowID) (_ generator.Row
 	if err := ctx.Err(); err != nil {
 		return generator.Row{}, 0, err
 	}
+
+	ctx, cancel := context.WithTimeout(ctx, d.readTimeout)
+	defer cancel()
 
 	row := generator.Row{ID: entryID}
 
@@ -148,6 +155,9 @@ func (d *db) Write(ctx context.Context, row generator.Row) (attempts int, _ erro
 		return 0, err
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, d.writeTimeout)
+	defer cancel()
+
 	err := retry.Do(ydb.WithTxControl(ctx, writeTx), d.xe.DB().DB,
 		func(ctx context.Context, _ *sql.Conn) error {
 			if err := ctx.Err(); err != nil {
@@ -178,7 +188,7 @@ func (d *db) CreateTable(ctx context.Context) error {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, kv.LifecycleTimeout)
+	ctx, cancel := context.WithTimeout(ctx, d.writeTimeout)
 	defer cancel()
 
 	return retry.Do(ctx, d.xe.DB().DB, func(ctx context.Context, _ *sql.Conn) error {
@@ -191,7 +201,7 @@ func (d *db) DropTable(ctx context.Context) error {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, kv.LifecycleTimeout)
+	ctx, cancel := context.WithTimeout(ctx, d.writeTimeout)
 	defer cancel()
 
 	return retry.Do(ctx, d.xe.DB().DB, func(ctx context.Context, _ *sql.Conn) error {

@@ -153,9 +153,7 @@ func (s *Storage) Setup(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			writeCtx, cancel := context.WithTimeout(ctx, kv.LifecycleTimeout)
-			defer cancel()
-			_, _, err = s.write(writeCtx, e)
+			_, _, err = s.write(ctx, e)
 
 			return err
 		})
@@ -199,9 +197,7 @@ func (s *Storage) Run(ctx context.Context) error {
 				return
 			}
 			span := s.fw.Metrics.Start(framework.OperationTypeRead)
-			reqCtx, cancel := context.WithTimeout(ctx, s.params.ReadTimeout)
-			defer cancel()
-			_, attempts, missed, err := s.read(reqCtx, row.ID)
+			_, attempts, missed, err := s.read(ctx, row.ID)
 			span.Finish(err, attempts)
 			if missed {
 				s.reportNodeHintMisses(1)
@@ -222,9 +218,7 @@ func (s *Storage) Run(ctx context.Context) error {
 				return
 			}
 			span := s.fw.Metrics.Start(framework.OperationTypeWrite)
-			reqCtx, cancel := context.WithTimeout(ctx, s.params.WriteTimeout)
-			defer cancel()
-			attempts, missed, err := s.write(reqCtx, row)
+			attempts, missed, err := s.write(ctx, row)
 			span.Finish(err, attempts)
 			if missed {
 				s.reportNodeHintMisses(1)
@@ -277,6 +271,9 @@ func (s *Storage) read(ctx context.Context, entryID generator.RowID) (
 	if s.nodeSelector != nil {
 		ctx = s.nodeSelector.Load().WithNodeHint(ctx, entryID)
 	}
+
+	ctx, cancel := context.WithTimeout(ctx, s.params.ReadTimeout)
+	defer cancel()
 
 	e := generator.Row{}
 
@@ -351,6 +348,9 @@ func (s *Storage) write(ctx context.Context, e generator.Row) (attempts int, mis
 	if s.nodeSelector != nil {
 		ctx = s.nodeSelector.Load().WithNodeHint(ctx, e.ID)
 	}
+	ctx, cancel := context.WithTimeout(ctx, s.params.WriteTimeout)
+	defer cancel()
+
 	err := s.db.Query().Do(ctx,
 		func(ctx context.Context, session query.Session) (err error) {
 			return session.Exec(ctx,
@@ -386,7 +386,7 @@ func (s *Storage) write(ctx context.Context, e generator.Row) (attempts int, mis
 }
 
 func (s *Storage) createTable(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, kv.LifecycleTimeout)
+	ctx, cancel := context.WithTimeout(ctx, s.params.WriteTimeout)
 	defer cancel()
 
 	return s.db.Query().Do(ctx,
@@ -402,7 +402,7 @@ func (s *Storage) dropTable(ctx context.Context) error {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, kv.LifecycleTimeout)
+	ctx, cancel := context.WithTimeout(ctx, s.params.WriteTimeout)
 	defer cancel()
 
 	return s.db.Query().Do(ctx,

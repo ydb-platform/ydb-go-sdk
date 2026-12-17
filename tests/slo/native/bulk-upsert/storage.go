@@ -40,10 +40,12 @@ CREATE TABLE IF NOT EXISTS` + " `%s` " + `(
 const dropTableQuery = "DROP TABLE IF EXISTS `%s`;"
 
 type db struct {
-	driver    *ydb.Driver
-	tablePath string
-	createSQL string
-	dropSQL   string
+	driver       *ydb.Driver
+	tablePath    string
+	createSQL    string
+	dropSQL      string
+	writeTimeout time.Duration
+	readTimeout  time.Duration
 }
 
 func NewStorage(ctx context.Context, fw *framework.Framework) (framework.Workload, error) {
@@ -72,7 +74,9 @@ func NewStorage(ctx context.Context, fw *framework.Framework) (framework.Workloa
 			params.MinPartitionCount, params.PartitionSize,
 			params.MinPartitionCount, params.MaxPartitionCount,
 		),
-		dropSQL: fmt.Sprintf(dropTableQuery, params.TablePath),
+		dropSQL:      fmt.Sprintf(dropTableQuery, params.TablePath),
+		writeTimeout: params.WriteTimeout,
+		readTimeout:  params.ReadTimeout,
 	}), nil
 }
 
@@ -80,6 +84,9 @@ func (d *db) WriteBatch(ctx context.Context, rows []generator.Row) (attempts int
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+
+	ctx, cancel := context.WithTimeout(ctx, d.writeTimeout)
+	defer cancel()
 
 	values := make([]types.Value, 0, len(rows))
 	for _, row := range rows {
@@ -121,6 +128,9 @@ func (d *db) ReadBatch(ctx context.Context, rowIDs []generator.RowID) (_ []gener
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
+
+	ctx, cancel := context.WithTimeout(ctx, d.readTimeout)
+	defer cancel()
 
 	t := &trace.Retry{
 		OnRetry: func(info trace.RetryLoopStartInfo) func(trace.RetryLoopDoneInfo) {
@@ -182,7 +192,7 @@ func (d *db) ReadBatch(ctx context.Context, rowIDs []generator.RowID) (_ []gener
 }
 
 func (d *db) CreateTable(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, kv.LifecycleTimeout)
+	ctx, cancel := context.WithTimeout(ctx, d.writeTimeout)
 	defer cancel()
 
 	return d.driver.Query().Do(ctx,
@@ -198,7 +208,7 @@ func (d *db) DropTable(ctx context.Context) error {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, kv.LifecycleTimeout)
+	ctx, cancel := context.WithTimeout(ctx, d.writeTimeout)
 	defer cancel()
 
 	return d.driver.Query().Do(ctx,

@@ -55,13 +55,15 @@ const readQuery = `
 `
 
 type db struct {
-	sqlDB     *sql.DB
-	connector ydb.SQLConnector
-	driver    *ydb.Driver
-	createSQL string
-	dropSQL   string
-	upsertSQL string
-	selectSQL string
+	sqlDB        *sql.DB
+	connector    ydb.SQLConnector
+	driver       *ydb.Driver
+	createSQL    string
+	dropSQL      string
+	upsertSQL    string
+	selectSQL    string
+	readTimeout  time.Duration
+	writeTimeout time.Duration
 }
 
 func NewStorage(ctx context.Context, fw *framework.Framework) (framework.Workload, error) {
@@ -98,9 +100,11 @@ func NewStorage(ctx context.Context, fw *framework.Framework) (framework.Workloa
 		driver:    driver,
 		createSQL: fmt.Sprintf(createTableQuery, fmt.Sprintf("`%s`", params.TablePath),
 			params.PartitionSize, params.MinPartitionCount, params.MaxPartitionCount, params.MinPartitionCount),
-		dropSQL:   fmt.Sprintf(dropTableQuery, fmt.Sprintf("`%s`", params.TablePath)),
-		upsertSQL: fmt.Sprintf(writeQuery, fmt.Sprintf("`%s`", params.TablePath)),
-		selectSQL: fmt.Sprintf(readQuery, fmt.Sprintf("`%s`", params.TablePath)),
+		dropSQL:      fmt.Sprintf(dropTableQuery, fmt.Sprintf("`%s`", params.TablePath)),
+		upsertSQL:    fmt.Sprintf(writeQuery, fmt.Sprintf("`%s`", params.TablePath)),
+		selectSQL:    fmt.Sprintf(readQuery, fmt.Sprintf("`%s`", params.TablePath)),
+		readTimeout:  params.ReadTimeout,
+		writeTimeout: params.WriteTimeout,
 	}), nil
 }
 
@@ -108,6 +112,9 @@ func (d *db) Read(ctx context.Context, entryID generator.RowID) (_ generator.Row
 	if err := ctx.Err(); err != nil {
 		return generator.Row{}, 0, err
 	}
+
+	ctx, cancel := context.WithTimeout(ctx, d.readTimeout)
+	defer cancel()
 
 	var res generator.Row
 
@@ -144,6 +151,9 @@ func (d *db) Write(ctx context.Context, e generator.Row) (attempts int, _ error)
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+
+	ctx, cancel := context.WithTimeout(ctx, d.writeTimeout)
+	defer cancel()
 
 	err := retry.Do(ctx, d.sqlDB,
 		func(ctx context.Context, cc *sql.Conn) error {

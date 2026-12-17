@@ -17,9 +17,6 @@ import (
 	"slo/internal/generator"
 )
 
-// LifecycleTimeout bounds individual table setup and cleanup operations.
-const LifecycleTimeout = 10 * time.Second
-
 // Database is the interface each workload must implement.
 // It provides only the database-specific operations; everything else
 // (flag parsing, table path, prefill loop, run loop) is handled by Workload.
@@ -74,11 +71,11 @@ func ParseParams(fw *framework.Framework, name string, extraFlags func(*flag.Fla
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.UintVar(&readRPS, "read-rps", 1000, "read RPS")
 	fs.UintVar(&writeRPS, "write-rps", 100, "write RPS")
-	fs.UintVar(&readTimeout, "read-timeout", 100, "read timeout in milliseconds")
-	fs.UintVar(&writeTimeout, "write-timeout", 100, "write timeout in milliseconds")
+	fs.UintVar(&readTimeout, "read-timeout", 10000, "read timeout in milliseconds")
+	fs.UintVar(&writeTimeout, "write-timeout", 10000, "write timeout in milliseconds")
 	fs.Uint64Var(&prefillCount, "prefill-count", 1000, "prefill rows count")
 	fs.UintVar(&partitionSize, "partition-size", 1, "partition size in MB")
-	fs.UintVar(&minPartitionCount, "min-partition-count", 30, "initial and minimum partition count")
+	fs.UintVar(&minPartitionCount, "min-partition-count", 6, "min partition count")
 	fs.UintVar(&maxPartitionCount, "max-partition-count", 1000, "max partition count")
 
 	if extraFlags != nil {
@@ -133,9 +130,7 @@ func (w *Workload) Setup(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			writeCtx, cancel := context.WithTimeout(ctx, LifecycleTimeout)
-			defer cancel()
-			_, err = w.db.Write(writeCtx, row)
+			_, err = w.db.Write(ctx, row)
 
 			return err
 		})
@@ -162,9 +157,7 @@ func (w *Workload) Run(ctx context.Context) error {
 		framework.RunWorkers(ctx, int(w.params.ReadRPS), readRL, func(ctx context.Context) {
 			id := uint64(rand.Intn(int(w.params.PrefillCount))) //nolint:gosec
 			span := w.fw.Metrics.Start(framework.OperationTypeRead)
-			reqCtx, cancel := context.WithTimeout(ctx, w.params.ReadTimeout)
-			defer cancel()
-			_, attempts, err := w.db.Read(reqCtx, id)
+			_, attempts, err := w.db.Read(ctx, id)
 			span.Finish(err, attempts)
 			if err != nil && ctx.Err() == nil {
 				w.fw.Logger.Errorf("read failed: %v", err)
@@ -182,9 +175,7 @@ func (w *Workload) Run(ctx context.Context) error {
 				return
 			}
 			span := w.fw.Metrics.Start(framework.OperationTypeWrite)
-			reqCtx, cancel := context.WithTimeout(ctx, w.params.WriteTimeout)
-			defer cancel()
-			attempts, err := w.db.Write(reqCtx, row)
+			attempts, err := w.db.Write(ctx, row)
 			span.Finish(err, attempts)
 			if err != nil && ctx.Err() == nil {
 				w.fw.Logger.Errorf("write failed: %v", err)

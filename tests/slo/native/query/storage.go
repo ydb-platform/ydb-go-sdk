@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"time"
@@ -56,16 +57,44 @@ CREATE TABLE IF NOT EXISTS %s (
 
 const dropTableQuery = `DROP TABLE %s`
 
+const lifecycleTimeout = 10 * time.Second
+
+type workload struct {
+	*kv.Workload
+
+	setup *kv.Workload
+}
+
+func (w *workload) Setup(ctx context.Context) error {
+	return w.setup.Setup(ctx)
+}
+
 type db struct {
 	driver            *ydb.Driver
 	tablePath         string // "`path`" with backticks for Query API
+	readTimeout       time.Duration
+	writeTimeout      time.Duration
 	partitionSize     uint
 	minPartitionCount uint
 	maxPartitionCount uint
 }
 
+func setExperimentDefaults(fs *flag.FlagSet) {
+	for name, value := range map[string]string{
+		"read-timeout":        "100",
+		"write-timeout":       "100",
+		"min-partition-count": "30",
+	} {
+		f := fs.Lookup(name)
+		if err := f.Value.Set(value); err != nil {
+			panic(err)
+		}
+		f.DefValue = value
+	}
+}
+
 func NewStorage(ctx context.Context, fw *framework.Framework) (framework.Workload, error) {
-	params := kv.ParseParams(fw, "native-query", nil)
+	params := kv.ParseParams(fw, "native-query", setExperimentDefaults)
 
 	connectCtx, cancel := context.WithTimeout(ctx, time.Minute*5) //nolint:mnd
 	defer cancel()
@@ -79,19 +108,31 @@ func NewStorage(ctx context.Context, fw *framework.Framework) (framework.Workloa
 		return nil, err
 	}
 
-	return kv.New(fw, params, &db{
+	storage := &db{
 		driver:            driver,
 		tablePath:         fmt.Sprintf("`%s`", params.TablePath),
+		readTimeout:       params.ReadTimeout,
+		writeTimeout:      params.WriteTimeout,
 		partitionSize:     params.PartitionSize,
 		minPartitionCount: params.MinPartitionCount,
 		maxPartitionCount: params.MaxPartitionCount,
-	}), nil
+	}
+	prefill := *storage
+	prefill.writeTimeout = lifecycleTimeout
+
+	return &workload{
+		Workload: kv.New(fw, params, storage),
+		setup:    kv.New(fw, params, &prefill),
+	}, nil
 }
 
 func (d *db) Read(ctx context.Context, id generator.RowID) (_ generator.Row, attempts int, _ error) {
 	if err := ctx.Err(); err != nil {
 		return generator.Row{}, 0, err
 	}
+
+	ctx, cancel := context.WithTimeout(ctx, d.readTimeout)
+	defer cancel()
 
 	var row generator.Row
 
@@ -156,6 +197,9 @@ func (d *db) Write(ctx context.Context, row generator.Row) (attempts int, _ erro
 		return 0, err
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, d.writeTimeout)
+	defer cancel()
+
 	err := d.driver.Query().Do(ctx,
 		func(ctx context.Context, session query.Session) error {
 			return session.Exec(ctx,
@@ -185,7 +229,7 @@ func (d *db) Write(ctx context.Context, row generator.Row) (attempts int, _ erro
 }
 
 func (d *db) CreateTable(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, kv.LifecycleTimeout)
+	ctx, cancel := context.WithTimeout(ctx, lifecycleTimeout)
 	defer cancel()
 
 	return d.driver.Query().Do(ctx,
@@ -211,7 +255,7 @@ func (d *db) DropTable(ctx context.Context) error {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, kv.LifecycleTimeout)
+	ctx, cancel := context.WithTimeout(ctx, lifecycleTimeout)
 	defer cancel()
 
 	return d.driver.Query().Do(ctx,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"time"
 
 	ydb "github.com/ydb-platform/gorm-driver"
 	ydbSDK "github.com/ydb-platform/ydb-go-sdk/v3"
@@ -34,6 +35,8 @@ type db struct {
 	gormDB       *gorm.DB
 	tableName    string
 	tableOptions string
+	readTimeout  time.Duration
+	writeTimeout time.Duration
 }
 
 func NewStorage(_ context.Context, fw *framework.Framework) (framework.Workload, error) {
@@ -63,6 +66,8 @@ func NewStorage(_ context.Context, fw *framework.Framework) (framework.Workload,
 			params.MaxPartitionCount,
 			params.MinPartitionCount,
 		),
+		readTimeout:  params.ReadTimeout,
+		writeTimeout: params.WriteTimeout,
 	}), nil
 }
 
@@ -70,6 +75,9 @@ func (d *db) Read(ctx context.Context, id generator.RowID) (_ generator.Row, att
 	if err = ctx.Err(); err != nil {
 		return generator.Row{}, 0, err
 	}
+
+	ctx, cancel := context.WithTimeout(ctx, d.readTimeout)
+	defer cancel()
 
 	rawDB, err := d.gormDB.DB()
 	if err != nil {
@@ -112,6 +120,9 @@ func (d *db) Write(ctx context.Context, row generator.Row) (attempts int, err er
 		return 0, err
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, d.writeTimeout)
+	defer cancel()
+
 	rawDB, err := d.gormDB.DB()
 	if err != nil {
 		return 0, err
@@ -151,7 +162,7 @@ func (d *db) Write(ctx context.Context, row generator.Row) (attempts int, err er
 }
 
 func (d *db) CreateTable(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, kv.LifecycleTimeout)
+	ctx, cancel := context.WithTimeout(ctx, d.writeTimeout)
 	defer cancel()
 
 	return d.gormDB.WithContext(ctx).
@@ -165,7 +176,7 @@ func (d *db) DropTable(ctx context.Context) error {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, kv.LifecycleTimeout)
+	ctx, cancel := context.WithTimeout(ctx, d.writeTimeout)
 	defer cancel()
 
 	return d.gormDB.WithContext(ctx).

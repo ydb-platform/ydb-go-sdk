@@ -60,6 +60,8 @@ type db struct {
 	tablePath         string // full path for CreateTable/DropTable
 	writeQuery        string // pre-formatted with PRAGMA
 	readQuery         string // pre-formatted with PRAGMA
+	readTimeout       time.Duration
+	writeTimeout      time.Duration
 	partitionSize     uint
 	minPartitionCount uint
 	maxPartitionCount uint
@@ -89,6 +91,8 @@ func NewStorage(ctx context.Context, fw *framework.Framework) (framework.Workloa
 		tablePath:         params.TablePath,
 		writeQuery:        fmt.Sprintf(writeQueryTemplate, prefix, tableName),
 		readQuery:         fmt.Sprintf(readQueryTemplate, prefix, tableName),
+		readTimeout:       params.ReadTimeout,
+		writeTimeout:      params.WriteTimeout,
 		partitionSize:     params.PartitionSize,
 		minPartitionCount: params.MinPartitionCount,
 		maxPartitionCount: params.MaxPartitionCount,
@@ -99,6 +103,9 @@ func (d *db) Read(ctx context.Context, id generator.RowID) (_ generator.Row, att
 	if err = ctx.Err(); err != nil {
 		return generator.Row{}, 0, err
 	}
+
+	ctx, cancel := context.WithTimeout(ctx, d.readTimeout)
+	defer cancel()
 
 	var row generator.Row
 
@@ -159,6 +166,9 @@ func (d *db) Write(ctx context.Context, row generator.Row) (attempts int, _ erro
 		return 0, err
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, d.writeTimeout)
+	defer cancel()
+
 	err := d.driver.Table().Do(ctx,
 		func(ctx context.Context, session table.Session) error {
 			if err := ctx.Err(); err != nil {
@@ -196,7 +206,7 @@ func (d *db) Write(ctx context.Context, row generator.Row) (attempts int, _ erro
 }
 
 func (d *db) CreateTable(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, kv.LifecycleTimeout)
+	ctx, cancel := context.WithTimeout(ctx, d.writeTimeout)
 	defer cancel()
 
 	return d.driver.Table().Do(ctx,
@@ -227,7 +237,7 @@ func (d *db) DropTable(ctx context.Context) error {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, kv.LifecycleTimeout)
+	ctx, cancel := context.WithTimeout(ctx, d.writeTimeout)
 	defer cancel()
 
 	return d.driver.Table().Do(ctx,
