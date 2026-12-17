@@ -151,6 +151,10 @@ func TestWriterReconnector_SessionErrorAfterConnectTimeout(t *testing.T) {
 			name: "transport EOF without context cause", transportErr: xerrors.Transport(io.EOF),
 			wantErr: context.DeadlineExceeded, contextLost: true,
 		},
+		{
+			name: "gRPC cancellation without context cause", transportErr: status.Error(codes.Canceled, "init cancelled"),
+			wantErr: context.DeadlineExceeded, contextLost: true,
+		},
 		{name: "independent transport error", transportErr: unavailable, wantErr: unavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

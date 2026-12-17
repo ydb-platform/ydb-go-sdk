@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jonboulle/clockwork"
+	grpcCodes "google.golang.org/grpc/codes"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/credentials"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/background"
@@ -656,8 +657,8 @@ func (w *WriterReconnector) reportReconnectDecision(ctx context.Context, retry b
 	}
 	if connectTimedOut {
 		sessionErr := err
-		if errors.Is(err, io.EOF) {
-			// A send on the timed-out stream can lose the local cancellation when it returns EOF.
+		if errors.Is(err, io.EOF) || xerrors.IsTransportError(err, grpcCodes.Canceled) {
+			// An init send can lose the local context error and return EOF or gRPC Canceled.
 			sessionErr = errors.Join(err, context.Canceled)
 		}
 		if topic.IsLocalSessionCancellation(sessionErr) {

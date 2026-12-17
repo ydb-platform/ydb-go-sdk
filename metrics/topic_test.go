@@ -18,6 +18,7 @@ import (
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Issue"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Topic"
+	"google.golang.org/grpc"
 	grpcCodes "google.golang.org/grpc/codes"
 	grpcStatus "google.golang.org/grpc/status"
 
@@ -257,29 +258,41 @@ func TestTopicWriterSessionErrorWhenInitTimesOut(t *testing.T) {
 
 func TestTopicWriterSessionErrorWhenInitSendTimesOut(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		stop bool
+		name         string
+		stop         bool
+		grpcCanceled bool
 	}{
-		{name: "retry after the deadline"},
-		{name: "local stop when retry budget is exhausted", stop: true},
+		{name: "EOF triggers a retry after the deadline"},
+		{name: "EOF during local stop", stop: true},
+		{name: "gRPC cancellation triggers a retry after the deadline", grpcCanceled: true},
+		{name: "gRPC cancellation during local stop", grpcCanceled: true, stop: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			registry := newRecordingRegistry()
 			dsn := topicmock.GrpcMockTopicConnString(fixenv.New(t), &topicWriterTestServer{})
 			var blockFirstSend atomic.Bool
-			db, err := ydb.Open(ctx, dsn,
+			driverOptions := []ydb.Option{
 				WithTraces(recordingConfig{registry: registry, details: trace.TopicWriterStreamLifeCycleEvents}),
-				ydb.WithTraceDriver(trace.Driver{
-					OnConnStreamSendMsg: func(info trace.DriverConnStreamSendMsgStartInfo) func(trace.DriverConnStreamSendMsgDoneInfo) {
+			}
+			if tc.grpcCanceled {
+				driverOptions = append(driverOptions, ydb.With(config.WithGrpcOptions(
+					grpc.WithChainStreamInterceptor(cancelFirstTopicInitSend(&blockFirstSend)),
+				)))
+			} else {
+				driverOptions = append(driverOptions, ydb.WithTraceDriver(trace.Driver{
+					OnConnStreamSendMsg: func(
+						info trace.DriverConnStreamSendMsgStartInfo,
+					) func(trace.DriverConnStreamSendMsgDoneInfo) {
 						if blockFirstSend.CompareAndSwap(true, false) {
 							<-(*info.Context).Done()
 						}
 
 						return nil
 					},
-				}),
-			)
+				}))
+			}
+			db, err := ydb.Open(ctx, dsn, driverOptions...)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = db.Close(context.Background()) })
 			opts := []topicoptions.WriterOption{topicoptions.WithWriterConnectTimeout(200 * time.Millisecond)}
@@ -1014,6 +1027,31 @@ func (s *topicDeniedServer) StreamRead(stream Ydb_Topic_V1.TopicService_StreamRe
 	}
 
 	return grpcStatus.Error(grpcCodes.PermissionDenied, "access denied")
+}
+
+func cancelFirstTopicInitSend(block *atomic.Bool) grpc.StreamClientInterceptor {
+	return func(
+		ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string,
+		streamer grpc.Streamer, opts ...grpc.CallOption,
+	) (grpc.ClientStream, error) {
+		stream, err := streamer(ctx, desc, cc, method, opts...)
+		if err == nil && strings.HasSuffix(method, "/StreamWrite") && block.CompareAndSwap(true, false) {
+			return cancelTopicInitStream{ClientStream: stream, done: ctx.Done()}, nil
+		}
+
+		return stream, err
+	}
+}
+
+type cancelTopicInitStream struct {
+	grpc.ClientStream
+	done <-chan struct{}
+}
+
+func (s cancelTopicInitStream) SendMsg(any) error {
+	<-s.done
+
+	return grpcStatus.Error(grpcCodes.Canceled, "initialization cancelled")
 }
 
 type topicTestTransaction struct {
