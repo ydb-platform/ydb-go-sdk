@@ -26,6 +26,17 @@ func (b *endpointBan) Store(banned bool) {
 	b.reasons.Store(reason)
 }
 
+func (b *endpointBan) allowsPin(strict bool) bool {
+	reasons := b.reasons.Load()
+
+	return reasons == 0 || strict && reasons == banOverload
+}
+
+// add reports the first ban. A late overload must not undo a failure.
+func (b *endpointBan) add(reason uint32) bool {
+	return b.reasons.Or(reason) == 0
+}
+
 type balancerConn struct {
 	*conn.Conn
 
