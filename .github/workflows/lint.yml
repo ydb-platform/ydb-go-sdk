@@ -5,8 +5,6 @@ on:
       - master
       - release-*
   pull_request:
-    branches-ignore: [master]
-  workflow_call:
   workflow_dispatch:
 env:
   GOLANGCI_LINT_VERSION: v2.14.0
