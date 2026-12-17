@@ -2,6 +2,7 @@ package conn
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync/atomic"
 
@@ -9,7 +10,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/operation"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
@@ -31,12 +31,8 @@ type RPCError struct {
 
 // MatchesTransportStatus compares the observed status with the transport status in err.
 func (e RPCError) MatchesTransportStatus(err error) bool {
-	if e.transportStatus == nil {
-		return false
-	}
-	actual := status.Convert(xerrors.TransportError(err))
-	// gRPC can create equivalent statuses in concurrent operations when a call ends.
-	return actual == e.transportStatus || proto.Equal(actual.Proto(), e.transportStatus.Proto())
+	// Match the underlying gRPC error even if an interceptor wrapped it.
+	return e.transportStatus != nil && errors.Is(err, e.transportStatus.Err())
 }
 
 // Snapshot returns the operation, transport, or local context error observed so far.
@@ -68,8 +64,27 @@ type rpcCompletion struct {
 }
 
 type rpcAttemptEnd struct {
-	status     *status.Status
-	contextErr error
+	status            *status.Status
+	contextErr        error
+	currentContextErr func() error
+}
+
+func (c *rpcCompletion) contextError(ctx context.Context, finalStatus *status.Status) error {
+	attempt := c.attempt.Load()
+	if attempt == nil {
+		return ctx.Err()
+	}
+	// A canceled retry backoff can return the same code and description
+	// as an earlier server attempt. Match the actual status instance.
+	if attempt.status == finalStatus {
+		return attempt.contextErr
+	}
+	// A gRPC method deadline can expire during retry backoff without another stats.End event.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+
+	return attempt.currentContextErr()
 }
 
 func observeRPCCompletion(ctx context.Context, opts []grpc.CallOption) (context.Context, []grpc.CallOption) {
@@ -90,15 +105,10 @@ func observeRPCCompletion(ctx context.Context, opts []grpc.CallOption) (context.
 			return
 		}
 		observed := RPCError{Err: err}
-		ctxErr := ctx.Err()
 		if finalStatus, ok := status.FromError(err); ok {
 			observed.transportStatus = finalStatus
-			if attempt := completion.attempt.Load(); attempt != nil && attempt.status == finalStatus {
-				// Match the status instance. A canceled retry backoff can return
-				// the same code and description as an earlier server attempt.
-				ctxErr = attempt.contextErr
-			}
-			if ctxErr != nil && status.FromContextError(ctxErr).Code() == finalStatus.Code() {
+			if ctxErr := completion.contextError(ctx, finalStatus); ctxErr != nil &&
+				status.FromContextError(ctxErr).Code() == finalStatus.Code() {
 				observed.Err = ctxErr
 			}
 		}
@@ -148,7 +158,9 @@ func (rpcCompletionStats) HandleRPC(ctx context.Context, event stats.RPCStats) {
 	case *stats.End:
 		// Record timing and the actual RPC context before user stats handlers run.
 		attemptStatus, _ := status.FromError(event.Error)
-		completion.attempt.Store(&rpcAttemptEnd{status: attemptStatus, contextErr: ctx.Err()})
+		completion.attempt.Store(&rpcAttemptEnd{
+			status: attemptStatus, contextErr: ctx.Err(), currentContextErr: ctx.Err,
+		})
 	case *stats.InPayload:
 		result, ok := event.Payload.(operation.Status)
 		if !ok {
