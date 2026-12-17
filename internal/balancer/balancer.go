@@ -561,11 +561,9 @@ func (b *Balancer) selectConnection(ctx context.Context) (*balancerConn, error) 
 
 	if nodeID, ok := endpoint.ContextNodeID(ctx); ok {
 		strict := !endpoint.ContextFallback(ctx)
-		if connection := state.connByNodeID[nodeID]; connection != nil {
-			reason := connection.banned.reasons.Load()
-			if reason == 0 || reason == banOverload && strict {
-				return connection, nil
-			}
+		connection := state.connByNodeID[nodeID]
+		if connection != nil && connection.banned.allowsPin(strict) {
+			return connection, nil
 		}
 		if strict {
 			return nil, xerrors.WithStackTrace(fmt.Errorf("%w: pinned node %d is not available", ErrNoEndpoints, nodeID))
@@ -605,8 +603,7 @@ func (b *Balancer) markBanned(connection *balancerConn, reason uint32) bool {
 
 	current := b.connections()
 	candidate := current.byKey(connection.Endpoint().Key())
-	// Keep every cause until discovery clears the ban. A late overload must not undo a failure.
-	if candidate == nil || candidate.first != connection.first || candidate.banned.reasons.Or(reason) != 0 {
+	if candidate == nil || candidate.first != connection.first || !candidate.banned.add(reason) {
 		return false
 	}
 	if candidate.priority.Excluded ||

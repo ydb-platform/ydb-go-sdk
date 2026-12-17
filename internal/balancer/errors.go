@@ -85,32 +85,7 @@ func BanOnSessionCreate(ctx context.Context) context.Context {
 	return BanOnContextDeadlineExceeded(ctx)
 }
 
-func IsBadConn(ctx context.Context, err error, ignoreCodes ...grpcCodes.Code) bool {
-	return classifyBan(ctx, err, ignoreCodes...) != 0
-}
-
-// A request or response size limit says nothing about endpoint health.
-func isSizeLimit(message string) bool {
-	return strings.Contains(message, "metadata size exceeds ") ||
-		strings.Contains(message, " message larger than max") ||
-		strings.Contains(message, "message after decompression larger than max") ||
-		strings.Contains(message, "grpc: message too large (")
-}
-
 func classifyBan(ctx context.Context, err error, ignoreCodes ...grpcCodes.Code) uint32 {
-	if transport := xerrors.TransportError(err); transport != nil {
-		code := grpcCodes.Code(transport.Code())
-		if !slices.Contains(ignoreCodes, code) {
-			switch {
-			case slices.Contains(badCodes, code):
-				return banFailure
-			case code == grpcCodes.ResourceExhausted && transport.Type() == xerrors.TypeRetryable &&
-				!isSizeLimit(grpcStatus.Convert(transport).Message()):
-				return banOverload
-			}
-		}
-	}
-
 	operationErrorCodes, _ := ctx.Value(ctxBanOnOperationError{}).(operationErrorCodesType)
 
 	if len(operationErrorCodes) > 0 && xerrors.IsOperationError(err, operationErrorCodes...) {
@@ -119,6 +94,23 @@ func classifyBan(ctx context.Context, err error, ignoreCodes ...grpcCodes.Code) 
 
 	banOnContextDeadlineExceeded, has := ctx.Value(ctxBanOnContextDeadlineExceeded{}).(bool)
 	if has && banOnContextDeadlineExceeded && xerrors.Is(err, context.DeadlineExceeded) {
+		return banFailure
+	}
+
+	transport := xerrors.TransportError(err)
+	if transport == nil {
+		return 0
+	}
+	code := grpcCodes.Code(transport.Code())
+	switch {
+	case slices.Contains(ignoreCodes, code):
+		return 0
+	case code == grpcCodes.ResourceExhausted:
+		if transport.Type() == xerrors.TypeRetryable &&
+			!strings.Contains(grpcStatus.Convert(transport).Message(), "metadata size exceeds ") {
+			return banOverload
+		}
+	case slices.Contains(badCodes, code):
 		return banFailure
 	}
 

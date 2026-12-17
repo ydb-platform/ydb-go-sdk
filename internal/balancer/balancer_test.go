@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"path"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -1196,6 +1197,91 @@ func TestPessimizationOnOverloaded(t *testing.T) {
 					require.True(t, selected.banned.Load())
 				}
 			}
+		})
+	}
+}
+
+func TestResourceExhaustedEndpointSelection(t *testing.T) {
+	for _, tt := range []struct {
+		name, message string
+		limit         int
+		ignore        []codes.Code
+		next          string
+	}{
+		{"overload", "node overloaded", 0, nil, "node-2"},
+		{"replace active node", "node overloaded", 1, nil, "node-2"},
+		{"excluded code", "node overloaded", 1, []codes.Code{codes.ResourceExhausted}, "node-1"},
+		{"message size", "SERVER: Received message larger than max (200 vs. 100)", 1, nil, "node-1"},
+		{"metadata size", "received initial metadata size exceeds hard limit", 1, nil, "node-1"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var targets []string
+			rpcErr := status.Error(codes.ResourceExhausted, tt.message)
+			b := newTestBalancer(t, config.New(
+				config.WithBalancer(userBalancers.WithMaxConnections(userBalancers.RandomChoice(), tt.limit)),
+				config.ExcludeGRPCCodesForPessimization(tt.ignore...),
+				config.WithGrpcOptions(grpc.WithUnaryInterceptor(func(
+					_ context.Context, _ string, _, _ any, cc *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption,
+				) error {
+					targets = append(targets, path.Base(cc.Target()))
+
+					return rpcErr
+				})),
+			))
+			b.shuffle = noShuffle
+			require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), locationEndpoints("a", "a"), ""))
+			b.connections().intN = func(int) int { return 0 }
+
+			err := b.Invoke(t.Context(), "/test", nil, nil)
+			require.True(t, xerrors.IsTransportError(err, codes.ResourceExhausted), "%v", err)
+			rpcErr = nil
+			require.NoError(t, b.Invoke(t.Context(), "/test", nil, nil))
+			require.Equal(t, []string{"node-1", tt.next}, targets)
+		})
+	}
+}
+
+func TestStrictNodeIDStreamCanRetryOverloadedOwner(t *testing.T) {
+	ctx := endpoint.WithNodeID(t.Context(), 1, endpoint.WithFallback(false))
+	inner := mock.NewMockClientStream(gomock.NewController(t))
+	b := newRPCBalancer(t, grpc.WithStreamInterceptor(func(
+		_ context.Context, _ *grpc.StreamDesc, cc *grpc.ClientConn, _ string, _ grpc.Streamer, _ ...grpc.CallOption,
+	) (grpc.ClientStream, error) {
+		require.Equal(t, "node1:2135", path.Base(cc.Target()))
+
+		return inner, nil
+	}))
+	desc := &grpc.StreamDesc{ServerStreams: true}
+	stream, err := b.NewStream(ctx, desc, "/test")
+	require.NoError(t, err)
+	inner.EXPECT().RecvMsg(nil).Return(status.Error(codes.ResourceExhausted, "node overloaded"))
+	inner.EXPECT().Trailer().Return(nil)
+	require.True(t, xerrors.IsTransportError(stream.RecvMsg(nil), codes.ResourceExhausted))
+
+	selected, err := b.nextConn(endpoint.WithNodeID(t.Context(), 1))
+	require.NoError(t, err)
+	require.EqualValues(t, 2, selected.NodeID())
+	_, err = b.NewStream(ctx, desc, "/test")
+	require.NoError(t, err)
+}
+
+func TestStrictNodeIDRejectsFailedOwner(t *testing.T) {
+	overload := status.Error(codes.ResourceExhausted, "node overloaded")
+	failure := status.Error(codes.Unavailable, "unavailable")
+	for name, causes := range map[string][]error{
+		"failure after overload": {overload, failure},
+		"late overload":          {failure, overload},
+		"deadline and overload":  {errors.Join(context.DeadlineExceeded, overload)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newRPCBalancer(t)
+			ctx := endpoint.WithNodeID(t.Context(), 1, endpoint.WithFallback(false))
+			owner := b.connections().connByNodeID[1]
+			for _, cause := range causes {
+				b.banOnError(BanOnSessionCreate(ctx), owner, cause)
+			}
+			_, err := b.nextConn(ctx)
+			require.ErrorIs(t, err, ErrNoEndpoints)
 		})
 	}
 }
