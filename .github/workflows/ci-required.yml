@@ -1,9 +1,32 @@
 name: CI required
+run-name: >-
+  ${{ format('PR #{0} / {1} / {2} / {3}', github.event.number, github.event.action,
+      github.event.label.name || '-', github.event.pull_request.updated_at) }}
 
 on:
   pull_request:
     branches: [master]
-    types: [opened, reopened, synchronize, labeled, unlabeled]
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - labeled
+      - unlabeled
+      - ready_for_review
+      - converted_to_draft
+      - edited
+      - assigned
+      - unassigned
+      - review_requested
+      - review_request_removed
+      - locked
+      - unlocked
+      - milestoned
+      - demilestoned
+      - enqueued
+      - dequeued
+      - auto_merge_enabled
+      - auto_merge_disabled
 
 permissions:
   actions: read
