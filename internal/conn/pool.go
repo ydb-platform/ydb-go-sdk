@@ -111,7 +111,7 @@ func (c *Conn) getOrCreateChannel() (*grpc.ClientConn, error) {
 func (p *Pool) newChannel(e endpoint.Endpoint) (*grpc.ClientConn, error) {
 	options := slices.Concat(p.dialOptions, []grpc.DialOption{
 		grpc.WithStatsHandler(statsHandler{endpoint: e, trace: p.trace}),
-		grpc.WithChainStreamInterceptor(FallbackCodecStreamInterceptor),
+		grpc.WithChainStreamInterceptor(FallbackCodecStreamInterceptor, observeStreamFinish),
 	})
 	if overrideHost := e.OverrideHost(); overrideHost != "" {
 		options = append(options, grpc.WithAuthority(overrideHost))

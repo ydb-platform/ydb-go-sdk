@@ -3,6 +3,7 @@ package conn
 import (
 	"context"
 	"io"
+	"slices"
 
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 	"google.golang.org/grpc"
@@ -15,6 +16,25 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/stack"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 )
+
+type streamFinishObserverKey struct{}
+
+// WithStreamFinishObserver installs an observer that runs before gRPC finish callbacks on pooled channels.
+func WithStreamFinishObserver(ctx context.Context, observe func(error)) context.Context {
+	return context.WithValue(ctx, streamFinishObserverKey{}, observe)
+}
+
+func observeStreamFinish(
+	ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string,
+	streamer grpc.Streamer, opts ...grpc.CallOption,
+) (grpc.ClientStream, error) {
+	if observe, ok := ctx.Value(streamFinishObserverKey{}).(func(error)); ok {
+		// At this point gRPC has merged channel defaults and per-call options.
+		opts = slices.Concat([]grpc.CallOption{grpc.OnFinish(observe)}, opts)
+	}
+
+	return streamer(ctx, desc, cc, method, opts...)
+}
 
 type grpcClientStream struct {
 	parentConn *Conn

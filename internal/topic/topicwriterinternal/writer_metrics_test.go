@@ -152,8 +152,8 @@ func TestWriterCounterEventsSkipPartitionWriters(t *testing.T) {
 	require.NoError(t, w.WriteInternal(ctx, newTestMessagesWithContent(1)))
 	require.NoError(t, w.queue.AcksReceived([]rawtopicwriter.WriteAck{{SeqNo: 1}}))
 	failure := status.Error(codes.Unavailable, "partition session unavailable")
-	w.reportReconnectDecision(ctx, true, failure, connectionTimeout{})
-	w.reportReconnectDecision(ctx, false, failure, connectionTimeout{})
+	w.reportReconnectDecision(ctx, true, failure, streamFailure{})
+	w.reportReconnectDecision(ctx, false, failure, streamFailure{})
 }
 
 func TestWriterCloseReturnsWhileAcknowledgementMetricIsRecording(t *testing.T) {
@@ -327,7 +327,7 @@ func TestWriterWithoutSessionErrorHookSkipsTimeoutClassification(t *testing.T) {
 	ctx := xtest.Context(t)
 	err := errors.Join(context.Canceled, xerrors.Transport(status.Error(codes.Canceled, "init canceled")))
 	allocs := testing.AllocsPerRun(100, func() {
-		w.reportReconnectDecision(ctx, true, err, connectionTimeout{elapsed: true, duringInitSend: true})
+		w.reportReconnectDecision(ctx, true, err, streamFailure{connectTimedOut: true, initSendTimedOut: true})
 	})
 	require.Zero(t, allocs, "timeout classification allocated without a subscriber")
 }

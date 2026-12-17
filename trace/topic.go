@@ -163,7 +163,7 @@ type (
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnWriterAcceptedMessages func(TopicWriterAcceptedMessagesInfo)
 		// OnWriterWrittenMessages runs synchronously when a single writer matches acknowledgements,
-		// including transactional acknowledgements.
+		// including transactional acknowledgements. A waiting Write, Flush, or Close can return before the hook completes.
 		// To request shutdown, signal the writer's owner and return.
 		//
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
@@ -370,7 +370,8 @@ type (
 		Error  error
 	}
 
-	// TopicWriterInfo identifies a topic writer in single-writer mode.
+	// TopicWriterInfo identifies a topic writer in single-writer mode. Events carrying this
+	// information exclude multiwriters and their internal sessions.
 	//
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicWriterInfo struct {

@@ -7,7 +7,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/ydb-platform/ydb-go-genproto/Ydb_Topic_V1"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Topic"
-	"google.golang.org/grpc"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicreader"
@@ -142,16 +141,7 @@ func (c *Client) StreamWrite(
 	ctxStreamLifeTime context.Context,
 	tracer *trace.Topic,
 ) (*rawtopicwriter.StreamWriter, error) {
-	logCtx := ctxStreamLifeTime
-	writer := &rawtopicwriter.StreamWriter{Tracer: tracer, LogContext: &logCtx}
-	var opts []grpc.CallOption
-	if tracer != nil && tracer.OnWriterSessionError != nil {
-		opts = append(opts, grpc.OnFinish(func(err error) {
-			// Observe the status before Conn.NewStream's finish trace can delay its delivery.
-			writer.RecordServerCancellation(ctxStreamLifeTime, err)
-		}))
-	}
-	protoResp, err := c.service.StreamWrite(ctxStreamLifeTime, opts...)
+	protoResp, err := c.service.StreamWrite(ctxStreamLifeTime)
 	if err != nil {
 		return nil, xerrors.WithStackTrace(
 			xerrors.Wrap(
@@ -160,13 +150,18 @@ func (c *Client) StreamWrite(
 		)
 	}
 
+	var ep endpoint.Endpoint
 	if withEp, ok := protoResp.(interface{ Endpoint() endpoint.Endpoint }); ok {
-		writer.PeerEndpoint = withEp.Endpoint()
+		ep = withEp.Endpoint()
 	}
-	writer.Stream = protoResp
-	writer.InternalStreamID = uuid.New().String()
 
-	return writer, nil
+	return &rawtopicwriter.StreamWriter{
+		Stream:           protoResp,
+		Tracer:           tracer,
+		InternalStreamID: uuid.New().String(),
+		LogContext:       &ctxStreamLifeTime,
+		PeerEndpoint:     ep,
+	}, nil
 }
 
 func (c *Client) UpdateOffsetsInTransaction(

@@ -10,8 +10,6 @@ import (
 
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Topic"
-	grpcCodes "google.golang.org/grpc/codes"
-	grpcStatus "google.golang.org/grpc/status"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
@@ -30,8 +28,7 @@ type GrpcStream interface {
 }
 
 type StreamWriter struct {
-	readCounter        atomic.Int32
-	serverCancellation atomic.Pointer[error]
+	readCounter atomic.Int32
 
 	sendCloseMtx sync.Mutex
 	Stream       GrpcStream
@@ -48,22 +45,6 @@ type StreamWriter struct {
 
 // Endpoint returns the endpoint this stream is connected to (for logging).
 func (w *StreamWriter) Endpoint() endpoint.Endpoint { return w.PeerEndpoint }
-
-// RecordServerCancellation records a gRPC Canceled status observed while the stream context is active.
-func (w *StreamWriter) RecordServerCancellation(ctx context.Context, err error) {
-	if ctx.Err() == nil && grpcStatus.Code(err) == grpcCodes.Canceled {
-		w.serverCancellation.Store(&err)
-	}
-}
-
-// ServerCancellation returns the Canceled status observed before a local cancellation, if any.
-func (w *StreamWriter) ServerCancellation() error {
-	if err := w.serverCancellation.Load(); err != nil {
-		return *err
-	}
-
-	return nil
-}
 
 //nolint:funlen
 func (w *StreamWriter) Recv() (ServerMessage, error) {

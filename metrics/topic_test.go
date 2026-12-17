@@ -207,9 +207,12 @@ func TestTransactionalTopicWriterCountsAcknowledgementBeforeRollback(t *testing.
 			publishMetric := sync.OnceFunc(func() { close(counted) })
 			opts := append(tc.options, topicoptions.WithWriterWaitServerAck(true))
 			if tc.wantMetrics {
-				opts = append(opts, topicoptions.WithWriterTrace(trace.Topic{
-					OnWriterWrittenMessages: func(trace.TopicWriterWrittenMessagesInfo) { publishMetric() },
-				}))
+				opts = append(opts,
+					topicoptions.WithWriterName("billing"),
+					topicoptions.WithWriterTrace(trace.Topic{
+						OnWriterWrittenMessages: func(trace.TopicWriterWrittenMessagesInfo) { publishMetric() },
+					}),
+				)
 			}
 			writer, err := db.Topic().StartTransactionalWriter(transaction, "orders", opts...)
 			require.NoError(t, err)
@@ -223,7 +226,7 @@ func TestTransactionalTopicWriterCountsAcknowledgementBeforeRollback(t *testing.
 				return
 			}
 			labels := map[string]string{
-				"endpoint": db.Endpoint(), "database": db.Name(), "topic": "/local/orders", "writer_name": "default",
+				"endpoint": db.Endpoint(), "database": db.Name(), "topic": "/local/orders", "writer_name": "billing",
 			}
 			require.Equal(t, float64(1), registry.value("ydb.topic.writer.sending.messages", labels))
 			require.Equal(t, float64(len(payload)), registry.value("ydb.topic.writer.sending.bytes", labels))
@@ -364,18 +367,24 @@ func TestTopicWriterSessionErrorWhenInitSendTimesOut(t *testing.T) {
 }
 
 func TestTopicWriterReportsServerCancellationBeforeLocalTimeout(t *testing.T) {
+	const (
+		closeSend = iota
+		writerSendTrace
+		driverSendTrace
+		driverFinishTrace
+		defaultFinishCallback
+	)
 	for _, tc := range []struct {
-		name       string
-		duringSend bool
-		inDriver   bool
-		inFinish   bool
-		direct     bool
+		name   string
+		delay  int
+		direct bool
 	}{
-		{name: "timer expires during cleanup"},
-		{name: "timer expires in the send trace", duringSend: true},
-		{name: "timer expires in the driver send trace", duringSend: true, inDriver: true},
-		{name: "timer expires in the stream finish trace", inFinish: true},
-		{name: "timer expires in the direct probe finish trace", inFinish: true, direct: true},
+		{name: "timer expires during cleanup", delay: closeSend},
+		{name: "timer expires in the send trace", delay: writerSendTrace},
+		{name: "timer expires in the driver send trace", delay: driverSendTrace},
+		{name: "timer expires in the stream finish trace", delay: driverFinishTrace},
+		{name: "timer expires in the direct probe finish trace", delay: driverFinishTrace, direct: true},
+		{name: "timer expires in the default gRPC finish callback", delay: defaultFinishCallback},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -394,30 +403,31 @@ func TestTopicWriterReportsServerCancellationBeforeLocalTimeout(t *testing.T) {
 				WithTraces(recordingConfig{registry: registry, details: trace.TopicWriterStreamLifeCycleEvents}),
 			}
 			var writerTrace trace.Topic
-			if tc.duringSend {
+			if tc.delay == writerSendTrace || tc.delay == driverSendTrace {
 				driverOptions = append(driverOptions, ydb.With(config.WithGrpcOptions(
-					grpc.WithChainStreamInterceptor(receiveTopicServerErrorDuringSend),
+					grpc.WithChainStreamInterceptor(cancelTopicInitDuringSend),
 				)))
-				if tc.inDriver {
-					driverOptions = append(driverOptions, ydb.WithTraceDriver(trace.Driver{
-						OnConnStreamSendMsg: func(
-							info trace.DriverConnStreamSendMsgStartInfo,
-						) func(trace.DriverConnStreamSendMsgDoneInfo) {
-							return func(result trace.DriverConnStreamSendMsgDoneInfo) {
-								if observeServerCancellation(*info.Context, result.Error) {
-									<-(*info.Context).Done()
-								}
+			}
+			switch tc.delay {
+			case driverSendTrace:
+				driverOptions = append(driverOptions, ydb.WithTraceDriver(trace.Driver{
+					OnConnStreamSendMsg: func(
+						info trace.DriverConnStreamSendMsgStartInfo,
+					) func(trace.DriverConnStreamSendMsgDoneInfo) {
+						return func(result trace.DriverConnStreamSendMsgDoneInfo) {
+							if observeServerCancellation(*info.Context, result.Error) {
+								<-(*info.Context).Done()
 							}
-						},
-					}))
-				} else {
-					writerTrace.OnWriterSentGRPCMessage = func(info trace.TopicWriterSentGRPCMessageInfo) {
-						if observeServerCancellation(*info.Context, info.Error) {
-							<-(*info.Context).Done()
 						}
+					},
+				}))
+			case writerSendTrace:
+				writerTrace.OnWriterSentGRPCMessage = func(info trace.TopicWriterSentGRPCMessageInfo) {
+					if observeServerCancellation(*info.Context, info.Error) {
+						<-(*info.Context).Done()
 					}
 				}
-			} else if tc.inFinish {
+			case driverFinishTrace:
 				driverOptions = append(driverOptions, ydb.WithTraceDriver(trace.Driver{
 					OnConnStreamFinish: func(info trace.DriverConnStreamFinishInfo) {
 						if observeServerCancellation(info.Context, info.Error) {
@@ -425,7 +435,24 @@ func TestTopicWriterReportsServerCancellationBeforeLocalTimeout(t *testing.T) {
 						}
 					},
 				}))
-			} else {
+			case defaultFinishCallback:
+				var request atomic.Pointer[context.Context]
+				driverOptions = append(driverOptions,
+					ydb.WithTraceDriver(trace.Driver{
+						OnConnNewStream: func(info trace.DriverConnNewStreamStartInfo) func(trace.DriverConnNewStreamDoneInfo) {
+							streamCtx := *info.Context
+							request.Store(&streamCtx)
+
+							return nil
+						},
+					}),
+					ydb.With(config.WithGrpcOptions(grpc.WithDefaultCallOptions(grpc.OnFinish(func(err error) {
+						if streamCtx := request.Load(); streamCtx != nil && observeServerCancellation(*streamCtx, err) {
+							<-(*streamCtx).Done()
+						}
+					})))),
+				)
+			case closeSend:
 				driverOptions = append(driverOptions, ydb.WithTraceDriver(trace.Driver{
 					OnConnStreamCloseSend: func(
 						info trace.DriverConnStreamCloseSendStartInfo,
@@ -461,6 +488,113 @@ func TestTopicWriterReportsServerCancellationBeforeLocalTimeout(t *testing.T) {
 			require.Equal(t, float64(1), registry.value("ydb.topic.writer.session.errors", labels))
 		})
 	}
+}
+
+func TestTopicWriterReportsObservedCancellationWhenStreamOpenFails(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		direct      bool
+		returnError bool
+	}{
+		{name: "first send sees EOF"},
+		{name: "direct probe first send sees EOF", direct: true},
+		{name: "opener returns an error after the deadline", returnError: true},
+		{name: "direct probe opener returns an error after the deadline", direct: true, returnError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			registry := newRecordingRegistry()
+			dsn := topicmock.GrpcMockTopicConnString(fixenv.New(t), &cancellingTopicWriterTestServer{beforeInit: true})
+			var observed atomic.Bool
+			db, err := ydb.Open(ctx, dsn,
+				WithTraces(recordingConfig{registry: registry, details: trace.TopicWriterStreamLifeCycleEvents}),
+				ydb.WithTraceDriver(trace.Driver{
+					OnConnStreamFinish: func(info trace.DriverConnStreamFinishInfo) {
+						if info.Context.Err() == nil && grpcStatus.Code(info.Error) == grpcCodes.Canceled {
+							observed.Store(true)
+							if tc.returnError {
+								<-info.Context.Done()
+							}
+						}
+					},
+				}),
+				ydb.With(config.WithGrpcOptions(grpc.WithChainStreamInterceptor(func(
+					ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string,
+					streamer grpc.Streamer, opts ...grpc.CallOption,
+				) (grpc.ClientStream, error) {
+					stream, err := streamer(ctx, desc, cc, method, opts...)
+					if err != nil || !strings.HasSuffix(method, "/StreamWrite") {
+						return stream, err
+					}
+					if tc.returnError {
+						return nil, stream.RecvMsg(&Ydb_Topic.StreamWriteMessage_FromServer{})
+					}
+					_, _ = stream.Header()
+
+					return stream, nil
+				}))),
+			)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close(context.Background()) })
+			writer, err := db.Topic().StartWriter("orders",
+				topicoptions.WithWriterConnectTimeout(600*time.Millisecond),
+				topicoptions.WithWriterStartTimeout(-1),
+				topicoptions.WithWriterDirectWrite(tc.direct),
+			)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = writer.Close(context.Background()) })
+
+			err = writer.WaitInit(ctx)
+			if tc.returnError {
+				require.ErrorIs(t, err, context.Canceled)
+			} else {
+				require.ErrorIs(t, err, io.EOF)
+			}
+			require.True(t, observed.Load())
+			labels := map[string]string{
+				"endpoint": db.Endpoint(), "database": db.Name(), "topic": "/local/orders", "writer_name": "default",
+				"retry_decision": "stop", "status_code": "Canceled", "error_type": "transport_error",
+			}
+			require.Equal(t, float64(1), registry.value("ydb.topic.writer.session.errors", labels))
+		})
+	}
+}
+
+func TestTopicWriterReportsObservedStatusWhenActiveSendReturnsEOF(t *testing.T) {
+	ctx := t.Context()
+	registry := newRecordingRegistry()
+	cancelSession := make(chan struct{})
+	dsn := topicmock.GrpcMockTopicConnString(fixenv.New(t), &cancellingTopicWriterTestServer{afterInit: cancelSession})
+	observed := make(chan struct{})
+	db, err := ydb.Open(ctx, dsn,
+		WithTraces(recordingConfig{registry: registry, details: trace.TopicWriterStreamLifeCycleEvents}),
+		ydb.WithTraceDriver(trace.Driver{
+			OnConnStreamFinish: func(info trace.DriverConnStreamFinishInfo) {
+				if info.Context.Err() == nil && grpcStatus.Code(info.Error) == grpcCodes.PermissionDenied {
+					close(observed)
+					<-info.Context.Done()
+				}
+			},
+		}),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close(context.Background()) })
+	writer, err := db.Topic().StartWriter("orders",
+		topicoptions.WithWriterStartTimeout(-1), topicoptions.WithWriterWaitServerAck(true),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = writer.Close(context.Background()) })
+	require.NoError(t, writer.WaitInit(ctx))
+
+	close(cancelSession)
+	xtest.WaitChannelClosed(t, observed)
+	err = writer.Write(ctx, topicwriter.Message{Data: strings.NewReader("message")})
+	require.ErrorIs(t, err, io.EOF)
+	labels := map[string]string{
+		"endpoint": db.Endpoint(), "database": db.Name(), "topic": "/local/orders", "writer_name": "default",
+		"retry_decision": "stop", "status_code": "PermissionDenied", "error_type": "transport_error",
+	}
+	require.Equal(t, float64(1), registry.value("ydb.topic.writer.session.errors", labels))
 }
 
 func TestTopicWriterSessionErrorsFollowDetailChanges(t *testing.T) {
@@ -1198,37 +1332,49 @@ func (s cancelTopicInitStream) SendMsg(any) error {
 	return s.err
 }
 
-func receiveTopicServerErrorDuringSend(
+func cancelTopicInitDuringSend(
 	ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string,
 	streamer grpc.Streamer, opts ...grpc.CallOption,
 ) (grpc.ClientStream, error) {
 	stream, err := streamer(ctx, desc, cc, method, opts...)
 	if err == nil && strings.HasSuffix(method, "/StreamWrite") {
-		return readTopicInitErrorStream{ClientStream: stream}, nil
+		return cancelledTopicInitStream{ClientStream: stream}, nil
 	}
 
 	return stream, err
 }
 
-type readTopicInitErrorStream struct {
+type cancelledTopicInitStream struct {
 	grpc.ClientStream
 }
 
-func (s readTopicInitErrorStream) SendMsg(message any) error {
-	if err := s.ClientStream.SendMsg(message); err != nil {
-		return err
-	}
-
-	return s.ClientStream.RecvMsg(&Ydb_Topic.StreamWriteMessage_FromServer{})
+func (cancelledTopicInitStream) SendMsg(any) error {
+	return grpcStatus.Error(grpcCodes.Canceled, "interceptor cancelled the init send")
 }
 
 type cancellingTopicWriterTestServer struct {
 	Ydb_Topic_V1.UnimplementedTopicServiceServer
+
+	beforeInit bool
+	afterInit  <-chan struct{}
 }
 
-func (*cancellingTopicWriterTestServer) StreamWrite(stream Ydb_Topic_V1.TopicService_StreamWriteServer) error {
-	if _, err := stream.Recv(); err != nil {
-		return err
+func (s *cancellingTopicWriterTestServer) StreamWrite(stream Ydb_Topic_V1.TopicService_StreamWriteServer) error {
+	if !s.beforeInit {
+		if _, err := stream.Recv(); err != nil {
+			return err
+		}
+	}
+	if s.afterInit != nil {
+		if err := sendTopicTestWriterInit(stream); err != nil {
+			return err
+		}
+		select {
+		case <-s.afterInit:
+			return grpcStatus.Error(grpcCodes.PermissionDenied, "server denied the active session")
+		case <-stream.Context().Done():
+			return stream.Context().Err()
+		}
 	}
 
 	return grpcStatus.Error(grpcCodes.Canceled, "server cancelled the write session")
@@ -1289,12 +1435,7 @@ func (s *topicWriterTestServer) StreamWrite(stream Ydb_Topic_V1.TopicService_Str
 
 		return stream.Context().Err()
 	}
-	if err := stream.Send(&Ydb_Topic.StreamWriteMessage_FromServer{
-		Status: Ydb.StatusIds_SUCCESS,
-		ServerMessage: &Ydb_Topic.StreamWriteMessage_FromServer_InitResponse{
-			InitResponse: &Ydb_Topic.StreamWriteMessage_InitResponse{SessionId: "test"},
-		},
-	}); err != nil {
+	if err := sendTopicTestWriterInit(stream); err != nil {
 		return err
 	}
 	if s.failed.CompareAndSwap(false, true) {
@@ -1343,6 +1484,15 @@ func (s *topicWriterTestServer) StreamWrite(stream Ydb_Topic_V1.TopicService_Str
 			return err
 		}
 	}
+}
+
+func sendTopicTestWriterInit(stream Ydb_Topic_V1.TopicService_StreamWriteServer) error {
+	return stream.Send(&Ydb_Topic.StreamWriteMessage_FromServer{
+		Status: Ydb.StatusIds_SUCCESS,
+		ServerMessage: &Ydb_Topic.StreamWriteMessage_FromServer_InitResponse{
+			InitResponse: &Ydb_Topic.StreamWriteMessage_InitResponse{SessionId: "test"},
+		},
+	})
 }
 
 func sendTopicTestInit(stream Ydb_Topic_V1.TopicService_StreamReadServer) error {
