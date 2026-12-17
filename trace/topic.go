@@ -129,6 +129,10 @@ type (
 		OnWriterInitStream func(TopicWriterInitStreamStartInfo) func(TopicWriterInitStreamDoneInfo)
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnWriterClose func(TopicWriterCloseStartInfo) func(TopicWriterCloseDoneInfo)
+		// OnWriterSessionError reports session failures in single-writer mode, including transactional writers.
+		//
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnWriterSessionError func(TopicWriterSessionErrorInfo)
 
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnWriterBeforeCommitTransaction func(
@@ -154,6 +158,16 @@ type (
 		OnWriterReceiveGRPCMessage func(TopicWriterReceiveGRPCMessageInfo)
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnWriterReadUnknownGrpcMessage func(TopicOnWriterReadUnknownGrpcMessageInfo)
+		// OnWriterAcceptedMessages reports message admission in single-writer mode, including transactional writers.
+		//
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnWriterAcceptedMessages func(TopicWriterAcceptedMessagesInfo)
+		// OnWriterWrittenMessages runs synchronously when a single writer matches acknowledgements,
+		// including transactional acknowledgements.
+		// Close waits for this hook to return. To request shutdown, signal the writer's owner and return.
+		//
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnWriterWrittenMessages func(TopicWriterWrittenMessagesInfo)
 
 		// TopicListenerEvents
 
@@ -352,6 +366,40 @@ type (
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicReaderSessionErrorInfo struct {
 		Reader TopicReaderInfo
+		Retry  bool
+		Error  error
+	}
+
+	// TopicWriterInfo identifies a topic writer in single-writer mode.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicWriterInfo struct {
+		Topic      string
+		WriterName string
+	}
+
+	// TopicWriterAcceptedMessagesInfo reports messages a writer accepted into its queue in single-writer mode.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicWriterAcceptedMessagesInfo struct {
+		Writer        TopicWriterInfo
+		MessagesCount int
+		BytesSize     int64
+	}
+
+	// TopicWriterWrittenMessagesInfo reports queued messages acknowledged by the server in single-writer mode.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicWriterWrittenMessagesInfo struct {
+		Writer        TopicWriterInfo
+		MessagesCount int
+	}
+
+	// TopicWriterSessionErrorInfo reports a session failure and whether the writer retries or stops in single-writer mode.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicWriterSessionErrorInfo struct {
+		Writer TopicWriterInfo
 		Retry  bool
 		Error  error
 	}

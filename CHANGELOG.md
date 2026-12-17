@@ -1,3 +1,4 @@
+* Added counters for accepted messages and bytes, acknowledged messages, and session errors for topic writers in single-writer mode, including transactional writers. Multiwriter mode omits these counters. See [METRICS.md](METRICS.md).
 * Fixed multi-partition topic writers (`topicoptions.WithWriteToManyPartitions`) leaving active and idle sessions open when closing another partition failed.
 
 ## v3.159.7

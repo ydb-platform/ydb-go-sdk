@@ -22,3 +22,24 @@ The SDK uses `metrics.RegistryWithDescriptors` on the scoped topic reader regist
 Message and byte counters use one `Add(int64)` or `Add(float64)` call per positive update. Counters implementing only `Inc()` receive session-error updates, one per decision. The SDK records metrics synchronously while receiving data, delivering messages to the application, or handling a failed session. Custom registry methods must return promptly without panicking or calling driver, reader, or listener lifecycle methods such as `Close`.
 
 The OpenTelemetry adapter v0.11.1 implements only `Inc()` and exports session errors with legacy naming. Exporting the three volume counters and the canonical names and units requires the pending [OpenTelemetry adapter change](https://github.com/ydb-platform/ydb-go-sdk-otel/pull/37).
+
+# Topic writer metrics
+
+`StartWriter` and `StartTransactionalWriter` report four cumulative counters in single-writer mode. `topicoptions.WithWriteToManyPartitions` disables these counters in both ordinary and transactional mode.
+
+Each series carries the configured `endpoint`, normalized `database` and `topic` paths, and `writer.name`. A relative topic path resolves against the database. Use `topicoptions.WithWriterName` to set the name in single-writer mode. An empty or omitted name becomes `default`. Writers with identical labels contribute to the same series.
+
+| Counter | Unit | Additional labels | What it counts |
+| --- | --- | --- | --- |
+| `ydb.topic.writer.sending.messages` | `{message}` | | Messages the writer accepted into its queue |
+| `ydb.topic.writer.sending.bytes` | `By` | | Uncompressed payload bytes of accepted messages, excluding metadata and protocol overhead |
+| `ydb.topic.writer.written.messages` | `{message}` | | Accepted messages acknowledged by the server, including skipped and transactional acknowledgements |
+| `ydb.topic.writer.session.errors` | `{error}` | `retry_decision`, `status_code`, `error.type` | Session failures for which the SDK decides to retry or stop |
+
+Each message counts once when the writer accepts it, even if it is resent after a reconnect or the write times out waiting for an acknowledgement. Rejected writes are not counted. A transactional acknowledgement counts when the server accepts the message in the transaction, before the transaction commits.
+
+Session errors use the labels and classification described above for listeners. For retries within a session, the writer counts a retry when the backoff completes and the next connection attempt starts. If shutdown cancels the backoff, the writer skips that retry event. A successful `Close` waits for queued messages to be acknowledged and for the corresponding `written.messages` updates to finish. During this wait, session failures can still count as retries or stops. A failure the writer produces locally, such as a request it cannot build, counts with the decision it causes.
+
+Writer trace hooks run synchronously. To request shutdown from `OnWriterWrittenMessages`, signal the goroutine that owns the writer and return. The owner can then call `Close`, which waits for this hook to finish.
+
+`metrics.WithTraces` checks the current topic writer detail mask for each writer event. Updating the mask takes effect for active writers. `trace.TopicWriterStreamEvents` enables the sending and written counters, and `trace.TopicWriterStreamLifeCycleEvents` enables session errors. Writers use the scoped topic writer registry for descriptors when available, then fall back to the registry passed to `metrics.WithTraces`. Writers use the same binding cache limit and `Add`/`Inc` contract as readers. Legacy registries receive `writer_name` and `error_type`. Custom registry methods must return promptly without panicking or calling driver or writer lifecycle methods such as `Close`.

@@ -8,8 +8,10 @@ import (
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/empty"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicwriter"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xsync"
+	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
 var (
@@ -32,6 +34,8 @@ const (
 type messageQueue struct {
 	OnAckReceived func(count int)
 	AckCallback   func(seqNo int64)
+	tracer        *trace.Topic
+	writer        trace.TopicWriterInfo
 
 	hasNewMessages empty.Chan
 	closedErr      error
@@ -43,6 +47,8 @@ type messageQueue struct {
 	lastWrittenIndex          int
 	lastSentIndex             int
 	lastSeqNo                 int64
+	pendingWrittenMetrics     int
+	writtenMetricsDone        empty.Chan
 
 	messagesByOrder map[int]*queuedMessage
 	seqNoToOrderID  map[int64]int
@@ -157,10 +163,19 @@ func (q *messageQueue) AcksReceived(acks []rawtopicwriter.WriteAck) error {
 	ackReceivedCounter := 0
 	q.m.Lock()
 	defer func() {
+		recordWritten := ackReceivedCounter > 0 && q.tracer != nil && q.tracer.OnWriterWrittenMessages != nil
+		if recordWritten {
+			// Register before unlocking: Close can already see all matched messages as acknowledged.
+			q.pendingWrittenMetrics++
+		}
 		q.m.Unlock()
 
 		if q.OnAckReceived != nil {
 			q.OnAckReceived(ackReceivedCounter)
+		}
+		if recordWritten {
+			defer q.finishWrittenMetric()
+			gtrace.TopicOnWriterWrittenMessages(q.tracer, q.writer, ackReceivedCounter)
 		}
 	}()
 	if q.closed {
@@ -179,6 +194,30 @@ func (q *messageQueue) AcksReceived(acks []rawtopicwriter.WriteAck) error {
 	}
 
 	return nil
+}
+
+func (q *messageQueue) finishWrittenMetric() {
+	q.m.Lock()
+	defer q.m.Unlock()
+
+	q.pendingWrittenMetrics--
+	if q.pendingWrittenMetrics == 0 && q.writtenMetricsDone != nil {
+		close(q.writtenMetricsDone)
+	}
+}
+
+// waitWrittenMetrics is called after Close, which sets writtenMetricsDone once.
+func (q *messageQueue) waitWrittenMetrics(ctx context.Context) error {
+	if q.writtenMetricsDone == nil {
+		return nil
+	}
+
+	select {
+	case <-q.writtenMetricsDone:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (q *messageQueue) ackReceivedNeedLock(seqNo int64) error {
@@ -231,6 +270,9 @@ func (q *messageQueue) Close(err error) error {
 
 	q.closed = true
 	q.closedErr = err
+	if q.pendingWrittenMetrics > 0 {
+		q.writtenMetricsDone = make(empty.Chan)
+	}
 	close(q.closedChan)
 
 	return nil

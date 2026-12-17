@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/big"
 	"runtime"
@@ -69,6 +70,7 @@ var (
 type WriterReconnectorConfig struct {
 	WritersCommonConfig
 
+	WriterName                   string
 	MaxMessageSize               int
 	MaxQueueLen                  int
 	Common                       config.Common
@@ -93,6 +95,10 @@ type WriterReconnectorConfig struct {
 	directWriteEnabled bool
 
 	connectTimeout time.Duration
+}
+
+func (cfg *WriterReconnectorConfig) writerInfo() trace.TopicWriterInfo {
+	return trace.TopicWriterInfo{Topic: cfg.topic, WriterName: cfg.WriterName}
 }
 
 func (cfg *WriterReconnectorConfig) validate() error {
@@ -255,6 +261,10 @@ func newWriterReconnectorStopped(
 
 	res.queue.OnAckReceived = res.onAckReceived
 	res.queue.AckCallback = res.cfg.OnAckReceivedCallback
+	if !cfg.MultiMode {
+		// A multiwriter reports acknowledgements of its partition writers itself.
+		res.queue.tracer, res.queue.writer = cfg.Tracer, cfg.writerInfo()
+	}
 
 	for codec, encoder := range cfg.AdditionalEncoders {
 		res.encodersMap.AddSharedEncoder(codec, encoder)
@@ -391,13 +401,17 @@ func (w *WriterReconnector) writeCommon(
 	semaphoreWeight *int64,
 	preserveAssignedFields bool,
 ) (resErr error) {
-	if err := w.checkMessages(messages); err != nil {
+	uncompressedSize, err := w.checkMessages(messages)
+	if err != nil {
 		return err
 	}
 
 	waiter, err := w.addMessageToInternalQueueWithLock(messages, semaphoreWeight, preserveAssignedFields)
 	if err != nil {
 		return err
+	}
+	if !w.cfg.MultiMode && w.cfg.Tracer.OnWriterAcceptedMessages != nil {
+		gtrace.TopicOnWriterAcceptedMessages(w.cfg.Tracer, w.cfg.writerInfo(), len(messages), uncompressedSize)
 	}
 	defer func() {
 		if resErr != nil {
@@ -442,15 +456,17 @@ func (w *WriterReconnector) addMessageToInternalQueueWithLock(
 	return waiter, err
 }
 
-func (w *WriterReconnector) checkMessages(messages []messageWithDataContent) error {
+func (w *WriterReconnector) checkMessages(messages []messageWithDataContent) (int64, error) {
+	var uncompressedSize int64
 	for i := range messages {
 		size := messages[i].BufUncompressedSize
 		if size > w.cfg.MaxMessageSize {
-			return xerrors.WithStackTrace(fmt.Errorf("message size bytes %v: %w", size, errLargeMessage))
+			return 0, xerrors.WithStackTrace(fmt.Errorf("message size bytes %v: %w", size, errLargeMessage))
 		}
+		uncompressedSize += int64(size)
 	}
 
-	return nil
+	return uncompressedSize, nil
 }
 
 func (w *WriterReconnector) createMessagesWithContent(messages []PublicMessage) ([]messageWithDataContent, error) {
@@ -513,8 +529,11 @@ func (w *WriterReconnector) Close(ctx context.Context) error {
 	if flushErr != nil {
 		return flushErr
 	}
+	if closeErr != nil {
+		return closeErr
+	}
 
-	return closeErr
+	return w.queue.waitWrittenMetrics(ctx)
 }
 
 func (w *WriterReconnector) close(ctx context.Context, reason error) (resErr error) {
@@ -549,6 +568,7 @@ func (w *WriterReconnector) connectionLoop(ctx context.Context) {
 	defer streamCtxCancel()
 
 	var reconnectReason error
+	var connectTimedOut bool
 	var prevAttemptTime time.Time
 	var startOfRetries time.Time
 	connectionEstablished := false
@@ -572,7 +592,7 @@ func (w *WriterReconnector) connectionLoop(ctx context.Context) {
 		prevAttemptTime = now
 
 		if reconnectReason != nil {
-			if w.handleReconnectRetry(ctx, reconnectReason, attempt, startOfRetries) {
+			if w.handleReconnectRetry(ctx, reconnectReason, connectTimedOut, attempt, startOfRetries) {
 				return
 			}
 		}
@@ -587,15 +607,14 @@ func (w *WriterReconnector) connectionLoop(ctx context.Context) {
 			attempt,
 		)
 
-		writer, err := w.startWriteStream(streamCtx)
-		connectionEstablished = err == nil
+		var writer *SingleStreamWriter
+		writer, connectTimedOut, reconnectReason = w.connectStream(streamCtx)
+		connectionEstablished = reconnectReason == nil
 		w.onWriterChange(writer)
-		onStreamError := onWriterStarted(err)
-		if err == nil {
+		onStreamError := onWriterStarted(reconnectReason)
+		if connectionEstablished {
 			reconnectReason = writer.WaitClose(ctx)
 			startOfRetries = time.Now()
-		} else {
-			reconnectReason = err
 		}
 		onStreamError(reconnectReason)
 	}
@@ -604,6 +623,7 @@ func (w *WriterReconnector) connectionLoop(ctx context.Context) {
 func (w *WriterReconnector) handleReconnectRetry(
 	ctx context.Context,
 	reconnectReason error,
+	connectTimedOut bool,
 	attempt int,
 	startOfRetries time.Time,
 ) bool {
@@ -624,13 +644,39 @@ func (w *WriterReconnector) handleReconnectRetry(
 			delayTimer.Stop() // no really need, stop for common style only
 			// pass
 		}
+		w.reportReconnectDecision(ctx, true, reconnectReason, connectTimedOut)
 	} else {
+		w.reportReconnectDecision(ctx, false, reconnectReason, connectTimedOut)
 		_ = w.close(ctx, fmt.Errorf("%w, was retried (%v)", stopRetryReason, retryDuration))
 
 		return true
 	}
 
 	return false
+}
+
+func (w *WriterReconnector) reportReconnectDecision(ctx context.Context, retry bool, err error, connectTimedOut bool) {
+	if w.cfg.MultiMode || w.cfg.Tracer == nil || w.cfg.Tracer.OnWriterSessionError == nil || ctx.Err() != nil {
+		return
+	}
+	if connectTimedOut {
+		sessionErr := err
+		if errors.Is(err, io.EOF) {
+			// A send on the timed-out stream can lose the local cancellation when it returns EOF.
+			sessionErr = errors.Join(err, context.Canceled)
+		}
+		if topic.IsLocalSessionCancellation(sessionErr) {
+			err = context.DeadlineExceeded
+		}
+	}
+	if errors.Is(err, errConnTimeout) {
+		// The retry policy receives the writer's timeout. Expose its local deadline to session metrics.
+		err = errors.Join(err, context.DeadlineExceeded)
+	}
+	if !retry && topic.IsLocalSessionCancellation(err) {
+		return
+	}
+	gtrace.TopicOnWriterSessionError(w.cfg.Tracer, w.cfg.writerInfo(), retry, err)
 }
 
 // lookupPartitionLocation looks up which node currently hosts the given partition.
@@ -668,18 +714,23 @@ func (w *WriterReconnector) resolveDirectWritePartition(ctx context.Context) (in
 	return w.cfg.probeWriterPartition(xcontext.MergeContexts(ctx, w.cfg.LogContext))
 }
 
-func (w *WriterReconnector) startWriteStream(ctx context.Context) (writer *SingleStreamWriter, err error) {
-	// connectCtx with timeout applies only to the connection phase,
-	// allowing the main stream context to remain active after exiting this method
-	connectCtx, stopConnectCtx := xcontext.WithStoppableTimeoutCause(ctx, w.cfg.connectTimeout, errConnTimeout)
-	defer func() {
-		// If the context was cancelled during connection (the stream was cancelled),
-		// we should return a timeout error
-		if !stopConnectCtx() && err == nil {
-			err = context.Cause(connectCtx)
-		}
-	}()
+// connectStream limits stream initialization and keeps the local timer's cause
+// available for metrics alongside the error passed to the retry policy.
+func (w *WriterReconnector) connectStream(ctx context.Context) (writer *SingleStreamWriter, timedOut bool, err error) {
+	connectCtx, stop := xcontext.WithStoppableTimeoutCause(ctx, w.cfg.connectTimeout, errConnTimeout)
+	writer, err = w.startWriteStream(connectCtx)
+	if stop() {
+		return writer, false, err
+	}
+	cause := context.Cause(connectCtx)
+	if err == nil {
+		err = cause
+	}
 
+	return writer, errors.Is(cause, errConnTimeout), err
+}
+
+func (w *WriterReconnector) startWriteStream(connectCtx context.Context) (*SingleStreamWriter, error) {
 	singleStreamConfig := w.cfg.WritersCommonConfig
 	if w.cfg.directWriteEnabled {
 		partitionID, err := w.resolveDirectWritePartition(connectCtx)
