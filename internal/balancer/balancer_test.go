@@ -1243,11 +1243,12 @@ func TestResourceExhaustedEndpointSelection(t *testing.T) {
 
 func TestStrictNodeIDStreamCanRetryOverloadedOwner(t *testing.T) {
 	ctx := endpoint.WithNodeID(t.Context(), 1, endpoint.WithFallback(false))
+	var targets []string
 	inner := mock.NewMockClientStream(gomock.NewController(t))
 	b := newRPCBalancer(t, grpc.WithStreamInterceptor(func(
 		_ context.Context, _ *grpc.StreamDesc, cc *grpc.ClientConn, _ string, _ grpc.Streamer, _ ...grpc.CallOption,
 	) (grpc.ClientStream, error) {
-		require.Equal(t, "node1:2135", path.Base(cc.Target()))
+		targets = append(targets, path.Base(cc.Target()))
 
 		return inner, nil
 	}))
@@ -1263,6 +1264,7 @@ func TestStrictNodeIDStreamCanRetryOverloadedOwner(t *testing.T) {
 	require.EqualValues(t, 2, selected.NodeID())
 	_, err = b.NewStream(ctx, desc, "/test")
 	require.NoError(t, err)
+	require.Equal(t, []string{"node1:2135", "node1:2135"}, targets)
 }
 
 func TestStrictNodeIDRejectsFailedOwner(t *testing.T) {
@@ -1893,7 +1895,7 @@ func benchmarkNextConn(b *testing.B, nodeCount, bannedCount int, balancerOption 
 	})
 	connections := balancer.connections().All()
 	for i := range min(bannedCount, len(connections)) {
-		connections[i].banned.Store(true)
+		connections[i].banned.add(banFailure)
 	}
 	current := balancer.connections()
 	balancer.refreshActiveSet(current)

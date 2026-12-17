@@ -133,23 +133,23 @@ func TestBanOnOperationError(t *testing.T) {
 	ctx := xtest.Context(t)
 	// Ban on operation error ABORTED only
 	ctx = BanOnOperationError(ctx, Ydb.StatusIds_ABORTED)
-	require.False(t, IsBadConn(ctx, nil))
-	require.False(t, IsBadConn(ctx, errors.New("test")))
-	require.False(t, IsBadConn(ctx, xerrors.WithStackTrace(
+	require.Zero(t, classifyBan(ctx, nil))
+	require.Zero(t, classifyBan(ctx, errors.New("test")))
+	require.Zero(t, classifyBan(ctx, xerrors.WithStackTrace(
 		xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_OVERLOADED))),
 	))
-	require.True(t, IsBadConn(ctx, xerrors.WithStackTrace(
+	require.Equal(t, banFailure, classifyBan(ctx, xerrors.WithStackTrace(
 		xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_ABORTED))),
 	))
 
 	// Add OVERLOADED to operation error codes
 	ctx = BanOnOperationError(ctx, Ydb.StatusIds_OVERLOADED)
-	require.False(t, IsBadConn(ctx, nil))
-	require.False(t, IsBadConn(ctx, errors.New("test")))
-	require.True(t, IsBadConn(ctx, xerrors.WithStackTrace(
+	require.Zero(t, classifyBan(ctx, nil))
+	require.Zero(t, classifyBan(ctx, errors.New("test")))
+	require.Equal(t, banFailure, classifyBan(ctx, xerrors.WithStackTrace(
 		xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_OVERLOADED))),
 	))
-	require.True(t, IsBadConn(ctx, xerrors.WithStackTrace(
+	require.Equal(t, banFailure, classifyBan(ctx, xerrors.WithStackTrace(
 		xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_ABORTED))),
 	))
 }
@@ -169,17 +169,17 @@ func TestBanOnContextDeadlineExceeded(t *testing.T) {
 func TestBanOnSessionCreate(t *testing.T) {
 	ctx := BanOnSessionCreate(xtest.Context(t))
 
-	require.True(t, IsBadConn(ctx, xerrors.WithStackTrace(
+	require.Equal(t, banFailure, classifyBan(ctx, xerrors.WithStackTrace(
 		xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_OVERLOADED))),
 	))
-	require.True(t, IsBadConn(ctx, xerrors.WithStackTrace(
+	require.Equal(t, banFailure, classifyBan(ctx, xerrors.WithStackTrace(
 		xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_UNAVAILABLE))),
 	))
-	require.False(t, IsBadConn(ctx, xerrors.WithStackTrace(
+	require.Zero(t, classifyBan(ctx, xerrors.WithStackTrace(
 		xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_NOT_FOUND))),
 	))
-	require.True(t, IsBadConn(ctx, context.DeadlineExceeded))
-	require.False(t, IsBadConn(ctx, context.Canceled))
+	require.Equal(t, banFailure, classifyBan(ctx, context.DeadlineExceeded))
+	require.Zero(t, classifyBan(ctx, context.Canceled))
 }
 
 func IsBadConn(ctx context.Context, err error, ignoreCodes ...grpcCodes.Code) bool {
