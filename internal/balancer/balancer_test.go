@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"path"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -266,6 +267,54 @@ func TestBanReplacesActiveNode(t *testing.T) {
 	require.Equal(t, []uint32{3}, activeNodeIDs(b))
 	b.ban(ctx, third, errors.New("overloaded"))
 	require.Same(t, first, b.connections().Next())
+}
+
+func TestRPCReachesRecoveredNodeWithOpenStream(t *testing.T) {
+	endpoints := []endpoint.Endpoint{
+		endpoint.New(startDynamicDiscoveryServer(t, []uint32{1}).endpoint(), endpoint.WithID(1)),
+		endpoint.New(startDynamicDiscoveryServer(t, []uint32{2}).endpoint(), endpoint.WithID(2)),
+	}
+	for i, name := range []string{"evicted", "active"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			recovered := endpoints[i]
+			var targets []string
+			b := newTestBalancer(t, config.New(
+				config.WithBalancer(userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 1)),
+				config.WithGrpcOptions(grpc.WithTransportCredentials(insecure.NewCredentials()),
+					grpc.WithUnaryInterceptor(func(
+						ctx context.Context, method string, req, reply any, cc *grpc.ClientConn,
+						invoke grpc.UnaryInvoker, opts ...grpc.CallOption,
+					) error {
+						target := path.Base(cc.Target())
+						targets = append(targets, target)
+						if len(targets) <= 2 || target != recovered.Address() {
+							return status.Error(codes.Unavailable, "unavailable")
+						}
+
+						return invoke(ctx, method, req, reply, cc, opts...)
+					})),
+			))
+			b.shuffle = noShuffle
+			require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
+			client := healthpb.NewHealthClient(b)
+			req := &healthpb.HealthCheckRequest{}
+			stream, err := client.Watch(endpoint.WithNodeID(ctx, recovered.NodeID()), req)
+			require.NoError(t, err)
+			_, err = stream.Recv()
+			require.NoError(t, err)
+
+			for range 2 {
+				_, err = client.Check(ctx, req)
+				require.True(t, xerrors.IsTransportError(err, codes.Unavailable))
+			}
+			b.connections().intN = func(n int) int { return i % n }
+			_, err = client.Check(ctx, req)
+			require.NoError(t, err)
+			require.Equal(t, []string{endpoints[0].Address(), endpoints[1].Address(), recovered.Address()}, targets)
+		})
+	}
 }
 
 func TestDiscoveryRestoresPreferredActiveNode(t *testing.T) {

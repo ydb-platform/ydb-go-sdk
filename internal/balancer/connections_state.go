@@ -100,6 +100,10 @@ func (s *connectionsState) Next() *balancerConn {
 		return snapshot.rpcCandidates[0]
 	}
 	first := s.intN(connectionCount)
+	if connectionCount > len(snapshot.active) {
+		// In the expanded fallback, a live stream can make a recovered node lose every load comparison.
+		return snapshot.rpcCandidates[first]
+	}
 	second := s.intN(connectionCount - 1)
 	if second >= first {
 		second++
