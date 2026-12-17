@@ -1,4 +1,5 @@
 * Changed the balancer to pessimize endpoints that return retryable gRPC `ResourceExhausted`. A strict node pin can still retry its required endpoint after this error. The endpoint stays available when this status reports an oversized message (including after decompression) or a C++ gRPC metadata size limit.
+* Fixed multi-partition topic writers (`topicoptions.WithWriteToManyPartitions`) leaving active and idle sessions open when closing another partition failed.
 
 ## v3.159.7
 * Fixed automatic retries of oversized gRPC messages, including errors after decompression and during session creation.
