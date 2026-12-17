@@ -17,13 +17,12 @@ import (
 )
 
 type grpcClientStream struct {
-	parentConn   *Conn
-	stream       grpc.ClientStream
-	requestCtx   context.Context //nolint:containedctx
-	wrapping     bool
-	traceID      string
-	sentMark     *modificationMark
-	observeError func(error)
+	parentConn *Conn
+	stream     grpc.ClientStream
+	requestCtx context.Context //nolint:containedctx
+	wrapping   bool
+	traceID    string
+	sentMark   *modificationMark
 }
 
 func (s *grpcClientStream) Header() (metadata.MD, error) {
@@ -152,25 +151,17 @@ func (s *grpcClientStream) RecvMsg(m any) (err error) {
 		))
 	}
 
-	if !s.wrapping && s.observeError == nil {
-		return nil
-	}
-	result, ok := m.(operation.Status)
-	if !ok || result.GetStatus() == Ydb.StatusIds_SUCCESS {
-		return nil
-	}
-
-	err = xerrors.WithStackTrace(xerrors.Operation(
-		xerrors.FromOperation(result),
-		xerrors.WithAddress(s.parentConn.Address()),
-		xerrors.WithNodeID(s.parentConn.NodeID()),
-	))
-	if s.observeError != nil {
-		s.observeError(err)
-	}
-	if !s.wrapping {
-		return nil
+	if s.wrapping {
+		if operation, ok := m.(operation.Status); ok {
+			if status := operation.GetStatus(); status != Ydb.StatusIds_SUCCESS {
+				return xerrors.WithStackTrace(xerrors.Operation(
+					xerrors.FromOperation(operation),
+					xerrors.WithAddress(s.parentConn.Address()),
+					xerrors.WithNodeID(s.parentConn.NodeID()),
+				))
+			}
+		}
 	}
 
-	return err
+	return nil
 }

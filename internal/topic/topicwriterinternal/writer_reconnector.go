@@ -16,7 +16,6 @@ import (
 	"github.com/jonboulle/clockwork"
 	"google.golang.org/grpc"
 	grpcCodes "google.golang.org/grpc/codes"
-	grpcStatus "google.golang.org/grpc/status"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/credentials"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/background"
@@ -566,12 +565,12 @@ func (w *WriterReconnector) connectionLoop(ctx context.Context) {
 	var prevAttemptTime time.Time
 	var startOfRetries time.Time
 	connectionEstablished := false
-
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 
+		failure.captureObservedError()
 		streamCtxCancel()
 		streamCtx, streamCtxCancel = createStreamContext()
 
@@ -707,15 +706,26 @@ func (w *WriterReconnector) resolveDirectWritePartition(ctx context.Context) (
 type streamFailure struct {
 	connectTimedOut  bool
 	initSendTimedOut bool
-	observedError    *atomic.Pointer[error]
+	observation      *conn.RPCErrorObservation
+	observedError    conn.RPCError
+}
+
+func (failure *streamFailure) captureObservedError() {
+	if failure.observation != nil {
+		failure.observedError = failure.observation.Snapshot()
+	}
 }
 
 func (failure streamFailure) sessionError(err error) error {
-	if failure.observedError != nil {
-		if status := failure.observedError.Load(); status != nil &&
-			(errors.Is(err, io.EOF) || topic.IsLocalSessionCancellation(err)) {
-			// A send can return EOF after the receive side has observed a server error.
-			return *status
+	if observed := failure.observedError.Err; observed != nil {
+		local := xerrors.IsContextError(observed)
+		if errors.Is(err, io.EOF) || topic.IsLocalSessionCancellation(err) ||
+			(local && failure.observedError.MatchesTransportStatus(err)) {
+			if !local {
+				// A send can return EOF after the receive side has observed a server error.
+				return observed
+			}
+			err = observed
 		}
 	}
 	if !failure.connectTimedOut {
@@ -738,15 +748,9 @@ func (cfg *WriterReconnectorConfig) observeRPCError() (streamFailure, []grpc.Cal
 		return streamFailure{}, nil
 	}
 
-	var observedError atomic.Pointer[error]
+	observation := &conn.RPCErrorObservation{}
 
-	observe := conn.ObserveRPCError(func(err error) {
-		if _, ok := grpcStatus.FromError(err); ok || xerrors.OperationError(err) != nil {
-			observedError.CompareAndSwap(nil, &err)
-		}
-	})
-
-	return streamFailure{observedError: &observedError}, []grpc.CallOption{observe}
+	return streamFailure{observation: observation}, []grpc.CallOption{observation}
 }
 
 // connectStream limits stream initialization and keeps the local timer's cause

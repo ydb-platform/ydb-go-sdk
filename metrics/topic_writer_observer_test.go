@@ -95,24 +95,101 @@ func TestTopicWriterIgnoresCancellationOfGRPCChildContext(t *testing.T) {
 	require.Empty(t, registry.series("ydb.topic.writer.session.errors"))
 }
 
+func TestTopicWriterIgnoresLocalGRPCTimeoutWhenStopping(t *testing.T) {
+	ctx := t.Context()
+	registry := newRecordingRegistry()
+	dsn := topicmock.GrpcMockTopicConnString(fixenv.New(t), &topicWriterTestServer{stallFirstInit: true})
+	var timedOut atomic.Bool
+	db, err := ydb.Open(ctx, dsn,
+		WithTraces(recordingConfig{registry: registry, details: trace.TopicWriterStreamLifeCycleEvents}),
+		ydb.With(config.WithGrpcOptions(
+			grpc.WithDefaultServiceConfig(`{
+				"methodConfig": [{"name": [{"service": "Ydb.Topic.V1.TopicService", "method": "StreamWrite"}],
+				                  "timeout": "0.2s"}]
+			}`),
+			grpc.WithStatsHandler(writerRPCStats{onEnd: func(ctx context.Context, err error) {
+				if ctx.Err() == context.DeadlineExceeded && grpcStatus.Code(err) == grpcCodes.DeadlineExceeded {
+					timedOut.Store(true)
+				}
+			}}),
+		)),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close(context.Background()) })
+	writer, err := db.Topic().StartWriter("orders",
+		topicoptions.WithWriterStartTimeout(-1), topicoptions.WithWriterConnectTimeout(5*time.Second),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = writer.Close(context.Background()) })
+
+	require.Error(t, writer.WaitInit(ctx))
+	require.True(t, timedOut.Load())
+	require.Empty(t, registry.series("ydb.topic.writer.session.errors"))
+}
+
+func TestTopicWriterIgnoresLocalCancellationDuringGRPCRetryBackoff(t *testing.T) {
+	ctx := t.Context()
+	registry := newRecordingRegistry()
+	server := &cancelTopicDescriptionServer{message: "context canceled"}
+	dsn := topicmock.GrpcMockTopicConnString(fixenv.New(t), server)
+	db, err := ydb.Open(ctx, dsn,
+		WithTraces(recordingConfig{registry: registry, details: trace.TopicWriterStreamLifeCycleEvents}),
+		ydb.With(config.WithGrpcOptions(grpc.WithDefaultServiceConfig(`{
+			"methodConfig": [{
+				"name": [{"service": "Ydb.Topic.V1.TopicService", "method": "DescribeTopic"}],
+				"retryPolicy": {"maxAttempts": 2, "initialBackoff": "5s", "maxBackoff": "5s",
+				                "backoffMultiplier": 1, "retryableStatusCodes": ["CANCELLED"]}
+			}]
+		}`))),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close(context.Background()) })
+	writer, err := db.Topic().StartWriter("orders",
+		topicoptions.WithWriterStartTimeout(-1), topicoptions.WithWriterConnectTimeout(400*time.Millisecond),
+		topicoptions.WithWriterPartitionID(0), topicoptions.WithWriterDirectWrite(true),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = writer.Close(context.Background()) })
+
+	require.ErrorIs(t, writer.WaitInit(ctx), context.Canceled)
+	require.EqualValues(t, 1, server.calls.Load())
+	require.Empty(t, registry.series("ydb.topic.writer.session.errors"))
+}
+
 func TestTopicWriterReportsCancellationObservedBeforeConnectTimeout(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		directWrite bool
+		retry       bool
 	}{
 		{name: "DescribeTopic finish callback", directWrite: true},
+		{name: "DescribeTopic finish callback after retry", directWrite: true, retry: true},
 		{name: "StreamWrite stats end"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			registry := newRecordingRegistry()
-			dsn := topicmock.GrpcMockTopicConnString(fixenv.New(t), &cancelTopicDescriptionServer{})
+			server := &cancelTopicDescriptionServer{failFirst: tc.retry}
+			dsn := topicmock.GrpcMockTopicConnString(fixenv.New(t), server)
 			var observed atomic.Bool
+			var health healthgrpc.HealthClient
+			var healthStatus atomic.Int32
 			waitForTimeout := func(ctx context.Context, err error) {
 				if grpcStatus.Code(err) == grpcCodes.Canceled && ctx.Err() == nil {
 					observed.Store(true)
 					<-ctx.Done()
 				}
+			}
+			checkHealthBeforeTimeout := func(ctx context.Context, err error) {
+				if grpcStatus.Code(err) != grpcCodes.Canceled || ctx.Err() != nil {
+					return
+				}
+				stream, healthErr := health.Watch(ctx, &healthgrpc.HealthCheckRequest{})
+				if healthErr == nil {
+					_, healthErr = stream.Recv()
+				}
+				healthStatus.Store(int32(grpcStatus.Code(healthErr)))
+				waitForTimeout(ctx, err)
 			}
 			driverOptions := []ydb.Option{
 				WithTraces(recordingConfig{registry: registry, details: trace.TopicWriterStreamLifeCycleEvents}),
@@ -145,18 +222,30 @@ func TestTopicWriterReportsCancellationObservedBeforeConnectTimeout(t *testing.T
 				)
 			} else {
 				driverOptions = append(driverOptions, ydb.With(config.WithGrpcOptions(
-					grpc.WithStatsHandler(writerRPCStats{onEnd: waitForTimeout}),
+					grpc.WithStatsHandler(writerRPCStats{onEnd: checkHealthBeforeTimeout}),
+				)))
+			}
+			if tc.retry {
+				driverOptions = append(driverOptions, ydb.With(config.WithGrpcOptions(
+					grpc.WithChainUnaryInterceptor(retryDescribeTopic),
 				)))
 			}
 			db, err := ydb.Open(ctx, dsn, driverOptions...)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = db.Close(context.Background()) })
+			health = healthgrpc.NewHealthClient(ydb.GRPCConn(db))
 			writer, err := db.Topic().StartWriter("orders", writerOptions...)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = writer.Close(context.Background()) })
 
-			require.Error(t, writer.WaitInit(ctx))
+			require.ErrorIs(t, writer.WaitInit(ctx), context.Canceled)
 			require.True(t, observed.Load(), "gRPC callback received server cancellation before the connect timeout")
+			if tc.retry {
+				require.EqualValues(t, 2, server.calls.Load())
+			}
+			if !tc.directWrite {
+				require.Equal(t, grpcCodes.Unimplemented, grpcCodes.Code(healthStatus.Load()))
+			}
 			requireOnlyWriterSessionError(t, registry, db, "Canceled", "transport_error")
 		})
 	}
@@ -167,26 +256,36 @@ func TestTopicWriterReportsObservedOperationStatusWhenSendReturnsEOF(t *testing.
 	registry := newRecordingRegistry()
 	dsn := topicmock.GrpcMockTopicConnString(fixenv.New(t), &topicWriterTestServer{})
 	observed := make(chan struct{})
+	release := make(chan struct{})
 	db, err := ydb.Open(ctx, dsn,
 		WithTraces(recordingConfig{registry: registry, details: trace.TopicWriterStreamLifeCycleEvents}),
-		ydb.WithTraceDriver(trace.Driver{
-			OnConnStreamRecvMsg: func(
-				info trace.DriverConnStreamRecvMsgStartInfo,
-			) func(trace.DriverConnStreamRecvMsgDoneInfo) {
-				return func(result trace.DriverConnStreamRecvMsgDoneInfo) {
-					if ydb.IsOperationError(result.Error, Ydb.StatusIds_UNAVAILABLE) {
-						close(observed)
-						<-(*info.Context).Done()
-					}
+		ydb.With(config.WithGrpcOptions(
+			grpc.WithStatsHandler(writerRPCStats{onPayload: func(payload any) {
+				if response, ok := payload.(*Ydb_Topic.StreamWriteMessage_FromServer); ok &&
+					response.GetStatus() == Ydb.StatusIds_UNAVAILABLE {
+					close(observed)
+					<-release
 				}
-			},
-		}),
+			}}),
+			grpc.WithChainStreamInterceptor(func(
+				ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string,
+				streamer grpc.Streamer, opts ...grpc.CallOption,
+			) (grpc.ClientStream, error) {
+				stream, err := streamer(ctx, desc, cc, method, opts...)
+				if err == nil && method == Ydb_Topic_V1.TopicService_StreamWrite_FullMethodName {
+					stream = eofAfterResponseStream{ClientStream: stream, observed: observed}
+				}
+
+				return stream, err
+			}),
+		)),
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close(context.Background()) })
 	writer, err := db.Topic().StartWriter("orders", topicoptions.WithWriterStartTimeout(-1))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = writer.Close(context.Background()) })
+	defer close(release)
 	require.NoError(t, writer.WaitInit(ctx))
 
 	require.NoError(t, writer.Write(ctx, topicwriter.Message{Data: strings.NewReader("first")}))
@@ -194,6 +293,21 @@ func TestTopicWriterReportsObservedOperationStatusWhenSendReturnsEOF(t *testing.
 	require.NoError(t, writer.Write(ctx, topicwriter.Message{Data: strings.NewReader("second")}))
 	require.ErrorIs(t, writer.Flush(ctx), io.EOF)
 	requireOnlyWriterSessionError(t, registry, db, "UNAVAILABLE", "ydb_error")
+}
+
+type eofAfterResponseStream struct {
+	grpc.ClientStream
+
+	observed <-chan struct{}
+}
+
+func (s eofAfterResponseStream) SendMsg(msg any) error {
+	select {
+	case <-s.observed:
+		return io.EOF
+	default:
+		return s.ClientStream.SendMsg(msg)
+	}
 }
 
 func requireOnlyWriterSessionError(
@@ -210,16 +324,42 @@ func requireOnlyWriterSessionError(
 
 type cancelTopicDescriptionServer struct {
 	cancellingTopicWriterTestServer
+
+	failFirst bool
+	calls     atomic.Int32
+	message   string
 }
 
-func (*cancelTopicDescriptionServer) DescribeTopic(
+func (s *cancelTopicDescriptionServer) DescribeTopic(
 	context.Context, *Ydb_Topic.DescribeTopicRequest,
 ) (*Ydb_Topic.DescribeTopicResponse, error) {
-	return nil, grpcStatus.Error(grpcCodes.Canceled, "server cancelled DescribeTopic")
+	if s.calls.Add(1) == 1 && s.failFirst {
+		return nil, grpcStatus.Error(grpcCodes.Unavailable, "first DescribeTopic attempt failed")
+	}
+
+	message := s.message
+	if message == "" {
+		message = "server cancelled DescribeTopic"
+	}
+
+	return nil, grpcStatus.Error(grpcCodes.Canceled, message)
+}
+
+func retryDescribeTopic(
+	ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker,
+	opts ...grpc.CallOption,
+) error {
+	err := invoke(ctx, method, req, reply, cc, opts...)
+	if method == Ydb_Topic_V1.TopicService_DescribeTopic_FullMethodName && grpcStatus.Code(err) == grpcCodes.Unavailable {
+		return invoke(ctx, method, req, reply, cc, opts...)
+	}
+
+	return err
 }
 
 type writerRPCStats struct {
-	onEnd func(context.Context, error)
+	onEnd     func(context.Context, error)
+	onPayload func(any)
 }
 
 func (writerRPCStats) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context { return ctx }
@@ -228,7 +368,14 @@ func (writerRPCStats) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context
 func (writerRPCStats) HandleConn(context.Context, stats.ConnStats)                       {}
 
 func (s writerRPCStats) HandleRPC(ctx context.Context, ev stats.RPCStats) {
-	if end, ok := ev.(*stats.End); ok {
-		s.onEnd(ctx, end.Error)
+	switch event := ev.(type) {
+	case *stats.End:
+		if s.onEnd != nil {
+			s.onEnd(ctx, event.Error)
+		}
+	case *stats.InPayload:
+		if s.onPayload != nil {
+			s.onPayload(event.Payload)
+		}
 	}
 }
