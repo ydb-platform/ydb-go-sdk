@@ -203,11 +203,18 @@ jobs:
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
-  tests-required:
+  lint:
+    if: ${{ github.base_ref == 'master' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/lint.yml
+
+  ci-required:
     if: ${{ always() && github.base_ref == 'master' }}
-    needs: [unit, integration, arrow-integration, experiment]
+    needs: [unit, integration, arrow-integration, experiment, lint]
+    permissions: {}
     runs-on: ubuntu-latest
     steps:
-      - name: Require passing tests
+      - name: Require passing tests and lint
         if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
         run: exit 1
