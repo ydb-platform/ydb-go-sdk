@@ -67,22 +67,23 @@ type SingleStreamWriter struct {
 	LastSeqNumRequested bool
 }
 
-func NewSingleStreamWriter(
+func newSingleStreamWriter(
 	ctx context.Context,
 	cfg SingleStreamWriterConfig, //nolint:gocritic
-) (_ *SingleStreamWriter, initSendTimedOut bool, err error) {
+) (*SingleStreamWriter, connectionTimeout, error) {
 	res := newSingleStreamWriterStopped(ctx, cfg)
 
-	initSendTimedOut, err = res.initStream(ctx)
+	timedOutDuringSend, err := res.initStream(ctx)
 	if err != nil {
+		timeout := observeInitFailure(cfg.stream, timedOutDuringSend)
 		_ = res.close(context.Background(), err)
 
-		return nil, initSendTimedOut, err
+		return nil, timeout, err
 	}
 
 	res.start()
 
-	return res, false, nil
+	return res, connectionTimeout{}, nil
 }
 
 func newSingleStreamWriterStopped(

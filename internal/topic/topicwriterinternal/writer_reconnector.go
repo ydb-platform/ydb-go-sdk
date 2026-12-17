@@ -124,11 +124,11 @@ func (cfg *WriterReconnectorConfig) validateDirectWrite() error {
 // probeWriterPartition opens a short-lived proxy StreamWrite session, sends InitRequest,
 // reads InitResponse, and returns the assigned partition ID.
 func (cfg *WriterReconnectorConfig) probeWriterPartition(ctx context.Context) (
-	partitionID int64, initSendTimedOut bool, err error,
+	int64, connectionTimeout, error,
 ) {
 	stream, err := cfg.rawTopicClient.StreamWrite(ctx, cfg.Tracer)
 	if err != nil {
-		return 0, false, err
+		return 0, connectionTimeout{}, err
 	}
 	defer func() {
 		_ = stream.CloseSend()
@@ -140,24 +140,24 @@ func (cfg *WriterReconnectorConfig) probeWriterPartition(ctx context.Context) (
 		WriteSessionMeta: cfg.writerMeta,
 		Partitioning:     cfg.partitioning,
 	}
-	if initSendTimedOut, err = sendInitRequest(ctx, stream, &req); err != nil {
-		return 0, initSendTimedOut, err
+	if timedOutDuringSend, err := sendInitRequest(ctx, stream, &req); err != nil {
+		return 0, observeInitFailure(stream, timedOutDuringSend), err
 	}
 
 	recvMessage, err := stream.Recv()
 	if err != nil {
-		return 0, false, err
+		return 0, observeInitFailure(stream, false), err
 	}
 
 	result, ok := recvMessage.(*rawtopicwriter.InitResult)
 	if !ok {
-		return 0, false, xerrors.WithStackTrace(fmt.Errorf(
+		return 0, connectionTimeout{}, xerrors.WithStackTrace(fmt.Errorf(
 			"ydb: direct write: probe init response has unexpected type: %T",
 			recvMessage,
 		))
 	}
 
-	return result.PartitionID, false, nil
+	return result.PartitionID, connectionTimeout{}, nil
 }
 
 func NewWriterReconnectorConfig(options ...PublicWriterOption) WriterReconnectorConfig {
@@ -662,13 +662,19 @@ func (w *WriterReconnector) reportReconnectDecision(
 	}
 	if timeout.elapsed {
 		sessionErr := err
-		if timeout.duringInitSend && (errors.Is(err, io.EOF) || xerrors.IsTransportError(err, grpcCodes.Canceled)) {
-			// An init send can lose the local context error and return EOF or gRPC Canceled.
-			sessionErr = errors.Join(err, context.Canceled)
+		if errors.Is(err, io.EOF) || xerrors.IsTransportError(err, grpcCodes.Canceled) {
+			if timeout.serverCancellation != nil {
+				// The transport saw the server status before the local timer expired.
+				sessionErr = timeout.serverCancellation
+			} else if timeout.duringInitSend {
+				// An init send can lose the local context error and return EOF or gRPC Canceled.
+				sessionErr = errors.Join(err, context.Canceled)
+			}
 		}
 		if topic.IsLocalSessionCancellation(sessionErr) {
-			err = context.DeadlineExceeded
+			sessionErr = context.DeadlineExceeded
 		}
+		err = sessionErr
 	}
 	if errors.Is(err, errConnTimeout) {
 		// The retry policy receives the writer's timeout. Expose its local deadline to session metrics.
@@ -707,19 +713,29 @@ func (w *WriterReconnector) lookupPartitionLocation(
 }
 
 func (w *WriterReconnector) resolveDirectWritePartition(ctx context.Context) (
-	partitionID int64, initSendTimedOut bool, err error,
+	int64, connectionTimeout, error,
 ) {
 	if partitionID, ok := w.cfg.PartitionID(); ok &&
 		w.cfg.partitioning.Type == rawtopicwriter.PartitioningPartitionID {
-		return partitionID, false, nil
+		return partitionID, connectionTimeout{}, nil
 	}
 
 	return w.cfg.probeWriterPartition(xcontext.MergeContexts(ctx, w.cfg.LogContext))
 }
 
 type connectionTimeout struct {
-	elapsed        bool
-	duringInitSend bool
+	elapsed            bool
+	duringInitSend     bool
+	serverCancellation error
+}
+
+func observeInitFailure(stream RawTopicWriterStream, timedOutDuringSend bool) connectionTimeout {
+	timeout := connectionTimeout{duringInitSend: timedOutDuringSend}
+	if raw, ok := stream.(*rawtopicwriter.StreamWriter); ok {
+		timeout.serverCancellation = raw.ServerCancellation()
+	}
+
+	return timeout
 }
 
 // connectStream limits stream initialization and keeps the local timer's cause
@@ -728,7 +744,7 @@ func (w *WriterReconnector) connectStream(
 	ctx context.Context,
 ) (writer *SingleStreamWriter, timeout connectionTimeout, err error) {
 	connectCtx, stop := xcontext.WithStoppableTimeoutCause(ctx, w.cfg.connectTimeout, errConnTimeout)
-	writer, timeout.duringInitSend, err = w.startWriteStream(connectCtx)
+	writer, timeout, err = w.startWriteStream(connectCtx)
 	if stop() {
 		return writer, connectionTimeout{}, err
 	}
@@ -744,17 +760,17 @@ func (w *WriterReconnector) connectStream(
 
 func (w *WriterReconnector) startWriteStream(
 	connectCtx context.Context,
-) (_ *SingleStreamWriter, initSendTimedOut bool, err error) {
+) (*SingleStreamWriter, connectionTimeout, error) {
 	singleStreamConfig := w.cfg.WritersCommonConfig
 	if w.cfg.directWriteEnabled {
-		partitionID, probeSendTimedOut, err := w.resolveDirectWritePartition(connectCtx)
+		partitionID, timeout, err := w.resolveDirectWritePartition(connectCtx)
 		if err != nil {
-			return nil, probeSendTimedOut, err
+			return nil, timeout, err
 		}
 
 		location, err := w.lookupPartitionLocation(connectCtx, partitionID)
 		if err != nil {
-			return nil, false, err
+			return nil, connectionTimeout{}, err
 		}
 
 		connectCtx = endpoint.WithNodeID(
@@ -771,7 +787,7 @@ func (w *WriterReconnector) startWriteStream(
 
 	stream, err := w.connectWithTimeout(connectCtx)
 	if err != nil {
-		return nil, false, err
+		return nil, connectionTimeout{}, err
 	}
 
 	w.queue.ResetSentProgress()
@@ -791,7 +807,7 @@ func (w *WriterReconnector) startWriteStream(
 		ep,
 	)
 
-	return NewSingleStreamWriter(connectCtx, streamCfg)
+	return newSingleStreamWriter(connectCtx, streamCfg)
 }
 
 func (w *WriterReconnector) needReceiveLastSeqNo() bool {
