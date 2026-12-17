@@ -596,7 +596,12 @@ func (b *Balancer) markBanned(connection *balancerConn) bool {
 
 	current := b.connections()
 	candidate := current.byKey(connection.Endpoint().Key())
-	if candidate == nil || candidate.first != connection.first || candidate.banned.Swap(true) {
+	if candidate == nil || candidate.first != connection.first {
+		return false
+	}
+	if candidate.banned.Swap(true) {
+		current.advanceFallback(connection)
+
 		return false
 	}
 	if candidate.priority.Excluded ||
