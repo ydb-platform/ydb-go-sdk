@@ -560,12 +560,11 @@ func (b *Balancer) selectConnection(ctx context.Context) (*balancerConn, error) 
 	}
 
 	if nodeID, ok := endpoint.ContextNodeID(ctx); ok {
-		strict := !endpoint.ContextFallback(ctx)
 		connection := state.connByNodeID[nodeID]
-		if connection != nil && connection.banned.allowsPin(strict) {
+		if connection != nil && connection.banned.allowsPin() {
 			return connection, nil
 		}
-		if strict {
+		if !endpoint.ContextFallback(ctx) {
 			return nil, xerrors.WithStackTrace(fmt.Errorf("%w: pinned node %d is not available", ErrNoEndpoints, nodeID))
 		}
 	}

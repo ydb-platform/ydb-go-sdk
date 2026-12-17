@@ -22,10 +22,8 @@ func (b *endpointBan) clear() {
 	b.reasons.Store(0)
 }
 
-func (b *endpointBan) allowsPin(strict bool) bool {
-	reasons := b.reasons.Load()
-
-	return reasons == 0 || strict && reasons == banOverload
+func (b *endpointBan) allowsPin() bool {
+	return b.reasons.Load()&banFailure == 0
 }
 
 // add reports the first ban. A late overload must not undo a failure.
