@@ -18,12 +18,8 @@ func (b *endpointBan) Load() bool {
 	return b.reasons.Load() != 0
 }
 
-func (b *endpointBan) Store(banned bool) {
-	var reason uint32
-	if banned {
-		reason = banFailure
-	}
-	b.reasons.Store(reason)
+func (b *endpointBan) clear() {
+	b.reasons.Store(0)
 }
 
 func (b *endpointBan) allowsPin(strict bool) bool {
