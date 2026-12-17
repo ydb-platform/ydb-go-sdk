@@ -3,7 +3,6 @@ package conn
 import (
 	"context"
 	"io"
-	"slices"
 
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 	"google.golang.org/grpc"
@@ -17,32 +16,14 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 )
 
-type streamFinishObserverKey struct{}
-
-// WithStreamFinishObserver installs an observer that runs before gRPC finish callbacks on pooled channels.
-func WithStreamFinishObserver(ctx context.Context, observe func(error)) context.Context {
-	return context.WithValue(ctx, streamFinishObserverKey{}, observe)
-}
-
-func observeStreamFinish(
-	ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string,
-	streamer grpc.Streamer, opts ...grpc.CallOption,
-) (grpc.ClientStream, error) {
-	if observe, ok := ctx.Value(streamFinishObserverKey{}).(func(error)); ok {
-		// At this point gRPC has merged channel defaults and per-call options.
-		opts = slices.Concat([]grpc.CallOption{grpc.OnFinish(observe)}, opts)
-	}
-
-	return streamer(ctx, desc, cc, method, opts...)
-}
-
 type grpcClientStream struct {
-	parentConn *Conn
-	stream     grpc.ClientStream
-	requestCtx context.Context //nolint:containedctx
-	wrapping   bool
-	traceID    string
-	sentMark   *modificationMark
+	parentConn   *Conn
+	stream       grpc.ClientStream
+	requestCtx   context.Context //nolint:containedctx
+	wrapping     bool
+	traceID      string
+	sentMark     *modificationMark
+	observeError func(error)
 }
 
 func (s *grpcClientStream) Header() (metadata.MD, error) {
@@ -171,17 +152,25 @@ func (s *grpcClientStream) RecvMsg(m any) (err error) {
 		))
 	}
 
-	if s.wrapping {
-		if operation, ok := m.(operation.Status); ok {
-			if status := operation.GetStatus(); status != Ydb.StatusIds_SUCCESS {
-				return xerrors.WithStackTrace(xerrors.Operation(
-					xerrors.FromOperation(operation),
-					xerrors.WithAddress(s.parentConn.Address()),
-					xerrors.WithNodeID(s.parentConn.NodeID()),
-				))
-			}
-		}
+	if !s.wrapping && s.observeError == nil {
+		return nil
+	}
+	result, ok := m.(operation.Status)
+	if !ok || result.GetStatus() == Ydb.StatusIds_SUCCESS {
+		return nil
 	}
 
-	return nil
+	err = xerrors.WithStackTrace(xerrors.Operation(
+		xerrors.FromOperation(result),
+		xerrors.WithAddress(s.parentConn.Address()),
+		xerrors.WithNodeID(s.parentConn.NodeID()),
+	))
+	if s.observeError != nil {
+		s.observeError(err)
+	}
+	if !s.wrapping {
+		return nil
+	}
+
+	return err
 }

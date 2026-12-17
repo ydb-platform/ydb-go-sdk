@@ -304,13 +304,13 @@ func (c *Conn) NewStream(
 	}
 
 	ctx, sentMark := markContext(ctx)
-
 	s := &grpcClientStream{
-		parentConn: c,
-		requestCtx: ctx,
-		wrapping:   useWrapping,
-		traceID:    traceID,
-		sentMark:   sentMark,
+		parentConn:   c,
+		requestCtx:   ctx,
+		wrapping:     useWrapping,
+		traceID:      traceID,
+		sentMark:     sentMark,
+		observeError: rpcErrorCallback(opts),
 	}
 
 	opts = append(opts, grpc.OnFinish(s.finish))

@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jonboulle/clockwork"
+	"google.golang.org/grpc"
 	grpcCodes "google.golang.org/grpc/codes"
 	grpcStatus "google.golang.org/grpc/status"
 
@@ -128,8 +129,8 @@ func (cfg *WriterReconnectorConfig) validateDirectWrite() error {
 func (cfg *WriterReconnectorConfig) probeWriterPartition(ctx context.Context) (
 	int64, streamFailure, error,
 ) {
-	ctx, failure := cfg.observeWriterStream(ctx)
-	stream, err := cfg.rawTopicClient.StreamWrite(ctx, cfg.Tracer)
+	failure, opts := cfg.observeRPCError()
+	stream, err := cfg.rawTopicClient.StreamWrite(ctx, cfg.Tracer, opts...)
 	if err != nil {
 		return 0, failure, err
 	}
@@ -205,17 +206,6 @@ func NewWriterReconnectorConfig(options ...PublicWriterOption) WriterReconnector
 
 	if cfg.producerID == "" {
 		WithProducerID(uuid.NewString())(&cfg)
-	}
-
-	if cfg.Connect == nil {
-		var connector ConnectFunc = func(ctx context.Context, tracer *trace.Topic) (
-			RawTopicWriterStream,
-			error,
-		) {
-			return cfg.rawTopicClient.StreamWrite(xcontext.MergeContexts(ctx, cfg.LogContext), tracer)
-		}
-
-		cfg.Connect = connector
 	}
 
 	return cfg
@@ -680,11 +670,12 @@ func (w *WriterReconnector) reportReconnectDecision(
 func (w *WriterReconnector) lookupPartitionLocation(
 	ctx context.Context,
 	partitionID int64,
+	opts ...grpc.CallOption,
 ) (rawtopic.PartitionLocation, error) {
 	res, err := w.cfg.rawTopicClient.DescribeTopic(ctx, rawtopic.DescribeTopicRequest{
 		Path:            w.cfg.topic,
 		IncludeLocation: true,
-	})
+	}, opts...)
 	if err != nil {
 		return rawtopic.PartitionLocation{}, xerrors.WithStackTrace(
 			fmt.Errorf("ydb: direct write: describe topic failed: %w", err),
@@ -716,14 +707,14 @@ func (w *WriterReconnector) resolveDirectWritePartition(ctx context.Context) (
 type streamFailure struct {
 	connectTimedOut  bool
 	initSendTimedOut bool
-	transportError   *atomic.Pointer[error]
+	observedError    *atomic.Pointer[error]
 }
 
 func (failure streamFailure) sessionError(err error) error {
-	if failure.transportError != nil {
-		if status := failure.transportError.Load(); status != nil &&
+	if failure.observedError != nil {
+		if status := failure.observedError.Load(); status != nil &&
 			(errors.Is(err, io.EOF) || topic.IsLocalSessionCancellation(err)) {
-			// A send can return EOF for a stream whose receive side already has a gRPC status.
+			// A send can return EOF after the receive side has observed a server error.
 			return *status
 		}
 	}
@@ -742,20 +733,20 @@ func (failure streamFailure) sessionError(err error) error {
 	return err
 }
 
-func (cfg *WriterReconnectorConfig) observeWriterStream(ctx context.Context) (context.Context, streamFailure) {
+func (cfg *WriterReconnectorConfig) observeRPCError() (streamFailure, []grpc.CallOption) {
 	if cfg.MultiMode || cfg.Tracer == nil || cfg.Tracer.OnWriterSessionError == nil {
-		return ctx, streamFailure{}
+		return streamFailure{}, nil
 	}
 
-	var transportError atomic.Pointer[error]
+	var observedError atomic.Pointer[error]
 
-	return conn.WithStreamFinishObserver(ctx, func(err error) {
-		if err != nil && ctx.Err() == nil {
-			if _, ok := grpcStatus.FromError(err); ok {
-				transportError.Store(&err)
-			}
+	observe := conn.ObserveRPCError(func(err error) {
+		if _, ok := grpcStatus.FromError(err); ok || xerrors.OperationError(err) != nil {
+			observedError.CompareAndSwap(nil, &err)
 		}
-	}), streamFailure{transportError: &transportError}
+	})
+
+	return streamFailure{observedError: &observedError}, []grpc.CallOption{observe}
 }
 
 // connectStream limits stream initialization and keeps the local timer's cause
@@ -788,9 +779,10 @@ func (w *WriterReconnector) startWriteStream(
 			return nil, failure, err
 		}
 
-		location, err := w.lookupPartitionLocation(connectCtx, partitionID)
+		failure, opts := w.cfg.observeRPCError()
+		location, err := w.lookupPartitionLocation(connectCtx, partitionID, opts...)
 		if err != nil {
-			return nil, streamFailure{}, err
+			return nil, failure, err
 		}
 
 		connectCtx = endpoint.WithNodeID(
@@ -805,8 +797,8 @@ func (w *WriterReconnector) startWriteStream(
 		)
 	}
 
-	connectCtx, failure := w.cfg.observeWriterStream(connectCtx)
-	stream, err := w.connectWithTimeout(connectCtx)
+	failure, opts := w.cfg.observeRPCError()
+	stream, err := w.connectWithTimeout(connectCtx, opts...)
 	if err != nil {
 		return nil, failure, err
 	}
@@ -840,7 +832,10 @@ func (w *WriterReconnector) needReceiveLastSeqNo() bool {
 	return res
 }
 
-func (w *WriterReconnector) connectWithTimeout(ctx context.Context) (stream RawTopicWriterStream, err error) {
+func (w *WriterReconnector) connectWithTimeout(
+	ctx context.Context,
+	opts ...grpc.CallOption,
+) (stream RawTopicWriterStream, err error) {
 	defer func() {
 		p := recover()
 		if p != nil {
@@ -849,7 +844,11 @@ func (w *WriterReconnector) connectWithTimeout(ctx context.Context) (stream RawT
 		}
 	}()
 
-	return w.cfg.Connect(ctx, w.cfg.Tracer)
+	if w.cfg.Connect != nil {
+		return w.cfg.Connect(ctx, w.cfg.Tracer)
+	}
+
+	return w.cfg.rawTopicClient.StreamWrite(xcontext.MergeContexts(ctx, w.cfg.LogContext), w.cfg.Tracer, opts...)
 }
 
 func (w *WriterReconnector) onAckReceived(count int) {

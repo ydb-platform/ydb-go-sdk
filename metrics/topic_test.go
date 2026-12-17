@@ -561,40 +561,63 @@ func TestTopicWriterReportsObservedCancellationWhenStreamOpenFails(t *testing.T)
 }
 
 func TestTopicWriterReportsObservedStatusWhenActiveSendReturnsEOF(t *testing.T) {
-	ctx := t.Context()
-	registry := newRecordingRegistry()
-	cancelSession := make(chan struct{})
-	dsn := topicmock.GrpcMockTopicConnString(fixenv.New(t), &cancellingTopicWriterTestServer{afterInit: cancelSession})
-	observed := make(chan struct{})
-	db, err := ydb.Open(ctx, dsn,
-		WithTraces(recordingConfig{registry: registry, details: trace.TopicWriterStreamLifeCycleEvents}),
-		ydb.WithTraceDriver(trace.Driver{
-			OnConnStreamFinish: func(info trace.DriverConnStreamFinishInfo) {
-				if info.Context.Err() == nil && grpcStatus.Code(info.Error) == grpcCodes.PermissionDenied {
-					close(observed)
-					<-info.Context.Done()
-				}
-			},
-		}),
-	)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close(context.Background()) })
-	writer, err := db.Topic().StartWriter("orders",
-		topicoptions.WithWriterStartTimeout(-1), topicoptions.WithWriterWaitServerAck(true),
-	)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = writer.Close(context.Background()) })
-	require.NoError(t, writer.WaitInit(ctx))
+	for _, decision := range []string{"stop", "retry"} {
+		t.Run(decision, func(t *testing.T) {
+			ctx := t.Context()
+			registry := newRecordingRegistry()
+			cancelSession := make(chan struct{})
+			server := &cancellingTopicWriterTestServer{afterInit: cancelSession}
+			opts := []topicoptions.WriterOption{topicoptions.WithWriterWaitServerAck(true)}
+			if decision == "retry" {
+				server.next = &topicWriterTestServer{}
+				server.next.failed.Store(true)
+				opts = append(opts, topicoptions.WithWriterCheckRetryErrorFunction(
+					func(args topicoptions.CheckErrorRetryArgs) topicoptions.CheckErrorRetryResult {
+						if errors.Is(args.Error, io.EOF) {
+							return topicoptions.CheckErrorRetryDecisionRetry
+						}
 
-	close(cancelSession)
-	xtest.WaitChannelClosed(t, observed)
-	err = writer.Write(ctx, topicwriter.Message{Data: strings.NewReader("message")})
-	require.ErrorIs(t, err, io.EOF)
-	labels := map[string]string{
-		"endpoint": db.Endpoint(), "database": db.Name(), "topic": "/local/orders", "writer_name": "default",
-		"retry_decision": "stop", "status_code": "PermissionDenied", "error_type": "transport_error",
+						return topicoptions.CheckErrorRetryDecisionStop
+					},
+				))
+			} else {
+				opts = append(opts, topicoptions.WithWriterStartTimeout(-1))
+			}
+			dsn := topicmock.GrpcMockTopicConnString(fixenv.New(t), server)
+			observed := make(chan struct{})
+			db, err := ydb.Open(ctx, dsn,
+				WithTraces(recordingConfig{registry: registry, details: trace.TopicWriterStreamLifeCycleEvents}),
+				ydb.WithTraceDriver(trace.Driver{
+					OnConnStreamFinish: func(info trace.DriverConnStreamFinishInfo) {
+						if info.Context.Err() == nil && grpcStatus.Code(info.Error) == grpcCodes.PermissionDenied {
+							close(observed)
+							<-info.Context.Done()
+						}
+					},
+				}),
+			)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close(context.Background()) })
+			writer, err := db.Topic().StartWriter("orders", opts...)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = writer.Close(context.Background()) })
+			require.NoError(t, writer.WaitInit(ctx))
+
+			close(cancelSession)
+			xtest.WaitChannelClosed(t, observed)
+			err = writer.Write(ctx, topicwriter.Message{Data: strings.NewReader("message")})
+			if decision == "retry" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, io.EOF)
+			}
+			labels := map[string]string{
+				"endpoint": db.Endpoint(), "database": db.Name(), "topic": "/local/orders", "writer_name": "default",
+				"retry_decision": decision, "status_code": "PermissionDenied", "error_type": "transport_error",
+			}
+			require.Equal(t, float64(1), registry.value("ydb.topic.writer.session.errors", labels))
+		})
 	}
-	require.Equal(t, float64(1), registry.value("ydb.topic.writer.session.errors", labels))
 }
 
 func TestTopicWriterSessionErrorsFollowDetailChanges(t *testing.T) {
@@ -1357,9 +1380,14 @@ type cancellingTopicWriterTestServer struct {
 
 	beforeInit bool
 	afterInit  <-chan struct{}
+	next       *topicWriterTestServer
+	opened     atomic.Bool
 }
 
 func (s *cancellingTopicWriterTestServer) StreamWrite(stream Ydb_Topic_V1.TopicService_StreamWriteServer) error {
+	if s.next != nil && s.opened.Swap(true) {
+		return s.next.StreamWrite(stream)
+	}
 	if !s.beforeInit {
 		if _, err := stream.Recv(); err != nil {
 			return err
