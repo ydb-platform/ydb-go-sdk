@@ -187,9 +187,13 @@ func sendInitRequest(
 	ctx context.Context, stream RawTopicWriterStream, req *rawtopicwriter.InitRequest,
 ) (timedOut bool, err error) {
 	if raw, ok := stream.(*rawtopicwriter.StreamWriter); ok {
-		cause, err := raw.SendInit(ctx, req)
+		err := raw.SendInit(ctx, req)
+		var canceled *rawtopicwriter.InitSendCanceledError
+		if errors.As(err, &canceled) {
+			return errors.Is(context.Cause(ctx), errConnTimeout), canceled.Unwrap()
+		}
 
-		return errors.Is(cause, errConnTimeout), err
+		return false, err
 	}
 	err = stream.Send(req)
 
