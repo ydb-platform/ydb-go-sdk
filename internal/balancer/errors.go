@@ -2,9 +2,12 @@ package balancer
 
 import (
 	"context"
+	"slices"
+	"strings"
 
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 	grpcCodes "google.golang.org/grpc/codes"
+	grpcStatus "google.golang.org/grpc/status"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xslices"
@@ -45,6 +48,11 @@ var (
 	badCodes = xslices.Subtract(xslices.Keys(allCodes), goodCodes)
 )
 
+const (
+	banOverload uint32 = 1 << iota
+	banFailure
+)
+
 type (
 	ctxBanOnOperationError          struct{}
 	ctxBanOnContextDeadlineExceeded struct{}
@@ -77,21 +85,34 @@ func BanOnSessionCreate(ctx context.Context) context.Context {
 	return BanOnContextDeadlineExceeded(ctx)
 }
 
-func IsBadConn(ctx context.Context, err error, ignoreCodes ...grpcCodes.Code) bool {
-	if xerrors.IsTransportError(err, xslices.Subtract(badCodes, ignoreCodes)...) {
-		return true
-	}
-
+func classifyBan(ctx context.Context, err error, ignoreCodes ...grpcCodes.Code) uint32 {
 	operationErrorCodes, _ := ctx.Value(ctxBanOnOperationError{}).(operationErrorCodesType)
 
 	if len(operationErrorCodes) > 0 && xerrors.IsOperationError(err, operationErrorCodes...) {
-		return true
+		return banFailure
 	}
 
 	banOnContextDeadlineExceeded, has := ctx.Value(ctxBanOnContextDeadlineExceeded{}).(bool)
 	if has && banOnContextDeadlineExceeded && xerrors.Is(err, context.DeadlineExceeded) {
-		return true
+		return banFailure
 	}
 
-	return false
+	transport := xerrors.TransportError(err)
+	if transport == nil {
+		return 0
+	}
+	code := grpcCodes.Code(transport.Code())
+	switch {
+	case slices.Contains(ignoreCodes, code):
+		return 0
+	case code == grpcCodes.ResourceExhausted:
+		if transport.Type() == xerrors.TypeRetryable &&
+			!strings.Contains(grpcStatus.Convert(transport).Message(), "metadata size exceeds ") {
+			return banOverload
+		}
+	case slices.Contains(badCodes, code):
+		return banFailure
+	}
+
+	return 0
 }

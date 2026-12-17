@@ -10,11 +10,32 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 )
 
+type endpointBan struct {
+	reasons atomic.Uint32
+}
+
+func (b *endpointBan) Load() bool {
+	return b.reasons.Load() != 0
+}
+
+func (b *endpointBan) clear() {
+	b.reasons.Store(0)
+}
+
+func (b *endpointBan) allowsPin() bool {
+	return b.reasons.Load()&banFailure == 0
+}
+
+// add reports the first ban. A late overload must not undo a failure.
+func (b *endpointBan) add(reason uint32) bool {
+	return b.reasons.Or(reason) == 0
+}
+
 type balancerConn struct {
 	*conn.Conn
 
 	priority policy.EndpointPriority
-	banned   atomic.Bool
+	banned   endpointBan
 	// The first wrapper identifies uninterrupted membership in this balancer.
 	// Another driver can keep the channel alive after this balancer drops the node.
 	first *conn.Conn

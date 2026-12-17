@@ -299,7 +299,7 @@ func (b *Balancer) clearBans(ctx context.Context) {
 	current := b.connections()
 	for _, cc := range current.All() {
 		if cc.banned.Load() {
-			cc.banned.Store(false)
+			cc.banned.clear()
 			allowed = append(allowed, cc)
 		}
 	}
@@ -492,9 +492,11 @@ func (b *Balancer) NewStream(
 }
 
 func (b *Balancer) banOnError(ctx context.Context, cc *balancerConn, err error) {
-	if err != nil && !xerrors.Is(err, io.EOF) &&
-		IsBadConn(ctx, err, b.driverConfig.ExcludeGRPCCodesForPessimization()...) {
-		b.ban(ctx, cc, err)
+	if err == nil || xerrors.Is(err, io.EOF) {
+		return
+	}
+	if reason := classifyBan(ctx, err, b.driverConfig.ExcludeGRPCCodesForPessimization()...); reason != 0 {
+		b.banWithReason(ctx, cc, reason, err)
 	}
 }
 
@@ -559,7 +561,7 @@ func (b *Balancer) selectConnection(ctx context.Context) (*balancerConn, error) 
 
 	if nodeID, ok := endpoint.ContextNodeID(ctx); ok {
 		connection := state.connByNodeID[nodeID]
-		if connection != nil && !connection.banned.Load() {
+		if connection != nil && connection.banned.allowsPin() {
 			return connection, nil
 		}
 		if !endpoint.ContextFallback(ctx) {
@@ -575,28 +577,32 @@ func (b *Balancer) selectConnection(ctx context.Context) (*balancerConn, error) 
 }
 
 func (b *Balancer) ban(ctx context.Context, connection *balancerConn, cause error) {
+	b.banWithReason(ctx, connection, banFailure, cause)
+}
+
+func (b *Balancer) banWithReason(ctx context.Context, connection *balancerConn, reason uint32, cause error) {
 	if b.policy.SingleConnection() {
 		return
 	}
 
-	if !b.markBanned(connection) {
+	if !b.markBanned(connection, reason) {
 		return
 	}
 
 	gtrace.DriverOnConnBan(
 		b.driverConfig.Trace(), &ctx,
-		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer.(*Balancer).ban"),
+		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer.(*Balancer).banWithReason"),
 		connection.Endpoint(), connection.State(), cause,
 	)(state.Banned)
 }
 
-func (b *Balancer) markBanned(connection *balancerConn) bool {
+func (b *Balancer) markBanned(connection *balancerConn, reason uint32) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	current := b.connections()
 	candidate := current.byKey(connection.Endpoint().Key())
-	if candidate == nil || candidate.first != connection.first || candidate.banned.Swap(true) {
+	if candidate == nil || candidate.first != connection.first || !candidate.banned.add(reason) {
 		return false
 	}
 	if candidate.priority.Excluded ||
