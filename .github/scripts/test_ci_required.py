@@ -111,16 +111,13 @@ class WorkflowConfigurationTest(unittest.TestCase):
         contexts = {
             "tests": "ci-tests", "examples": "ci-examples", "lint": "ci-lint",
             "codeql-analysis": "ci-codeql", "check-codegen": "ci-codegen",
-            "breaking": "ci-breaking", "changelog": "ci-changelog",
+            "breaking": "ci-breaking",
         }
         master_pr = "github.event_name == 'pull_request' && github.base_ref == 'master'"
         for workflow, context in contexts.items():
             with self.subTest(workflow=workflow):
                 config = workflow_config(workflow)
-                events = {"opened", "reopened", "synchronize", "edited"}
-                if workflow == "changelog":
-                    events |= {"labeled", "unlabeled"}
-                self.assertEqual(events, set(config["on"]["pull_request"]["types"]))
+                self.assertEqual({"opened", "reopened", "synchronize", "edited"}, set(config["on"]["pull_request"]["types"]))
                 jobs = config["jobs"]
                 required = jobs.pop("required")
                 self.assertEqual(set(jobs), set(required["needs"]))
@@ -152,7 +149,15 @@ class WorkflowConfigurationTest(unittest.TestCase):
     def test_lint_has_no_skip_label_and_changelog_uses_current_labels(self):
         lint = Path(__file__).resolve().parents[1] / "workflows" / "lint.yml"
         self.assertNotIn("no lint", lint.read_text().casefold())
-        changelog = workflow_config("changelog")["jobs"]["changelog"]
+        config = workflow_config("changelog")
+        self.assertEqual(
+            {"opened", "reopened", "synchronize", "edited", "labeled", "unlabeled"},
+            set(config["on"]["pull_request"]["types"]),
+        )
+        self.assertEqual({"changelog"}, set(config["jobs"]))
+        changelog = config["jobs"]["changelog"]
+        self.assertEqual("${{ github.base_ref == 'master' && 'ci-changelog' || 'changelog' }}", changelog["name"])
+        self.assertNotIn("needs", changelog)
         self.assertNotIn("if", changelog)
         check = changelog["steps"][0]["run"]
         mock_gh = '''gh() {

@@ -67,11 +67,14 @@ The `SLO` label is added **manually by a developer**, only after all other revie
 `no tests`, `no integration tests`, `no changelog`, `no examples`, `no slo`, `broken changes`
 
 After the first successful PR runs, configure these required statuses for `master`:
-`ci-breaking / result`, `ci-changelog / result`, `ci-codegen / result`,
+`ci-breaking / result`, `ci-changelog`, `ci-codegen / result`,
 `ci-codeql / result`, `ci-examples / result`, `ci-lint / result`, and `ci-tests / result`.
-Each verdict depends on the jobs in its own workflow. GitHub reruns it with a retried dependency.
+GitHub reruns each dependent verdict with a retried job. The verdict appears after its dependencies finish,
+so a previous verdict on the same commit can still be displayed while the rerun is in progress.
 Update `required.needs` and `required.with.jobs` when changing the job or matrix inventory.
-The changelog workflow reads current PR labels. SLO, SLO label validation, and benchmarks report separately.
+The standalone `ci-changelog` job reads current PR labels and appears as soon as GitHub queues it.
+Runner acquisition failures in `ci-changelog` or in a verdict job require a rerun of that job.
+SLO, SLO label validation, and benchmarks report separately.
 
 ## Changelog (unreleased)
 

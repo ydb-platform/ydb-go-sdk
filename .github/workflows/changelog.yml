@@ -5,7 +5,7 @@ on:
     types: [opened, reopened, synchronize, edited, labeled, unlabeled]
 jobs:
   changelog:
-    name: changelog
+    name: ${{ github.base_ref == 'master' && 'ci-changelog' || 'changelog' }}
     permissions:
       pull-requests: read
     concurrency:
@@ -28,11 +28,3 @@ jobs:
             echo '::error::CHANGELOG.md must be updated'
             exit 1
           fi
-  required:
-    needs: [changelog]
-    if: ${{ always() && github.event_name == 'pull_request' && github.base_ref == 'master' }}
-    name: ${{ github.event_name == 'pull_request' && github.base_ref == 'master' && 'ci-changelog' || 'changelog verdict' }}
-    permissions: {actions: read, checks: read, contents: read}
-    uses: ./.github/workflows/ci-required.yml
-    with:
-      jobs: '{"changelog":1}'
