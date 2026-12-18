@@ -114,7 +114,18 @@ func (w *StreamWriter) Recv() (ServerMessage, error) {
 	}
 }
 
-func (w *StreamWriter) Send(rawMsg ClientMessage) (err error) {
+func (w *StreamWriter) Send(rawMsg ClientMessage) error {
+	_, err := w.send(context.Background(), rawMsg)
+
+	return err
+}
+
+// SendInit reports whether local cancellation was visible when sending the request failed.
+func (w *StreamWriter) SendInit(ctx context.Context, req *InitRequest) (canceled bool, err error) {
+	return w.send(ctx, req)
+}
+
+func (w *StreamWriter) send(initCtx context.Context, rawMsg ClientMessage) (canceled bool, err error) {
 	w.sendCloseMtx.Lock()
 	defer func() {
 		w.sendCloseMtx.Unlock()
@@ -126,7 +137,7 @@ func (w *StreamWriter) Send(rawMsg ClientMessage) (err error) {
 	case *InitRequest:
 		initReqProto, initErr := v.toProto()
 		if initErr != nil {
-			return initErr
+			return false, initErr
 		}
 		protoMsg.ClientMessage = &Ydb_Topic.StreamWriteMessage_FromClient_InitRequest{
 			InitRequest: initReqProto,
@@ -134,22 +145,28 @@ func (w *StreamWriter) Send(rawMsg ClientMessage) (err error) {
 	case *WriteRequest:
 		writeReqProto, writeErr := v.toProto()
 		if writeErr != nil {
-			return writeErr
+			return false, writeErr
 		}
 
-		return w.Stream.Send(&Ydb_Topic.StreamWriteMessage_FromClient{ClientMessage: writeReqProto})
+		return false, w.Stream.Send(&Ydb_Topic.StreamWriteMessage_FromClient{ClientMessage: writeReqProto})
 	case *UpdateTokenRequest:
 		protoMsg.ClientMessage = &Ydb_Topic.StreamWriteMessage_FromClient_UpdateTokenRequest{
 			UpdateTokenRequest: v.ToProto(),
 		}
 	default:
-		return xerrors.WithStackTrace(xerrors.Wrap(fmt.Errorf(
+		return false, xerrors.WithStackTrace(xerrors.Wrap(fmt.Errorf(
 			"ydb: unexpected message type for send to raw writer stream: '%v'",
 			reflect.TypeOf(rawMsg),
 		)))
 	}
 
 	err = w.Stream.Send(&protoMsg)
+	if err != nil && initCtx.Err() != nil {
+		// The SDK transport records local cancellation on its error before running trace callbacks.
+		// A bare gRPC stream needs a context snapshot here, before the writer trace runs.
+		var sdkErr xerrors.Error
+		canceled = xerrors.IsContextError(err) || !errors.As(err, &sdkErr)
+	}
 	w.writtenMessagesCount++
 	gtrace.TopicOnWriterSentGRPCMessage(
 		w.Tracer,
@@ -161,10 +178,12 @@ func (w *StreamWriter) Send(rawMsg ClientMessage) (err error) {
 		err,
 	)
 	if err != nil {
-		return xerrors.WithStackTrace(xerrors.Wrap(fmt.Errorf("ydb: failed to send grpc message to writer stream: %w", err)))
+		return canceled, xerrors.WithStackTrace(xerrors.Wrap(fmt.Errorf(
+			"ydb: failed to send grpc message to writer stream: %w", err,
+		)))
 	}
 
-	return nil
+	return false, nil
 }
 
 func (w *StreamWriter) CloseSend() error {

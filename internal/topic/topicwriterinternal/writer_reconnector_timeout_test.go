@@ -4,6 +4,7 @@ package topicwriterinternal
 
 import (
 	"context"
+	"errors"
 	"io"
 	"testing"
 	"testing/synctest"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicwriter"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
@@ -133,6 +135,115 @@ func TestWriterReconnector_DefaultConnectTimeout(t *testing.T) {
 	}
 }
 
+func TestWriterReconnector_SessionErrorAfterConnectTimeout(t *testing.T) {
+	unavailable := xerrors.Transport(status.Error(codes.Unavailable, "unavailable"))
+	for _, tc := range []struct {
+		name         string
+		transportErr error
+		wantErr      error
+		contextLost  bool
+	}{
+		{
+			name: "local cancellation", transportErr: xerrors.Transport(status.Error(codes.Canceled, "init cancelled")),
+			wantErr: context.DeadlineExceeded,
+		},
+		{
+			name: "transport EOF without context cause", transportErr: xerrors.Transport(io.EOF),
+			wantErr: context.DeadlineExceeded, contextLost: true,
+		},
+		{
+			name: "gRPC cancellation without context cause", transportErr: status.Error(codes.Canceled, "init cancelled"),
+			wantErr: context.DeadlineExceeded, contextLost: true,
+		},
+		{name: "independent transport error", transportErr: unavailable, wantErr: unavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var connectErr, policyErr error
+				var events []trace.TopicWriterSessionErrorInfo
+				w := newTestWriterStopped(
+					WithConnectTimeout(time.Second),
+					WithConnectFunc(func(ctx context.Context, _ *trace.Topic) (RawTopicWriterStream, error) {
+						if connectErr != nil {
+							return nil, io.ErrUnexpectedEOF
+						}
+						if tc.contextLost {
+							stream := NewMockRawTopicWriterStream(gomock.NewController(t))
+							stream.EXPECT().Endpoint().Return(nil).AnyTimes()
+							stream.EXPECT().Send(gomock.Any()).DoAndReturn(func(rawtopicwriter.ClientMessage) error {
+								<-ctx.Done()
+								connectErr = tc.transportErr
+
+								return connectErr
+							})
+							stream.EXPECT().CloseSend().Return(nil)
+
+							return stream, nil
+						}
+						<-ctx.Done()
+						connectErr = errors.Join(ctx.Err(), tc.transportErr)
+
+						return nil, connectErr
+					}),
+					func(cfg *WriterReconnectorConfig) {
+						cfg.RetrySettings.CheckError = func(args topic.PublicCheckErrorRetryArgs) topic.PublicCheckRetryResult {
+							if policyErr == nil {
+								policyErr = args.Error
+
+								return topic.PublicRetryDecisionRetry
+							}
+
+							return topic.PublicRetryDecisionStop
+						}
+					},
+					WithTrace(&trace.Topic{OnWriterSessionError: func(info trace.TopicWriterSessionErrorInfo) {
+						events = append(events, info)
+					}}),
+				)
+				w.start()
+				require.ErrorIs(t, w.WaitInit(t.Context()), io.ErrUnexpectedEOF)
+				if tc.contextLost {
+					require.ErrorIs(t, policyErr, connectErr)
+				} else {
+					require.Same(t, connectErr, policyErr)
+				}
+				require.Len(t, events, 2)
+				require.True(t, events[0].Retry)
+				require.ErrorIs(t, events[0].Error, tc.wantErr)
+			})
+		})
+	}
+}
+
+func TestWriterReconnector_KeepsServerCancellationWhenInitSendCleanupTimesOut(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var events []trace.TopicWriterSessionErrorInfo
+		serverErr := xerrors.Transport(status.Error(codes.Canceled, "server cancelled"))
+		w := newTestWriterStopped(
+			WithConnectTimeout(time.Second),
+			WithStartTimeout(-1),
+			recordWriterSessionErrors(&events),
+			WithConnectFunc(func(ctx context.Context, _ *trace.Topic) (RawTopicWriterStream, error) {
+				stream := NewMockRawTopicWriterStream(gomock.NewController(t))
+				stream.EXPECT().Endpoint().Return(nil).AnyTimes()
+				stream.EXPECT().Send(gomock.Any()).Return(serverErr)
+				stream.EXPECT().CloseSend().DoAndReturn(func() error {
+					<-ctx.Done()
+
+					return nil
+				})
+
+				return stream, nil
+			}),
+		)
+		w.start()
+		require.ErrorIs(t, w.WaitInit(t.Context()), serverErr)
+		require.Len(t, events, 1)
+		require.False(t, events[0].Retry)
+		require.ErrorIs(t, events[0].Error, serverErr)
+	})
+}
+
 func TestWriterReconnector_RetriesInitResponseAfterConnectTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
@@ -141,9 +252,13 @@ func TestWriterReconnector_RetriesInitResponseAfterConnectTimeout(t *testing.T) 
 		written := make(chan int, 1)
 		ctrl := gomock.NewController(t)
 		attempt := 0
+		var sessionErrors []trace.TopicWriterSessionErrorInfo
 		writer := newTestWriterStopped(
 			WithConnectTimeout(time.Second),
 			WithWaitAckOnWrite(true),
+			WithTrace(&trace.Topic{OnWriterSessionError: func(info trace.TopicWriterSessionErrorInfo) {
+				sessionErrors = append(sessionErrors, info)
+			}}),
 			WithConnectFunc(func(streamCtx context.Context, _ *trace.Topic) (RawTopicWriterStream, error) {
 				attempt++
 				streamAttempt := attempt
@@ -198,6 +313,9 @@ func TestWriterReconnector_RetriesInitResponseAfterConnectTimeout(t *testing.T) 
 
 		require.NoError(t, writer.Write(ctx, newTestMessages(1)))
 		require.Equal(t, 2, <-written)
+		require.Len(t, sessionErrors, 1)
+		require.True(t, sessionErrors[0].Retry)
+		require.ErrorIs(t, sessionErrors[0].Error, context.DeadlineExceeded)
 	})
 }
 

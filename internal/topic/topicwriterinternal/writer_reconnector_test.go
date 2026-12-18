@@ -15,6 +15,7 @@ import (
 	"testing/iotest"
 	"time"
 
+	"github.com/jonboulle/clockwork"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
@@ -573,18 +574,20 @@ func TestWriterImpl_Reconnect(t *testing.T) {
 		mc := gomock.NewController(t)
 		strm := NewMockRawTopicWriterStream(mc)
 
-		w := newTestWriterStopped()
+		var events []trace.TopicWriterSessionErrorInfo
+		clock := clockwork.NewFakeClock()
+		w := newTestWriterStopped(WithClock(clock), recordWriterSessionErrors(&events))
 
 		ctx := xtest.Context(t)
-		testErr := errors.New("test")
+		connectErr := xerrors.Retryable(errors.New("connect failed"))
+		initErr := errors.New("init failed")
 
-		connectCalled := false
-		connectCalledChan := make(empty.Chan)
-
-		w.cfg.Connect = func(streamCtxArg context.Context, _ *trace.Topic) (RawTopicWriterStream, error) {
-			close(connectCalledChan)
-			connectCalled = true
-			require.NotEqual(t, ctx, streamCtxArg)
+		var attemptDone []empty.ChanReadonly
+		w.cfg.Connect = func(streamCtx context.Context, _ *trace.Topic) (RawTopicWriterStream, error) {
+			attemptDone = append(attemptDone, streamCtx.Done())
+			if len(attemptDone) == 1 {
+				return nil, connectErr
+			}
 
 			return strm, nil
 		}
@@ -592,13 +595,22 @@ func TestWriterImpl_Reconnect(t *testing.T) {
 		initRequest := testCreateInitRequest(w)
 		strm.EXPECT().Endpoint().Return(nil).AnyTimes()
 		strm.EXPECT().Send(&initRequest)
-		strm.EXPECT().Recv().Return(nil, testErr)
+		strm.EXPECT().Recv().Return(nil, initErr)
 		strm.EXPECT().CloseSend()
 
-		w.connectionLoop(ctx)
-
-		require.True(t, connectCalled)
-		require.ErrorIs(t, w.background.CloseReason(), testErr)
+		w.start()
+		require.NoError(t, clock.BlockUntilContext(ctx, 1))
+		clock.Advance(time.Minute)
+		require.ErrorIs(t, w.WaitInit(ctx), initErr)
+		require.Len(t, attemptDone, 2)
+		require.NotEqual(t, attemptDone[0], attemptDone[1], "retries need independent stream contexts")
+		for _, done := range attemptDone {
+			xtest.WaitChannelClosed(t, done)
+		}
+		require.Equal(t, []trace.TopicWriterSessionErrorInfo{
+			{Writer: w.cfg.writerInfo(), Retry: true, Error: connectErr},
+			{Writer: w.cfg.writerInfo(), Error: initErr},
+		}, events)
 	})
 
 	xtest.TestManyTimesWithName(t, "ReconnectOnErrors", func(t testing.TB) {
@@ -1330,4 +1342,10 @@ func TestWriterReconnector_CreateMessagesWithContent(t *testing.T) {
 		require.Zero(t, done.UncompressedSize)
 		require.Zero(t, done.CompressedSize)
 	})
+}
+
+func recordWriterSessionErrors(events *[]trace.TopicWriterSessionErrorInfo) PublicWriterOption {
+	return WithTrace(&trace.Topic{OnWriterSessionError: func(info trace.TopicWriterSessionErrorInfo) {
+		*events = append(*events, info)
+	}})
 }

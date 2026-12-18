@@ -68,20 +68,21 @@ type SingleStreamWriter struct {
 }
 
 func NewSingleStreamWriter(
-	ctxForPProfLabelsOnly context.Context,
+	ctx context.Context,
 	cfg SingleStreamWriterConfig, //nolint:gocritic
-) (*SingleStreamWriter, error) {
-	res := newSingleStreamWriterStopped(ctxForPProfLabelsOnly, cfg)
+) (_ *SingleStreamWriter, initSendTimedOut bool, err error) {
+	res := newSingleStreamWriterStopped(ctx, cfg)
 
-	if err := res.initStream(); err != nil {
+	initSendTimedOut, err = res.initStream(ctx)
+	if err != nil {
 		_ = res.close(context.Background(), err)
 
-		return nil, err
+		return nil, initSendTimedOut, err
 	}
 
 	res.start()
 
-	return res, nil
+	return res, false, nil
 }
 
 func newSingleStreamWriterStopped(
@@ -130,7 +131,7 @@ func (w *SingleStreamWriter) start() {
 	w.background.Start("topic writer receive messages", w.receiveMessagesLoop)
 }
 
-func (w *SingleStreamWriter) initStream() (err error) {
+func (w *SingleStreamWriter) initStream(ctx context.Context) (initSendTimedOut bool, err error) {
 	logCtx := w.cfg.LogContext
 	traceOnDone := gtrace.TopicOnWriterInitStream(
 		w.cfg.Tracer,
@@ -144,23 +145,23 @@ func (w *SingleStreamWriter) initStream() (err error) {
 	}()
 
 	req := w.createInitRequest()
-	if err = w.cfg.stream.Send(&req); err != nil {
-		return err
+	if initSendTimedOut, err = sendInitRequest(ctx, w.cfg.stream, &req); err != nil {
+		return initSendTimedOut, err
 	}
 	recvMessage, err := w.cfg.stream.Recv()
 	if err != nil {
-		return err
+		return false, err
 	}
 	result, ok := recvMessage.(*rawtopicwriter.InitResult)
 	if !ok {
-		return xerrors.WithStackTrace(
+		return false, xerrors.WithStackTrace(
 			fmt.Errorf("ydb: failed init response message type: %v", reflect.TypeOf(recvMessage)),
 		)
 	}
 
 	w.allowedCodecs = calculateAllowedCodecs(w.cfg.forceCodec, w.cfg.encodersMap, result.SupportedCodecs)
 	if len(w.allowedCodecs) == 0 {
-		return xerrors.WithStackTrace(errNoAllowedCodecs)
+		return false, xerrors.WithStackTrace(errNoAllowedCodecs)
 	}
 
 	w.Encoder = topicwritercommon.NewEncoderSelector(
@@ -179,7 +180,20 @@ func (w *SingleStreamWriter) initStream() (err error) {
 	w.PartitionID = result.PartitionID
 	w.CodecsFromServer = result.SupportedCodecs
 
-	return nil
+	return false, nil
+}
+
+func sendInitRequest(
+	ctx context.Context, stream RawTopicWriterStream, req *rawtopicwriter.InitRequest,
+) (timedOut bool, err error) {
+	if raw, ok := stream.(*rawtopicwriter.StreamWriter); ok {
+		canceled, err := raw.SendInit(ctx, req)
+
+		return canceled && errors.Is(context.Cause(ctx), errConnTimeout), err
+	}
+	err = stream.Send(req)
+
+	return err != nil && errors.Is(context.Cause(ctx), errConnTimeout), err
 }
 
 func (w *SingleStreamWriter) createInitRequest() rawtopicwriter.InitRequest {
