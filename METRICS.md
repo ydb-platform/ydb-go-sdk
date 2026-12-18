@@ -1,13 +1,17 @@
 # Topic reader and listener metrics
 
-Pull readers and listeners report three cumulative counters for message counts and received bytes. Listeners also report session errors. Each series carries the configured `endpoint`, normalized `database` path, optional `consumer`, and `reader.name`. Set the name with `topicoptions.WithReaderName` or `topicoptions.WithListenerReaderName`. An empty or omitted name becomes `default`. Readers with identical labels contribute to the same series.
+Pull readers and listeners report five cumulative counters and two gauges. Listeners also report session errors. Each series carries the configured `endpoint`, normalized `database` path, optional `consumer`, and `reader.name`. Set the name with `topicoptions.WithReaderName` or `topicoptions.WithListenerReaderName`. An empty or omitted name becomes `default`. Readers with identical labels contribute to the same series.
 
-| Counter | Unit | Additional labels | What it counts |
-| --- | --- | --- | --- |
-| `ydb.topic.reader.received.messages` | `{message}` | `topic` | Messages accepted from the stream |
-| `ydb.topic.reader.delivered.messages` | `{message}` | `topic` | Messages handed to the application |
-| `ydb.topic.reader.received.bytes` | `By` | | Read response sizes reported by the server, including discarded data |
-| `ydb.topic.reader.session.errors` | `{error}` | `retry_decision`, `status_code`, `error.type` | Listener session failures for which the SDK decides to retry or stop |
+| Instrument | Kind | Unit | Additional labels | What it measures |
+| --- | --- | --- | --- | --- |
+| `ydb.topic.reader.received.messages` | Counter | `{message}` | `topic` | Messages accepted from the stream |
+| `ydb.topic.reader.delivered.messages` | Counter | `{message}` | `topic` | Messages handed to the application |
+| `ydb.topic.reader.received.bytes` | Counter | `By` | | Read response sizes reported by the server, including discarded data |
+| `ydb.topic.reader.session.errors` | Counter | `{error}` | `retry_decision`, `status_code`, `error.type` | Listener session failures for which the SDK decides to retry or stop |
+| `ydb.topic.reader.commit.queued` | Counter | `{message}` | `topic` | Offset spans accepted for non-transactional commits |
+| `ydb.topic.reader.commit.acknowledged` | Counter | `{message}` | `topic` | Queued offset spans acknowledged by the server |
+| `ydb.topic.reader.local_buffer.messages` | Gauge | `{message}` | | Messages buffered for delivery across the reader's topics |
+| `ydb.topic.reader.credit_balance_bytes` | Gauge | `By` | | Bytes requested successfully minus bytes received |
 
 `retry_decision` is `retry` or `stop`. For `transport_error`, `status_code` carries the gRPC code name, such as `Unavailable`. For `ydb_error`, it carries the YDB status name, such as `BAD_SESSION`. Unrecognized gRPC or YDB codes, an unspecified YDB status and an unclassified error have status `unknown`, so the label set stays bounded. An unclassified error also has type `unknown`. A local context cancellation or deadline, such as an SDK connect or operation timeout, counts only as a `retry` when the SDK replaces the stream, with status `Canceled` or `DeadlineExceeded` and type `transport_error`. If an identifiable server failure occurs alongside local cancellation, the counter records the server status and the SDK's decision. A server-returned `Canceled` or `DeadlineExceeded` can count as either decision. Caller shutdown is excluded.
 
@@ -15,10 +19,14 @@ Pull readers and listeners report three cumulative counters for message counts a
 
 Use stable logical reader names and a bounded set of topics and consumers to limit the number of exported series. The driver bounds its cache of counter bindings. The registry manages the exported series independently.
 
-`metrics.WithTraces` checks the current detail mask for each topic event. Updating the mask takes effect for active readers and listeners. For pull readers, `trace.TopicReaderMessageEvents` enables messages and bytes. For listeners, `trace.TopicListenerStreamEvents` enables all four counters.
+`commit.queued` adds the length of each accepted range `[start, end)` whose end exceeds the partition session's committed offset. Gaps count toward the span, and duplicate or overlapping submissions count separately. A commit response or forced partition stop adds the full span of each pending range it newly covers to `commit.acknowledged`. Transactional commits can advance the committed offset while ordinary submissions await acknowledgement from the stream.
 
-The SDK uses `metrics.RegistryWithDescriptors` on the scoped topic reader registry when available, then falls back to the registry passed to `metrics.WithTraces`. Descriptor registries receive the names and units above. When a reader has no consumer, the attribute is omitted. Legacy registries build names through `WithSystem` using their own separator and receive `reader_name`, `error_type`, and an empty `consumer` value for a reader without a consumer.
+`local_buffer.messages` decreases when messages leave the buffer through delivery or discard. `credit_balance_bytes` subtracts the server-reported size of each read response and can be negative. Both gauges apply signed deltas. Closing a stream removes its outstanding contribution, including on reconnect.
 
-Message and byte counters use one `Add(int64)` or `Add(float64)` call per positive update. Counters implementing only `Inc()` receive session-error updates, one per decision. The SDK records metrics synchronously while receiving data, delivering messages to the application, or handling a failed session. Custom registry methods must return promptly without panicking or calling driver, reader, or listener lifecycle methods such as `Close`.
+`metrics.WithTraces` checks the current detail mask for each topic event. For pull readers, `trace.TopicReaderMessageEvents` enables message counts, received bytes and both gauges. `trace.TopicReaderStreamEvents` enables the commit counters. For listeners, `trace.TopicListenerStreamEvents` enables all eight instruments. After a mask change, each gauge reconciles its contribution on its next update or when the stream closes. Acknowledgement tracking requires a counter that supports batched updates. It retains only submissions admitted while the commit events are enabled.
 
-The OpenTelemetry adapter v0.11.1 implements only `Inc()` and exports session errors with legacy naming. Exporting the three volume counters and the canonical names and units requires the pending [OpenTelemetry adapter change](https://github.com/ydb-platform/ydb-go-sdk-otel/pull/37).
+Descriptor support is independent for counters (`metrics.RegistryWithDescriptors`) and gauges (`metrics.RegistryWithGaugeDescriptors`). For each capability, the SDK tries the scoped topic reader registry and then the registry passed to `metrics.WithTraces`. Descriptor registries receive the names and units above. They omit the `consumer` attribute for readers without a consumer. Legacy registries build names through `WithSystem` using their own separator and receive `reader_name`, `error_type`, and an empty `consumer` value for a reader without a consumer.
+
+Message, byte and commit counters use one `Add(int64)` or `Add(float64)` call per positive update. Counters implementing only `Inc()` receive session-error updates, one per decision. The SDK records metrics synchronously on the reader and listener paths. Custom registry methods must return promptly without panicking or calling driver, reader, or listener lifecycle methods such as `Close`.
+
+The OpenTelemetry adapter v0.11.1 implements only `Inc()` on counters and uses legacy naming. The pending adapter change adds bulk counters and canonical names and units. [OpenTelemetry adapter PR](https://github.com/ydb-platform/ydb-go-sdk-otel/pull/37)

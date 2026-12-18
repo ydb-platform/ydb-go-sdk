@@ -6,7 +6,9 @@ import (
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicreader"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xcontext"
+	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
 type PartitionSession struct {
@@ -24,6 +26,16 @@ type PartitionSession struct {
 	lastReceivedOffsetEndVal atomic.Int64
 	committedOffsetVal       atomic.Int64
 	noMoreMessages           atomic.Bool
+	commitMetrics            func(queued, acknowledged int64, trackAcknowledged *bool)
+	trackAcknowledged        bool
+	commitMetricsClosed      bool // protected by the owning committer's mutex
+}
+
+// BindCommitMetrics binds the observer before the assignment is published.
+func (s *PartitionSession) BindCommitMetrics(tracer *trace.Topic, reader trace.TopicReaderInfo) {
+	if tracer != nil && tracer.OnReaderCommitMetrics != nil {
+		s.commitMetrics = gtrace.TopicOnReaderCommitMetrics(tracer, reader, s.Topic, &s.trackAcknowledged)
+	}
 }
 
 func NewPartitionSession(

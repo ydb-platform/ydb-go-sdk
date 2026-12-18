@@ -1,3 +1,5 @@
+* Added per-topic commit counters and gauges for buffered messages and outstanding read credit to topic readers and listeners. See [METRICS.md](METRICS.md).
+
 ## v3.159.8
 * Fixed multi-partition topic writers (`topicoptions.WithWriteToManyPartitions`) leaving active and idle sessions open when closing another partition failed.
 

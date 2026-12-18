@@ -17,7 +17,8 @@ const (
 type PartitionSessionStorage struct {
 	m sync.RWMutex
 
-	sessions map[rawtopicreader.PartitionSessionID]*sessionInfo
+	sessions  map[rawtopicreader.PartitionSessionID]*sessionInfo
+	canForget func(*PartitionSession) bool
 
 	removeIndex              int
 	lastCompactedTime        time.Time
@@ -105,7 +106,7 @@ func (c *PartitionSessionStorage) isNeedCompactionNeedLock(now time.Time) bool {
 func (c *PartitionSessionStorage) doCompactionNeedLock(now time.Time) {
 	newSessions := make(map[rawtopicreader.PartitionSessionID]*sessionInfo, len(c.sessions))
 	for sessionID, info := range c.sessions {
-		if info.IsGarbage(c.removeIndex, now) {
+		if info.IsGarbage(c.removeIndex, now) && (c.canForget == nil || c.canForget(info.Session)) {
 			continue
 		}
 		newSessions[sessionID] = info
