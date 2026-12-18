@@ -7,14 +7,17 @@ from math import prod
 
 
 DEFAULT_EVENTS = frozenset({"opened", "reopened", "synchronize"})
+OPTIONAL_WORKFLOWS = frozenset({"benchmarks.yml", "check-slo-label.yml", "slo.yml"})
+WORKFLOW_SKIP_LABELS = {"changelog.yml": "no changelog"}
 
 
 @dataclass(frozen=True)
 class Workflow:
     events: frozenset[str]
     jobs: dict[str, int] | None
-    marks_labels: bool = False
+    marks_activity: bool = False
     applicable: bool = True
+    skip_label: str | None = None
 
 
 def matches(patterns, value):
@@ -110,8 +113,9 @@ def matches_pr(trigger, base, changed_paths):
 
 def discover_workflows(directory, gate, base, changed_paths):
     workflows = {}
+    excluded = OPTIONAL_WORKFLOWS | {gate}
     for path in sorted(directory.iterdir()):
-        if path.name == gate or path.suffix not in {".yaml", ".yml"} or not path.is_file():
+        if path.name in excluded or path.suffix not in {".yaml", ".yml"} or not path.is_file():
             continue
         definition = json.loads(subprocess.check_output(
             ["yq", "-o=json", "-I=0", ".", str(path)], text=True,
@@ -122,7 +126,8 @@ def discover_workflows(directory, gate, base, changed_paths):
             workflows[path.name] = Workflow(
                 events=frozenset([events] if isinstance(events, str) else events),
                 jobs=workflow_jobs(definition),
-                marks_labels="PR #{0} / {1} / {2} / {3}" in (definition.get("run-name") or ""),
+                marks_activity="PR #{0} / {1} / {2} / {3} @ {4}" in (definition.get("run-name") or ""),
                 applicable=matches_pr(trigger, base, changed_paths),
+                skip_label=WORKFLOW_SKIP_LABELS.get(path.name),
             )
     return workflows

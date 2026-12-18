@@ -1,9 +1,10 @@
 name: changelog
 run-name: >-
-  ${{ github.event.label.name &&
-      format('PR #{0} / {1} / {2} / {3}', github.event.number, github.event.action,
-        github.event.label.name, github.event.pull_request.updated_at) ||
-      github.event.pull_request.title || github.event.head_commit.message || github.ref_name }}
+  ${{ github.event_name == 'pull_request' &&
+      format('PR #{0} / {1} / {2} / {3} @ {4}', github.event.number, github.event.action,
+        github.event.label.name || '-', github.event.pull_request.updated_at, github.event.pull_request.base.ref) ||
+      github.event.head_commit.message || github.ref_name }}
+
 on:
   pull_request:
     types: [opened, reopened, synchronize, labeled, unlabeled]
@@ -15,7 +16,10 @@ jobs:
     concurrency:
       group: changelog-${{ github.ref }}
       cancel-in-progress: true
-    if: (!contains(github.event.pull_request.labels.*.name, 'no changelog'))
+    if: >-
+      (github.event.action != 'labeled' && github.event.action != 'unlabeled' ||
+        github.event.label.name == 'no changelog') &&
+      !contains(github.event.pull_request.labels.*.name, 'no changelog')
     runs-on: ubuntu-latest
     steps:
       - name: Changelog updated

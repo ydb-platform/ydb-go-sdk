@@ -62,9 +62,16 @@ Stress a single flaky integration test: add `-count=N -run 'TestName$'` to the `
 
 The `SLO` label is added **manually by a developer**, only after all other review feedback and failing tests have been addressed. Agents must not add it automatically, even if `check-slo-label` fails. See [the SLO label rule](../rules/workflow.md#slo-label-developer-only).
 
-## PR labels that skip CI gates
+## PR labels that skip CI jobs
 
-`no lint`, `no tests`, `no integration tests`, `no changelog`, `no examples`, `no slo`, `broken changes`
+`no tests`, `no integration tests`, `no changelog`, `no examples`, `no slo`, `broken changes`
+
+`ci-required` waits for breaking changes, changelog, code generation, CodeQL, examples, lint, and tests.
+SLO, SLO label validation, and benchmarks report independently of this required check.
+
+After `ci-required` completes, manually rerunning an individual CI workflow leaves its verdict unchanged.
+Disable Auto-Merge before starting a retry. Once the retry finishes, rerun the latest `ci-required` on the
+current PR head and re-enable Auto-Merge after it passes.
 
 ## Changelog (unreleased)
 

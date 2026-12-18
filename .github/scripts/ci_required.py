@@ -2,24 +2,28 @@ import json
 import os
 import subprocess
 import time
-from datetime import datetime, timedelta, timezone
+from collections import Counter
 from functools import cache
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import urlencode
 
 from ci_workflows import DEFAULT_EVENTS, discover_workflows
 
 
-QUEUE_LIMIT = timedelta(hours=1)
 PASSING = {"success", "skipped"}
 NO_RUNNER_MESSAGE = "The job was not acquired by Runner of type hosted even after multiple attempts"
 
 
 LABEL_EVENTS = {"labeled", "unlabeled"}
+BASE_CHANGE_EVENTS = {"base_ref_changed", "automatic_base_change_succeeded"}
 
 
-def timestamp(value):
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+class Activity(NamedTuple):
+    date: str
+    action: str
+    label: str
+    title: str
 
 
 def unassigned(job):
@@ -31,15 +35,12 @@ def unassigned(job):
     )
 
 
-def runner_unavailable(job, now, annotations=()):
-    if not unassigned(job):
-        return False
-    if job["status"] == "queued":
-        # GitHub can populate started_at while the job is still unassigned.
-        return now - timestamp(job["created_at"]) >= QUEUE_LIMIT
-    if job["status"] != "completed" or job["conclusion"] not in {"cancelled", "failure"}:
-        return False
-    return any(
+def runner_acquisition_failed(job):
+    return job["status"] == "completed" and job["conclusion"] in {"cancelled", "failure"} and unassigned(job)
+
+
+def runner_unavailable(job, annotations=()):
+    return runner_acquisition_failed(job) and any(
         item["path"] == ".github"
         and item["annotation_level"] == "failure"
         and item["message"] == NO_RUNNER_MESSAGE
@@ -54,7 +55,7 @@ def latest_jobs(jobs):
     }
 
 
-def assess_jobs(groups, jobs, now, annotations):
+def assess_jobs(groups, jobs, annotations):
     latest = latest_jobs(jobs)
     pending, failed, waived = [], [], []
     for group, expected in groups.items():
@@ -66,7 +67,7 @@ def assess_jobs(groups, jobs, now, annotations):
     for name, job in latest.items():
         if job["status"] == "completed" and job["conclusion"] in PASSING:
             continue
-        if runner_unavailable(job, now, annotations.get(job["id"], ())):
+        if runner_unavailable(job, annotations.get(job["id"], ())):
             waived.append(name)
         elif job["status"] == "completed":
             failed.append(f"{name} ({job['conclusion']})")
@@ -75,99 +76,197 @@ def assess_jobs(groups, jobs, now, annotations):
     return pending, failed, waived
 
 
-def pr_runs(event, runs, ambiguous_head):
+def last_base_change(event, history):
+    dates = [change["created_at"] for change in history if change["event"] in BASE_CHANGE_EVENTS]
+    if (event.get("changes") or {}).get("base", {}).get("ref"):
+        dates.append(event["pull_request"]["updated_at"])
+    return max(dates, default="")
+
+
+def pr_runs(event, runs, base_changed_at):
     pr = event["pull_request"]
     head = pr["head"]
-    retargeted = (event.get("changes") or {}).get("base", {}).get("ref")
-    earliest = pr["updated_at"] if retargeted else pr["created_at"]
     for run in runs:
         if (
             run["event"] != "pull_request"
             or run["head_sha"] != head["sha"]
             or run["head_branch"] != head["ref"]
             or (run["head_repository"] or {}).get("id") != head["repo"]["id"]
-            or run["created_at"] < earliest
+            or run["created_at"] < pr["created_at"]
+            or run["created_at"] <= base_changed_at
         ):
             continue
-        linked = {pull["number"] for pull in run["pull_requests"]}
-        if linked == {event["number"]} or (not linked and not ambiguous_head):
+        linked = {pull["number"]: pull for pull in run["pull_requests"]}
+        if not linked:
             yield run
+        elif set(linked) == {event["number"]}:
+            base = (linked[event["number"]].get("base") or {}).get("ref")
+            if base is None or base == pr["base"]["ref"]:
+                yield run
 
 
-def pr_activities(event, gate_runs, label_history):
+def activity_from_run(title, prefix, base):
+    if not title.startswith(prefix):
+        return None
+    title_content, has_base, recorded_base = title.removeprefix(prefix).rpartition(" @ ")
+    if not has_base or recorded_base != base:
+        return None
+    action, _, rest = title_content.partition(" / ")
+    label, has_date, date = rest.rpartition(" / ")
+    return Activity(date, action, label, title) if has_date else None
+
+
+def pr_activities(event, run_activities, history, base_changed_at):
     pr = event["pull_request"]
     prefix = f"PR #{event['number']} / "
+    suffix = f" @ {pr['base']['ref']}"
     action = event["action"]
     updated = pr["updated_at"]
     label = (event.get("label") or {}).get("name", "-")
-    activities = [(updated, action, f"{prefix}{action} / {label} / {updated}")]
-    for run in gate_runs:
-        title = run["display_title"]
-        if title.startswith(prefix):
-            previous_action, _, rest = title.removeprefix(prefix).partition(" / ")
-            _, separator, recorded = rest.rpartition(" / ")
-            if separator:
-                activities.append((recorded, previous_action, title))
+    activities = list(run_activities)
+    if updated > base_changed_at:
+        activities.append(Activity(updated, action, label, f"{prefix}{action} / {label} / {updated}{suffix}"))
 
-    head_updated = min(
-        (date for date, action, _ in activities if action in DEFAULT_EVENTS),
-        default=pr["created_at"],
+    head_updated = max(
+        (activity.date for activity in activities if activity.action in DEFAULT_EVENTS),
+        default="",
     )
-    activities.extend(
-        (change["created_at"], change["event"], None)
-        for change in label_history
-        if change["event"] in LABEL_EVENTS
-        and change["created_at"] >= head_updated
-        and (change["actor"] or {}).get("login") != "github-actions[bot]"
+    for change in history:
+        date = change["created_at"]
+        if change["event"] == "reopened" and date > max(head_updated, base_changed_at):
+            activities.append(Activity(date, "reopened", "-", f"{prefix}reopened / - / {date}{suffix}"))
+            head_updated = date
+
+    head_event_labels = {item["name"].casefold() for item in pr.get("labels", ())}
+    have_head_event_snapshot = event["action"] in DEFAULT_EVENTS and head_updated == updated and "labels" in pr
+    known_titles = {activity.title for activity in activities}
+    label_changes = [
+        change for change in history
+        if change["event"] in LABEL_EVENTS and (change["actor"] or {}).get("login") != "github-actions[bot]"
+    ]
+    label_actions_at_head = {
+        change["label"]["name"].casefold(): change["event"]
+        for change in label_changes if change["created_at"] == head_updated
+    }
+    observed_labels = []
+    same_second_on_head = False
+    for change in label_changes:
+        date, action = change["created_at"], change["event"]
+        if date < head_updated or date <= base_changed_at:
+            continue
+        name = change["label"]["name"]
+        title = f"{prefix}{action} / {name} / {date}{suffix}"
+        if date == head_updated:
+            label = name.casefold()
+            ends_labeled = label_actions_at_head[label] == "labeled"
+            changed_after_head = have_head_event_snapshot and (label in head_event_labels) != ends_labeled
+            same_second_on_head |= title in known_titles or changed_after_head
+        if date > head_updated or same_second_on_head:
+            observed_labels.append(Activity(date, action, name, title))
+    # Prefer the issue timeline for labels added within the same second.
+    ordered = sorted(
+        [*reversed(observed_labels), *activities],
+        key=lambda activity: (activity.date, activity.action in LABEL_EVENTS), reverse=True,
     )
-    # A title carries exact event provenance if the API records two events in the same second.
-    return sorted(activities, key=lambda activity: (activity[0], activity[2] is not None), reverse=True)
+    return ordered, Counter(activity.title for activity in observed_labels)
+
+
+def triggers_workflow(activity, workflow):
+    return activity.action in workflow.events and (
+        workflow.skip_label is None or activity.action not in LABEL_EVENTS or activity.label.casefold() == workflow.skip_label
+    )
+
+
+def expected_skip(event, workflow, trigger, observed_labels):
+    pr = event["pull_request"]
+    if workflow.skip_label is None or "labels" not in pr:
+        return None
+    current_label = (event.get("label") or {}).get("name", "-")
+    if (trigger.date, trigger.action, trigger.label) == (pr["updated_at"], event["action"], current_label):
+        return None
+    if trigger.date > pr["updated_at"]:
+        return trigger.action == "labeled" if trigger.action in LABEL_EVENTS else None
+    if trigger.date == pr["updated_at"] and event["action"] in DEFAULT_EVENTS and observed_labels[trigger.title]:
+        return trigger.action == "labeled"
+    return any(label["name"].casefold() == workflow.skip_label for label in pr["labels"])
 
 
 def matching_runs(event, runs, workflows, gate, *, ambiguous_head=False, label_history=()):
-    latest, gate_runs = {}, []
-    for run in pr_runs(event, runs, ambiguous_head):
+    base_changed_at = last_base_change(event, label_history)
+    by_workflow, run_activities = {}, []
+    prefix = f"PR #{event['number']} / "
+    base = event["pull_request"]["base"]["ref"]
+    for run in pr_runs(event, runs, base_changed_at):
         name = run["path"].removeprefix(".github/workflows/")
-        if name == gate:
-            gate_runs.append(run)
-        elif name in workflows and (name not in latest or run["run_number"] > latest[name]["run_number"]):
-            latest[name] = run
+        if name == gate or (name in workflows and workflows[name].marks_activity):
+            activity = activity_from_run(run["display_title"], prefix, base)
+            if activity is None or activity.date <= base_changed_at:
+                continue
+            if name != gate and not triggers_workflow(activity, workflows[name]):
+                continue
+            run_activities.append(activity)
+        elif ambiguous_head and not run["pull_requests"]:
+            continue
+        if name in workflows:
+            by_workflow.setdefault(name, []).append(run)
 
-    activities = pr_activities(event, gate_runs, label_history)
-    head_activity_known = any(activity[1] in DEFAULT_EVENTS for activity in activities)
+    relevant_labels = {workflow.skip_label for workflow in workflows.values() if workflow.events & LABEL_EVENTS}
+    if None not in relevant_labels:
+        label_history = [
+            change for change in label_history
+            if change["event"] not in LABEL_EVENTS or change["label"]["name"].casefold() in relevant_labels
+        ]
+    activities, observed_labels = pr_activities(event, run_activities, label_history, base_changed_at)
+    head_activity_known = any(activity.action in DEFAULT_EVENTS for activity in activities)
     selected = {}
     for name, workflow in workflows.items():
-        run = latest.get(name)
+        candidates = sorted(by_workflow.get(name, ()), key=lambda run: run["run_number"], reverse=True)
+        latest = candidates[0] if candidates else None
         if not workflow.applicable:
-            if run is not None:
-                selected[name] = run
+            if latest is not None:
+                selected[name] = [latest]
             continue
-        trigger = next((activity for activity in activities if activity[1] in workflow.events), None)
-        if trigger is None:
+        relevant = [activity for activity in activities if triggers_workflow(activity, workflow)]
+        if not relevant:
             # A label gate can appear before the gate for the current head is registered.
-            if run is not None or (not head_activity_known and workflow.events & DEFAULT_EVENTS):
-                selected[name] = run
+            if not head_activity_known and workflow.events & DEFAULT_EVENTS:
+                selected[name] = [latest] if latest is not None and not base_changed_at else []
+            elif latest is not None:
+                selected[name] = [latest]
             continue
-        date, action, title = trigger
-        if run is not None and run["created_at"] < date:
-            run = None
-        if run is not None and action in LABEL_EVENTS and workflow.marks_labels and title:
-            if run["display_title"] != title:
-                run = None
-        selected[name] = run
+        date, action, _, title = relevant[0]
+        candidates = [run for run in candidates if run["created_at"] >= date]
+        if action in LABEL_EVENTS:
+            label_titles = {
+                activity.title for activity in relevant
+                if activity.date == date and activity.action in LABEL_EVENTS
+            }
+            if len(label_titles) > 1 and not label_titles <= observed_labels.keys():
+                selected[name] = []
+                continue
+        if workflow.marks_activity:
+            candidates = [run for run in candidates if run["display_title"] == title]
+            skip = expected_skip(event, workflow, relevant[0], observed_labels)
+            if skip is not None:
+                # The jobs API has no event label snapshot. Reject a result that predates the current label policy.
+                candidates = [
+                    run for run in candidates
+                    if run["status"] != "completed" or (run["conclusion"] == "skipped") == skip
+                ]
+            # The registration order cannot distinguish identical titles in the same second.
+            selected[name] = candidates if len(candidates) >= observed_labels[title] else []
+        else:
+            selected[name] = candidates[:1]
     return selected
 
 
-def assess_run(groups, run, now, rows):
+def assess_run(groups, run, rows):
     if run is None:
         return ["workflow not reported"], [], []
-    completed = run["status"] == "completed"
-    if completed and run["conclusion"] in PASSING:
+    if run["status"] != "completed":
+        return ["workflow running"], [], []
+    if run["conclusion"] in PASSING:
         return [], [], []
-    if not completed:
-        started = timestamp(run.get("run_started_at") or run["created_at"])
-        if groups is None or now - started < QUEUE_LIMIT:
-            return ["workflow running"], [], []
 
     attempt = run["run_attempt"]
     all_jobs = rows(f"actions/runs/{run['id']}/jobs", "jobs", filter="all", per_page=100)
@@ -175,21 +274,17 @@ def assess_run(groups, run, now, rows):
         return ["new workflow attempt reported"], [], []
     jobs = [job for job in all_jobs if job["run_attempt"] == attempt]
     if not jobs:
-        if completed:
-            return [], [f"workflow ({run['conclusion']}) has no jobs in attempt {attempt}"], []
-        return ["workflow has no jobs in this attempt"], [], []
+        return [], [f"workflow ({run['conclusion']}) has no jobs in attempt {attempt}"], []
+    if any(job["status"] != "completed" for job in jobs):
+        return ["workflow jobs still running"], [], []
 
     annotations = {}
     for job in jobs:
-        if (
-            job["status"] == "completed"
-            and job["conclusion"] in {"failure", "cancelled"}
-            and unassigned(job)
-        ):
+        if runner_acquisition_failed(job):
             check = job["check_run_url"].rsplit("/", 1)[-1]
             annotations[job["id"]] = rows(f"check-runs/{check}/annotations", None, per_page=100)
 
-    if completed and attempt > 1:
+    if attempt > 1:
         # A rerun of failed jobs may inherit successful jobs from an earlier attempt.
         names = {job["name"] for job in jobs}
         prior = latest_jobs(job for job in all_jobs if job["run_attempt"] < attempt)
@@ -198,11 +293,9 @@ def assess_run(groups, run, now, rows):
             if name not in names and job["status"] == "completed" and job["conclusion"] in PASSING
         )
 
-    pending, failed, waived = assess_jobs(groups or {}, jobs, now, annotations)
-    if completed and not failed and (pending or not waived):
+    pending, failed, waived = assess_jobs(groups or {}, jobs, annotations)
+    if not failed and (pending or not waived):
         return [], pending or [f"workflow ({run['conclusion']})"], waived
-    if not completed and not pending and not waived:
-        pending.append("workflow running")
     return pending, failed, waived
 
 
@@ -237,12 +330,13 @@ def main():
     )
     previous = None
     while True:
-        now = datetime.now(timezone.utc)
         runs = github_rows(
             "actions/runs", "workflow_runs", head_sha=head["sha"], event="pull_request", per_page=100,
         )
         ambiguous_head = False
-        if any(not run["pull_requests"] for run in runs):
+        if any(not workflow.marks_activity for workflow in workflows.values()) and any(
+            not run["pull_requests"] for run in runs
+        ):
             pulls = github_rows("pulls", None, state="all", head=source, per_page=100)
             ambiguous_head = any(
                 pull["number"] != event["number"]
@@ -250,24 +344,16 @@ def main():
                 and (pull["closed_at"] is None or pull["closed_at"] >= event["pull_request"]["created_at"])
                 for pull in pulls
             )
-        selected = matching_runs(event, runs, workflows, gate, ambiguous_head=ambiguous_head)
+        # A label change can reach the issue timeline before its runs appear in Actions.
+        history = github_rows(f"issues/{event['number']}/events", None, per_page=100)
+        selected = matching_runs(event, runs, workflows, gate, ambiguous_head=ambiguous_head, label_history=history)
         pending, failed, waived = [], [], []
-        for workflow, run in selected.items():
-            running, failures, exceptions = assess_run(workflows[workflow].jobs, run, now, github_rows)
-            pending.extend(f"{workflow}: {job}" for job in running)
-            failed.extend(f"{workflow}: {job}" for job in failures)
-            waived.extend(f"{workflow}: {job}" for job in exceptions)
-
-        if not pending and not failed:
-            # A different label can change the set of runs while this gate is polling.
-            label_history = github_rows(f"issues/{event['number']}/events", None, per_page=100)
-            current_runs = matching_runs(
-                event, runs, workflows, gate, ambiguous_head=ambiguous_head, label_history=label_history,
-            )
-            pending.extend(
-                f"{workflow}: waiting for a label-triggered run"
-                for workflow, run in current_runs.items() if run is None
-            )
+        for workflow, matches in selected.items():
+            for run in matches or [None]:
+                running, failures, exceptions = assess_run(workflows[workflow].jobs, run, github_rows)
+                pending.extend(f"{workflow}: {job}" for job in running)
+                failed.extend(f"{workflow}: {job}" for job in failures)
+                waived.extend(f"{workflow}: {job}" for job in exceptions)
 
         current = (pending, waived)
         if current != previous:

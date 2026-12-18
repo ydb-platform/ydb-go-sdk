@@ -1,4 +1,10 @@
 name: check-codegen
+run-name: >-
+  ${{ github.event_name == 'pull_request' &&
+      format('PR #{0} / {1} / {2} / {3} @ {4}', github.event.number, github.event.action,
+        github.event.label.name || '-', github.event.pull_request.updated_at, github.event.pull_request.base.ref) ||
+      github.event.head_commit.message || github.ref_name }}
+
 on:
   push:
     branches:
