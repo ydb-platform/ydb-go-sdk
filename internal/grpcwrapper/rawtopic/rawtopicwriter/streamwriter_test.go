@@ -2,7 +2,6 @@ package rawtopicwriter
 
 import (
 	"context"
-	"errors"
 	"io"
 	"testing"
 
@@ -12,7 +11,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
-func TestStreamWriterSendInitMarksCancellationObservedOnSendFailure(t *testing.T) {
+func TestStreamWriterSendInitReportsCancellationObservedOnSendFailure(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	writer := StreamWriter{
@@ -25,9 +24,8 @@ func TestStreamWriterSendInitMarksCancellationObservedOnSendFailure(t *testing.T
 		LogContext: &ctx,
 	}
 
-	err := writer.SendInit(ctx, &InitRequest{Path: "orders"})
-	var canceled *InitSendCanceledError
-	require.ErrorAs(t, err, &canceled)
+	canceled, err := writer.SendInit(ctx, &InitRequest{Path: "orders"})
+	require.True(t, canceled)
 	require.ErrorIs(t, err, io.EOF)
 }
 
@@ -42,11 +40,10 @@ func TestStreamWriterSendInitKeepsFailureWhenTraceCancelsContext(t *testing.T) {
 		LogContext: &ctx,
 	}
 
-	err := writer.SendInit(ctx, &InitRequest{Path: "orders"})
+	canceled, err := writer.SendInit(ctx, &InitRequest{Path: "orders"})
 	require.ErrorIs(t, ctx.Err(), context.Canceled)
 	require.ErrorIs(t, err, io.EOF)
-	var canceled *InitSendCanceledError
-	require.False(t, errors.As(err, &canceled))
+	require.False(t, canceled)
 }
 
 type initSendStream struct {

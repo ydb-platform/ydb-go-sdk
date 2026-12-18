@@ -17,6 +17,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/empty"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicwriter"
@@ -320,6 +321,46 @@ func TestWriterStoppedAfterConnectTimeoutSkipsSessionError(t *testing.T) {
 	require.ErrorIs(t, w.WaitInit(xtest.Context(t)), errConnTimeout)
 	require.Equal(t, errConnTimeout, policyErr)
 	require.Empty(t, events)
+}
+
+func TestWriterReportsInitEOFWhenConnectTimeoutFollowsSend(t *testing.T) {
+	var events []trace.TopicWriterSessionErrorInfo
+	w := newTestWriterStopped(recordWriterSessionErrors(&events))
+	w.reportReconnectDecision(t.Context(), false, io.EOF, streamFailure{
+		connectTimedOut: true,
+		observedError:   conn.RPCError{Err: context.Canceled},
+	})
+
+	require.Len(t, events, 1)
+	require.ErrorIs(t, events[0].Error, io.EOF)
+}
+
+func TestWriterReportsRPCCancellationWhenConnectTimeoutFollows(t *testing.T) {
+	var events []trace.TopicWriterSessionErrorInfo
+	w := newTestWriterStopped(recordWriterSessionErrors(&events))
+	w.reportReconnectDecision(t.Context(), true, context.Canceled, streamFailure{
+		connectTimedOut: true,
+		observedError:   conn.RPCError{Err: context.Canceled, ContextCause: context.Canceled},
+	})
+
+	require.Len(t, events, 1)
+	require.True(t, events[0].Retry)
+	require.ErrorIs(t, events[0].Error, context.Canceled)
+}
+
+func TestWriterReportsServerFailureWhenInitSendTimesOut(t *testing.T) {
+	var events []trace.TopicWriterSessionErrorInfo
+	w := newTestWriterStopped(recordWriterSessionErrors(&events))
+	serverErr := status.Error(codes.PermissionDenied, "server denied StreamWrite")
+	sendErr := xerrors.Transport(status.Error(codes.Canceled, "local init send cancellation"))
+	w.reportReconnectDecision(t.Context(), false, sendErr, streamFailure{
+		connectTimedOut:  true,
+		initSendTimedOut: true,
+		observedError:    conn.RPCError{Err: serverErr},
+	})
+
+	require.Len(t, events, 1)
+	require.ErrorIs(t, events[0].Error, serverErr)
 }
 
 func TestWriterWithoutSessionErrorHookSkipsTimeoutClassification(t *testing.T) {

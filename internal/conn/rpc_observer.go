@@ -24,7 +24,8 @@ type RPCErrorObservation struct {
 
 // RPCError is a failure observed before the RPC's trace callbacks completed.
 type RPCError struct {
-	Err error
+	Err          error
+	ContextCause error
 
 	transportStatus *status.Status
 }
@@ -58,89 +59,115 @@ func rpcObservation(opts []grpc.CallOption) *RPCErrorObservation {
 
 type rpcCompletionKey struct{}
 
+type pendingRPCCompletion struct {
+	method     string
+	completion *rpcCompletion
+}
+
 type rpcCompletion struct {
-	observed atomic.Pointer[RPCError]
-	attempt  atomic.Pointer[rpcAttemptEnd]
+	stream          bool
+	receivedPayload atomic.Bool
+	observed        atomic.Pointer[RPCError]
+	attempt         atomic.Pointer[rpcAttemptEnd]
 }
 
 type rpcAttemptEnd struct {
-	status            *status.Status
-	contextErr        error
-	currentContextErr func() error
+	previous            *rpcAttemptEnd
+	status              *status.Status
+	contextErr          error
+	contextCause        error
+	currentContextError func() (err, cause error)
 }
 
-func (c *rpcCompletion) contextError(ctx context.Context, finalStatus *status.Status) error {
-	attempt := c.attempt.Load()
-	if attempt == nil {
-		return ctx.Err()
-	}
+func (c *rpcCompletion) contextError(ctx context.Context, finalStatus *status.Status) (err, cause error) {
+	latest := c.attempt.Load()
 	// A canceled retry backoff can return the same code and description
-	// as an earlier server attempt. Match the actual status instance.
-	if attempt.status == finalStatus {
-		return attempt.contextErr
+	// as an earlier server attempt. Match the actual status instance even if
+	// a callback has since made another call to the same method.
+	for attempt := latest; attempt != nil; attempt = attempt.previous {
+		if attempt.status == finalStatus {
+			return attempt.contextErr, attempt.contextCause
+		}
 	}
 	// A gRPC method deadline can expire during retry backoff without another stats.End event.
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return ctxErr
+		return ctxErr, context.Cause(ctx)
+	}
+	for attempt := latest; attempt != nil; attempt = attempt.previous {
+		if ctxErr, cause := attempt.currentContextError(); ctxErr != nil &&
+			status.FromContextError(ctxErr).Code() == finalStatus.Code() {
+			return ctxErr, cause
+		}
 	}
 
-	return attempt.currentContextErr()
+	return nil, nil
 }
 
-func observeRPCCompletion(ctx context.Context, opts []grpc.CallOption) (context.Context, []grpc.CallOption) {
+func observeRPCCompletion(
+	ctx context.Context, method string, opts []grpc.CallOption, stream bool,
+) (context.Context, []grpc.CallOption) {
 	observation := rpcObservation(opts)
 	if observation == nil {
-		if inherited, _ := ctx.Value(rpcCompletionKey{}).(*rpcCompletion); inherited != nil {
-			// A callback can start a different RPC with the same context.
-			ctx = context.WithValue(ctx, rpcCompletionKey{}, (*rpcCompletion)(nil))
-		}
-
 		return ctx, opts
 	}
 
-	completion := &rpcCompletion{}
+	completion := &rpcCompletion{stream: stream}
 	observation.latest.Store(completion)
 	finish := grpc.OnFinish(func(err error) {
-		if err == nil {
-			return
+		observed := completion.observedError(ctx, err)
+		if stream {
+			completion.observed.CompareAndSwap(nil, observed)
+		} else {
+			// A unary interceptor can sequentially invoke the same RPC with these options.
+			completion.observed.Store(observed)
 		}
-		observed := RPCError{Err: err}
-		if finalStatus, ok := status.FromError(err); ok {
-			observed.transportStatus = finalStatus
-			if ctxErr := completion.contextError(ctx, finalStatus); ctxErr != nil &&
-				status.FromContextError(ctxErr).Code() == finalStatus.Code() {
-				observed.Err = ctxErr
-			}
-		}
-		completion.observed.CompareAndSwap(nil, &observed)
 	})
 
-	// gRPC has merged channel defaults and per-call options by this point.
-	return context.WithValue(ctx, rpcCompletionKey{}, completion), slices.Concat([]grpc.CallOption{finish}, opts)
+	return context.WithValue(ctx, rpcCompletionKey{}, pendingRPCCompletion{method, completion}),
+		slices.Concat([]grpc.CallOption{finish}, opts)
 }
 
-func observeUnaryRPC(
-	ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker,
-	opts ...grpc.CallOption,
-) error {
-	ctx, opts = observeRPCCompletion(ctx, opts)
+func (c *rpcCompletion) observedError(ctx context.Context, err error) *RPCError {
+	if err == nil {
+		return nil
+	}
+	observed := RPCError{Err: err}
+	if finalStatus, ok := status.FromError(err); ok {
+		observed.transportStatus = finalStatus
+		if ctxErr, cause := c.contextError(ctx, finalStatus); ctxErr != nil &&
+			status.FromContextError(ctxErr).Code() == finalStatus.Code() {
+			observed.Err = ctxErr
+			observed.ContextCause = cause
+		}
+	}
 
-	return invoke(ctx, method, req, reply, cc, opts...)
+	return &observed
 }
 
 func observeStreamingRPC(
 	ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string,
 	streamer grpc.Streamer, opts ...grpc.CallOption,
 ) (grpc.ClientStream, error) {
-	ctx, opts = observeRPCCompletion(ctx, opts)
+	// gRPC has merged channel defaults and per-call options by this point.
+	ctx, opts = observeRPCCompletion(ctx, method, opts, true)
 
 	return streamer(ctx, desc, cc, method, opts...)
 }
 
 type rpcCompletionStats struct{}
 
-func (rpcCompletionStats) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
-	return ctx
+func (rpcCompletionStats) TagRPC(ctx context.Context, info *stats.RPCTagInfo) context.Context {
+	switch pending := ctx.Value(rpcCompletionKey{}).(type) {
+	case nil:
+		return ctx
+	case pendingRPCCompletion:
+		if pending.method == info.FullMethodName {
+			return context.WithValue(ctx, rpcCompletionKey{}, pending.completion)
+		}
+	}
+
+	// An unrelated RPC or one started by a stats callback does not own this observation.
+	return context.WithValue(ctx, rpcCompletionKey{}, nil)
 }
 
 func (rpcCompletionStats) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
@@ -158,10 +185,29 @@ func (rpcCompletionStats) HandleRPC(ctx context.Context, event stats.RPCStats) {
 	case *stats.End:
 		// Record timing and the actual RPC context before user stats handlers run.
 		attemptStatus, _ := status.FromError(event.Error)
-		completion.attempt.Store(&rpcAttemptEnd{
-			status: attemptStatus, contextErr: ctx.Err(), currentContextErr: ctx.Err,
-		})
+		end := &rpcAttemptEnd{
+			status:       attemptStatus,
+			contextErr:   ctx.Err(),
+			contextCause: context.Cause(ctx),
+			currentContextError: func() (err, cause error) {
+				return ctx.Err(), context.Cause(ctx)
+			},
+		}
+		for {
+			end.previous = completion.attempt.Load()
+			if completion.attempt.CompareAndSwap(end.previous, end) {
+				break
+			}
+		}
+		if completion.receivedPayload.Load() {
+			// A response commits the gRPC attempt. Publish its status before user callbacks.
+			completion.observed.CompareAndSwap(nil, completion.observedError(ctx, event.Error))
+		}
 	case *stats.InPayload:
+		if !completion.stream {
+			return
+		}
+		completion.receivedPayload.Store(true)
 		result, ok := event.Payload.(operation.Status)
 		if !ok {
 			return

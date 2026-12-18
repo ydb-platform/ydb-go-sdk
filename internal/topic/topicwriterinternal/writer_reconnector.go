@@ -717,22 +717,29 @@ func (failure *streamFailure) captureObservedError() {
 }
 
 func (failure streamFailure) sessionError(err error) error {
-	if observed := failure.observedError.Err; observed != nil {
-		local := xerrors.IsContextError(observed)
-		if errors.Is(err, io.EOF) || topic.IsLocalSessionCancellation(err) ||
-			(local && failure.observedError.MatchesTransportStatus(err)) {
-			if !local {
-				// A send can return EOF after the receive side has observed a server error.
-				return observed
-			}
-			err = observed
+	sendEOF := errors.Is(err, io.EOF)
+	initSendCanceled := failure.initSendTimedOut && (sendEOF || xerrors.IsTransportError(err, grpcCodes.Canceled))
+	observed := failure.observedError.Err
+	local := observed != nil && xerrors.IsContextError(observed)
+	if observed != nil && !local && (sendEOF || initSendCanceled || topic.IsLocalSessionCancellation(err)) {
+		return observed
+	}
+	if local && (sendEOF || topic.IsLocalSessionCancellation(err) || failure.observedError.MatchesTransportStatus(err)) {
+		if failure.connectTimedOut && !failure.initSendTimedOut && sendEOF {
+			// The init send saw EOF before the connect timer expired.
+			return err
 		}
+		if cause := failure.observedError.ContextCause; failure.connectTimedOut &&
+			cause != nil && !errors.Is(cause, errConnTimeout) {
+			return observed
+		}
+		err = observed
 	}
 	if !failure.connectTimedOut {
 		return err
 	}
 	sessionErr := err
-	if failure.initSendTimedOut && (errors.Is(err, io.EOF) || xerrors.IsTransportError(err, grpcCodes.Canceled)) {
+	if initSendCanceled {
 		// An init send can lose the local context error and return EOF or gRPC Canceled.
 		sessionErr = errors.Join(err, context.Canceled)
 	}

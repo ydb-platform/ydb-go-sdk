@@ -179,7 +179,8 @@ func invoke(
 
 	ctx, sentMark := markContext(ctx)
 
-	err = cc.Invoke(ctx, method, req, reply, opts...)
+	rpcCtx, opts := observeRPCCompletion(ctx, method, opts, false)
+	err = cc.Invoke(rpcCtx, method, req, reply, opts...)
 	if err != nil {
 		if ctxErr := rpcContextError(ctx, err); ctxErr != nil {
 			return opID, issues, xerrors.WithStackTrace(ctxErr)
