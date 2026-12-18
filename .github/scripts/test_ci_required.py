@@ -94,10 +94,12 @@ class RequiredCheckTest(unittest.TestCase):
         result, output = run_verdict([job("tests", conclusion="skipped")], {"tests": 2})
         self.assertEqual(0, result, output)
 
-    def test_a_skipped_cell_cannot_hide_a_failure_with_the_same_display_name(self):
-        jobs = [job("tests", conclusion="failure"), job("tests", id=2, conclusion="skipped")]
-        result, output = run_verdict(jobs, {"tests": 2})
-        self.assertEqual(1, result, output)
+    def test_a_duplicate_matrix_cell_cannot_cover_a_missing_cell(self):
+        for conclusion in ("success", "failure"):
+            with self.subTest(conclusion=conclusion):
+                jobs = [job("tests (linux)", conclusion=conclusion), job("tests (linux)", id=2, conclusion="skipped")]
+                result, output = run_verdict(jobs, {"tests": 2})
+                self.assertEqual(1, result, output)
 
     def test_verdict_cannot_pass_with_an_unfinished_or_newer_job(self):
         for records in ([job("tests", status="queued", conclusion=None)], [job("tests", run_attempt=2)]):
@@ -107,12 +109,41 @@ class RequiredCheckTest(unittest.TestCase):
 
 
 class WorkflowConfigurationTest(unittest.TestCase):
-    def test_verdict_dependencies_and_inventory_match_the_workflows(self):
+    def test_direct_checks_have_names_reserved_for_master_pull_requests(self):
         contexts = {
-            "tests": "ci-tests", "examples": "ci-examples", "lint": "ci-lint",
-            "codeql-analysis": "ci-codeql", "check-codegen": "ci-codegen",
-            "breaking": "ci-breaking",
+            "lint": {
+                "golangci": "'ci-lint' || 'golangci-lint'", "autoformatter": "'ci-autoformat' || 'autoformat check'",
+                "golangci-examples": "'ci-lint-examples' || 'golangci-lint-examples'",
+                "golangci-slo": "'ci-lint-slo' || 'golangci-lint-slo'",
+            },
+            "codeql-analysis": {"analyze": "format('ci-codeql-{0}', matrix.language) || format('CodeQL ({0})', matrix.language)"},
+            "check-codegen": {"test": "'ci-codegen' || format('test ({0}, {1})', matrix.os, matrix.go-version)"},
+            "breaking": {"broken-changes": "'ci-breaking' || 'broken-changes'"},
         }
+        master_pr = "github.event_name == 'pull_request' && github.base_ref == 'master'"
+        skip_conditions = {"broken-changes": "(!contains(github.event.pull_request.labels.*.name, 'broken changes'))"}
+        for workflow, names in contexts.items():
+            with self.subTest(workflow=workflow):
+                config = workflow_config(workflow)
+                pr = config["on"]["pull_request"]
+                self.assertEqual({"opened", "reopened", "synchronize", "edited"}, set(pr["types"]))
+                self.assertEqual(["master", "release-*"] if workflow == "codeql-analysis" else None, pr.get("branches"))
+                self.assertEqual(names.keys(), config["jobs"].keys())
+                for job_id, name in names.items():
+                    job = config["jobs"][job_id]
+                    self.assertEqual(f"${{{{ {master_pr} && {name} }}}}".split(), job["name"].split())
+                    self.assertEqual(skip_conditions.get(job_id), job.get("if"))
+                    self.assertNotIn("needs", job)
+                    matrix = job.get("strategy", {}).get("matrix", {})
+                    if workflow == "codeql-analysis":
+                        self.assertEqual({"include"}, set(matrix))
+                        self.assertCountEqual(["go", "actions"], [lane["language"] for lane in matrix["include"]])
+                    else:
+                        self.assertTrue(matrix.keys().isdisjoint({"include", "exclude"}))
+                        self.assertEqual(1, prod(map(len, matrix.values())))
+
+    def test_verdict_dependencies_and_inventory_match_the_workflows(self):
+        contexts = {"tests": "ci-tests", "examples": "ci-examples"}
         master_pr = "github.event_name == 'pull_request' && github.base_ref == 'master'"
         for workflow, context in contexts.items():
             with self.subTest(workflow=workflow):
@@ -128,13 +159,11 @@ class WorkflowConfigurationTest(unittest.TestCase):
 
                 inventory = {}
                 for job_id, definition in jobs.items():
-                    name = definition.get("name", job_id).split(" (${{", 1)[0]
-                    matrix = definition.get("strategy", {}).get("matrix", {}).copy()
-                    include = matrix.pop("include", [])
-                    self.assertNotIn("exclude", matrix)
-                    self.assertFalse(include and matrix)
+                    name = definition.get("name", job_id)
+                    matrix = definition.get("strategy", {}).get("matrix", {})
+                    self.assertTrue(matrix.keys().isdisjoint({"include", "exclude"}))
                     self.assertNotIn(name, inventory)
-                    inventory[name] = len(include) or prod(len(values) for values in matrix.values())
+                    inventory[name] = prod(len(values) for values in matrix.values())
                 self.assertEqual(inventory, json.loads(required["with"]["jobs"]))
 
     def test_cancelled_workflow_is_rejected_by_the_verdict(self):

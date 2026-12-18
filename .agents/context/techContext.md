@@ -67,14 +67,16 @@ The `SLO` label is added **manually by a developer**, only after all other revie
 `no tests`, `no integration tests`, `no changelog`, `no examples`, `no slo`, `broken changes`
 
 After the first successful PR runs, configure these required statuses for `master`:
-`ci-breaking / result`, `ci-changelog`, `ci-codegen / result`,
-`ci-codeql / result`, `ci-examples / result`, `ci-lint / result`, and `ci-tests / result`.
-GitHub reruns each dependent verdict with a retried job. The verdict appears after its dependencies finish,
-so a previous verdict on the same commit can still be displayed while the rerun is in progress.
-Update `required.needs` and `required.with.jobs` when changing the job or matrix inventory.
-The standalone `ci-changelog` job reads current PR labels and appears as soon as GitHub queues it.
-Runner acquisition failures in `ci-changelog` or in a verdict job require a rerun of that job.
-SLO, SLO label validation, and benchmarks report separately.
+
+- `ci-lint`, `ci-lint-examples`, `ci-lint-slo`, `ci-autoformat`
+- `ci-codeql-go`, `ci-codeql-actions`, `ci-codegen`, `ci-breaking`, `ci-changelog`
+- `ci-tests / result`, `ci-examples / result`
+
+GitHub queues direct statuses with their jobs. A runner outage on a direct job or verdict job requires a rerun.
+The two matrix verdicts exclude jobs only when GitHub confirms a runner acquisition failure.
+GitHub reruns each verdict with a retried dependency, but may display the previous result until the dependencies finish.
+Update `required.needs` and `required.with.jobs` when changing either matrix inventory.
+The changelog job reads current PR labels. SLO runs, SLO label validation, and benchmarks report separately.
 
 ## Changelog (unreleased)
 

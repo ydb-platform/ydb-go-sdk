@@ -10,6 +10,9 @@ on:
   workflow_dispatch:
 jobs:
   test:
+    name: >-
+      ${{ github.event_name == 'pull_request' && github.base_ref == 'master' &&
+      'ci-codegen' || format('test ({0}, {1})', matrix.os, matrix.go-version) }}
     concurrency:
       group: codegen-${{ github.ref }}-${{ matrix.os }}-${{ matrix.go-version }}
       cancel-in-progress: true
@@ -49,12 +52,3 @@ jobs:
 
     - name: Check repository diff
       run: bash ./.github/scripts/check-work-copy-equals-to-committed.sh "code-generation not equal with committed"
-
-  required:
-    name: ${{ github.event_name == 'pull_request' && github.base_ref == 'master' && 'ci-codegen' || 'check-codegen verdict' }}
-    if: ${{ always() && github.event_name == 'pull_request' && github.base_ref == 'master' }}
-    needs: [test]
-    permissions: {actions: read, checks: read, contents: read}
-    uses: ./.github/workflows/ci-required.yml
-    with:
-      jobs: '{"test": 1}'

@@ -20,7 +20,9 @@ concurrency:
 
 jobs:
   analyze:
-    name: CodeQL (${{ matrix.language }})
+    name: >-
+      ${{ github.event_name == 'pull_request' && github.base_ref == 'master' &&
+      format('ci-codeql-{0}', matrix.language) || format('CodeQL ({0})', matrix.language) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -64,12 +66,3 @@ jobs:
         uses: github/codeql-action/analyze@v4
         with:
           category: ${{ matrix.category }}
-
-  required:
-    name: ${{ github.event_name == 'pull_request' && github.base_ref == 'master' && 'ci-codeql' || 'codeql-analysis verdict' }}
-    if: ${{ always() && github.event_name == 'pull_request' && github.base_ref == 'master' }}
-    needs: [analyze]
-    permissions: {actions: read, checks: read, contents: read}
-    uses: ./.github/workflows/ci-required.yml
-    with:
-      jobs: '{"CodeQL": 2}'

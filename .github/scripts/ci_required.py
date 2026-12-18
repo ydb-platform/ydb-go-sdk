@@ -38,8 +38,9 @@ def assess_jobs(jobs, expected, history):
     for name, count in expected.items():
         group = [job for job in by_id.values() if job["name"] == name or job["name"].startswith(f"{name} (")]
         skipped = len(group) == 1 and group[0]["name"] == name and group[0]["conclusion"] == "skipped"
-        if len(group) != count and not skipped:
-            failures.append(f"{name}: expected {count} jobs, found {len(group)}")
+        distinct = len({job["name"] for job in group})
+        if not skipped and (len(group) != count or distinct != count):
+            failures.append(f"{name}: expected {count} jobs, found {len(group)} ({distinct} distinct)")
         for job in group:
             if job["status"] == "completed" and job["conclusion"] in PASSING:
                 continue

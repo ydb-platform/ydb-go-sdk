@@ -9,6 +9,7 @@ env:
 
 jobs:
   broken-changes:
+    name: ${{ github.event_name == 'pull_request' && github.base_ref == 'master' && 'ci-breaking' || 'broken-changes' }}
     concurrency:
       group: broken-changes-${{ github.ref }}
       cancel-in-progress: true
@@ -36,12 +37,3 @@ jobs:
           path: changes.txt
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           header: gorelease
-
-  required:
-    name: ${{ github.event_name == 'pull_request' && github.base_ref == 'master' && 'ci-breaking' || 'breaking verdict' }}
-    if: ${{ always() && github.event_name == 'pull_request' && github.base_ref == 'master' }}
-    needs: [broken-changes]
-    permissions: {actions: read, checks: read, contents: read}
-    uses: ./.github/workflows/ci-required.yml
-    with:
-      jobs: '{"broken-changes": 1}'
