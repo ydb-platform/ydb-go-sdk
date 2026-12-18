@@ -26,17 +26,15 @@ class Activity(NamedTuple):
     title: str
 
 
-def unassigned(job):
+def runner_acquisition_failed(job):
     return (
-        job["runner_id"] == 0
+        job["status"] == "completed"
+        and job["conclusion"] in {"cancelled", "failure"}
+        and job["runner_id"] == 0
         and not job["runner_name"]
         and not job["steps"]
         and bool(job["labels"])
     )
-
-
-def runner_acquisition_failed(job):
-    return job["status"] == "completed" and job["conclusion"] in {"cancelled", "failure"} and unassigned(job)
 
 
 def runner_unavailable(job, annotations=()):
@@ -55,25 +53,14 @@ def latest_jobs(jobs):
     }
 
 
-def assess_jobs(groups, jobs, annotations):
-    latest = latest_jobs(jobs)
-    pending, failed, waived = [], [], []
-    for group, expected in groups.items():
-        names = {name for name in latest if name == group or name.startswith(f"{group} (")}
-        skipped = names == {group} and latest[group]["conclusion"] == "skipped"
+def missing_job_groups(groups, jobs):
+    missing = []
+    for group, expected in (groups or {}).items():
+        names = {name for name in jobs if name == group or name.startswith(f"{group} (")}
+        skipped = names == {group} and jobs[group]["conclusion"] == "skipped"
         if len(names) != expected and not skipped:
-            pending.append(f"{group} jobs missing")
-
-    for name, job in latest.items():
-        if job["status"] == "completed" and job["conclusion"] in PASSING:
-            continue
-        if runner_unavailable(job, annotations.get(job["id"], ())):
-            waived.append(name)
-        elif job["status"] == "completed":
-            failed.append(f"{name} ({job['conclusion']})")
-        else:
-            pending.append(name)
-    return pending, failed, waived
+            missing.append(f"{group} jobs missing")
+    return missing
 
 
 def last_base_change(event, history):
@@ -272,31 +259,35 @@ def assess_run(groups, run, rows):
     all_jobs = rows(f"actions/runs/{run['id']}/jobs", "jobs", filter="all", per_page=100)
     if any(job["run_attempt"] > attempt for job in all_jobs):
         return ["new workflow attempt reported"], [], []
-    jobs = [job for job in all_jobs if job["run_attempt"] == attempt]
-    if not jobs:
+    current_jobs = [job for job in all_jobs if job["run_attempt"] == attempt]
+    if not current_jobs:
         return [], [f"workflow ({run['conclusion']}) has no jobs in attempt {attempt}"], []
-    if any(job["status"] != "completed" for job in jobs):
+    if any(job["status"] != "completed" for job in current_jobs):
         return ["workflow jobs still running"], [], []
 
-    annotations = {}
-    for job in jobs:
+    # A partial rerun inherits successful jobs from earlier attempts.
+    jobs = {
+        name: job for name, job in latest_jobs(all_jobs).items()
+        if job["run_attempt"] == attempt or (job["status"] == "completed" and job["conclusion"] in PASSING)
+    }
+    failed, waived = [], []
+    for name, job in jobs.items():
+        if job["conclusion"] in PASSING:
+            continue
         if runner_acquisition_failed(job):
             check = job["check_run_url"].rsplit("/", 1)[-1]
-            annotations[job["id"]] = rows(f"check-runs/{check}/annotations", None, per_page=100)
+            annotations = rows(f"check-runs/{check}/annotations", None, per_page=100)
+            if runner_unavailable(job, annotations):
+                waived.append(name)
+                continue
+        failed.append(f"{name} ({job['conclusion']})")
 
-    if attempt > 1:
-        # A rerun of failed jobs may inherit successful jobs from an earlier attempt.
-        names = {job["name"] for job in jobs}
-        prior = latest_jobs(job for job in all_jobs if job["run_attempt"] < attempt)
-        jobs.extend(
-            job for name, job in prior.items()
-            if name not in names and job["status"] == "completed" and job["conclusion"] in PASSING
-        )
-
-    pending, failed, waived = assess_jobs(groups or {}, jobs, annotations)
-    if not failed and (pending or not waived):
-        return [], pending or [f"workflow ({run['conclusion']})"], waived
-    return pending, failed, waived
+    missing = missing_job_groups(groups, jobs)
+    if failed:
+        return missing, failed, waived
+    if missing or not waived:
+        return [], missing or [f"workflow ({run['conclusion']})"], waived
+    return [], [], waived
 
 
 def github_rows(endpoint, key, **params):
