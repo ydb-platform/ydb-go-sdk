@@ -1,53 +1,38 @@
-name: CI required
-run-name: >-
-  ${{ format('PR #{0} / {1} / {2} / {3} @ {4}', github.event.number, github.event.action,
-        github.event.label.name || '-', github.event.pull_request.updated_at, github.event.pull_request.base.ref) }}
+name: CI verdict
 
 on:
-  pull_request:
-    branches: [master]
-    types:
-      - opened
-      - reopened
-      - synchronize
-      - labeled
-      - unlabeled
-      - ready_for_review
-      - converted_to_draft
-      - edited
-      - assigned
-      - unassigned
-      - review_requested
-      - review_request_removed
-      - locked
-      - unlocked
-      - milestoned
-      - demilestoned
-      - enqueued
-      - dequeued
-      - auto_merge_enabled
-      - auto_merge_disabled
+  workflow_call:
+    inputs:
+      jobs:
+        description: JSON map of prerequisite job names to expected matrix sizes
+        required: true
+        type: string
+      verify:
+        type: boolean
+        default: false
 
 permissions:
   actions: read
   checks: read
   contents: read
-  pull-requests: read
-
-concurrency:
-  group: ci-required-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
 
 jobs:
-  ci-required:
+  result:
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Test the CI gate
+      - name: Test the CI verdict
+        if: ${{ inputs.verify && !cancelled() }}
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/scripts -p test_ci_required.py
-      - name: Wait for repository CI
+      - name: Evaluate workflow jobs
+        if: ${{ success() && !cancelled() }}
         env:
           GH_TOKEN: ${{ github.token }}
+          EXPECTED_JOBS: ${{ inputs.jobs }}
         run: python3 .github/scripts/ci_required.py
+      - name: Reject workflow cancellation
+        if: ${{ cancelled() }}
+        run: exit 1

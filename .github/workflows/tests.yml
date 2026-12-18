@@ -1,9 +1,4 @@
 name: tests
-run-name: >-
-  ${{ github.event_name == 'pull_request' &&
-      format('PR #{0} / {1} / {2} / {3} @ {4}', github.event.number, github.event.action,
-        github.event.label.name || '-', github.event.pull_request.updated_at, github.event.pull_request.base.ref) ||
-      github.event.head_commit.message || github.ref_name }}
 
 on:
   push:
@@ -11,6 +6,7 @@ on:
       - master
       - release-*
   pull_request:
+    types: [opened, reopened, synchronize, edited]
   workflow_dispatch:
   # For detect flaky tests
   schedule:
@@ -208,3 +204,13 @@ jobs:
           name: experiment
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  required:
+    name: ${{ github.event_name == 'pull_request' && github.base_ref == 'master' && 'ci-tests' || 'tests verdict' }}
+    if: ${{ always() && github.event_name == 'pull_request' && github.base_ref == 'master' }}
+    needs: [unit, integration, arrow-integration, experiment]
+    permissions: {actions: read, checks: read, contents: read}
+    uses: ./.github/workflows/ci-required.yml
+    with:
+      jobs: '{"unit": 6, "integration": 6, "arrow-integration": 1, "experiment": 1}'
+      verify: true

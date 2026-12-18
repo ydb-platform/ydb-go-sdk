@@ -1,9 +1,4 @@
 name: lint
-run-name: >-
-  ${{ github.event_name == 'pull_request' &&
-      format('PR #{0} / {1} / {2} / {3} @ {4}', github.event.number, github.event.action,
-        github.event.label.name || '-', github.event.pull_request.updated_at, github.event.pull_request.base.ref) ||
-      github.event.head_commit.message || github.ref_name }}
 
 on:
   push:
@@ -11,6 +6,7 @@ on:
       - master
       - release-*
   pull_request:
+    types: [opened, reopened, synchronize, edited]
   workflow_dispatch:
 env:
   GOLANGCI_LINT_VERSION: v2.14.0
@@ -90,3 +86,12 @@ jobs:
         run: bash ./.github/scripts/format-all-go-code.sh "$PWD"
       - name: Check repository diff
         run: bash ./.github/scripts/check-work-copy-equals-to-committed.sh "auto-format broken"
+
+  required:
+    name: ${{ github.event_name == 'pull_request' && github.base_ref == 'master' && 'ci-lint' || 'lint verdict' }}
+    if: ${{ always() && github.event_name == 'pull_request' && github.base_ref == 'master' }}
+    needs: [golangci, golangci-examples, golangci-slo, autoformatter]
+    permissions: {actions: read, checks: read, contents: read}
+    uses: ./.github/workflows/ci-required.yml
+    with:
+      jobs: '{"golangci-lint": 1, "golangci-lint-examples": 1, "golangci-lint-slo": 1, "autoformat check": 1}'

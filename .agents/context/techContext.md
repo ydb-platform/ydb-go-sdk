@@ -66,12 +66,12 @@ The `SLO` label is added **manually by a developer**, only after all other revie
 
 `no tests`, `no integration tests`, `no changelog`, `no examples`, `no slo`, `broken changes`
 
-`ci-required` waits for breaking changes, changelog, code generation, CodeQL, examples, lint, and tests.
-SLO, SLO label validation, and benchmarks report independently of this required check.
-
-After `ci-required` completes, manually rerunning an individual CI workflow leaves its verdict unchanged.
-Disable Auto-Merge before starting a retry. Once the retry finishes, rerun the latest `ci-required` on the
-current PR head and re-enable Auto-Merge after it passes.
+After the first successful PR runs, configure these required statuses for `master`:
+`ci-breaking / result`, `ci-changelog / result`, `ci-codegen / result`,
+`ci-codeql / result`, `ci-examples / result`, `ci-lint / result`, and `ci-tests / result`.
+Each verdict depends on the jobs in its own workflow. GitHub reruns it with a retried dependency.
+Update `required.needs` and `required.with.jobs` when changing the job or matrix inventory.
+The changelog workflow reads current PR labels. SLO, SLO label validation, and benchmarks report separately.
 
 ## Changelog (unreleased)
 
