@@ -34,3 +34,13 @@ type Registry interface {
 type RegistryWithDescriptors interface {
 	CounterVecWithDescriptor(name, unit string, labelNames ...string) CounterVec
 }
+
+// RegistryWithGaugeDescriptors is an optional Registry capability for creating
+// gauges with a complete instrument name and unit. With on the returned
+// vector may receive a subset of the declared label names. An omitted name
+// means the attribute is absent.
+//
+// Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
+type RegistryWithGaugeDescriptors interface {
+	GaugeVecWithDescriptor(name, unit string, labelNames ...string) GaugeVec
+}

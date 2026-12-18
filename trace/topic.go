@@ -6,6 +6,11 @@ import (
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Topic"
 )
 
+const (
+	TopicReaderLocalBufferMessages TopicReaderStreamGaugeKind = iota
+	TopicReaderCreditBalanceBytes
+)
+
 type (
 	// Topic specified trace of topic reader client activity.
 	// gtrace:gen
@@ -50,6 +55,10 @@ type (
 		OnReaderSendCommitMessage func(TopicReaderSendCommitMessageStartInfo) func(TopicReaderSendCommitMessageDoneInfo)
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnReaderCommittedNotify func(TopicReaderCommittedNotifyInfo)
+		// OnReaderCommitMetrics binds a repeatable observer for one partition assignment.
+		//
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnReaderCommitMetrics func(TopicReaderCommitMetricsStartInfo) func(TopicReaderCommitMetricsUpdateInfo)
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnReaderClose func(TopicReaderCloseStartInfo) func(TopicReaderCloseDoneInfo)
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
@@ -117,6 +126,10 @@ type (
 		OnReaderDeliveredMessages func(TopicReaderMessagesInfo)
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnReaderReceivedBytes func(TopicReaderReceivedBytesInfo)
+		// OnReaderStreamGauge binds a repeatable observer for one stream gauge.
+		//
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnReaderStreamGauge func(TopicReaderStreamGaugeStartInfo) func(TopicReaderStreamGaugeUpdateInfo)
 		// OnReaderSessionError reports a listener session failure that leads to a retry or stop.
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnReaderSessionError func(TopicReaderSessionErrorInfo)
@@ -345,6 +358,48 @@ type (
 	TopicReaderReceivedBytesInfo struct {
 		Reader    TopicReaderInfo
 		BytesSize int
+	}
+
+	// TopicReaderCommitMetricsStartInfo identifies a partition assignment.
+	// An observer may enable ACK retention for this assignment.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicReaderCommitMetricsStartInfo struct {
+		Reader            TopicReaderInfo
+		Topic             string
+		TrackAcknowledged *bool
+	}
+
+	// TopicReaderCommitMetricsUpdateInfo reports ordinary commit admissions and acknowledgments.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicReaderCommitMetricsUpdateInfo struct {
+		Queued       int64
+		Acknowledged int64
+		// TrackAcknowledged is non-nil for a query about current ACK retention.
+		TrackAcknowledged *bool
+	}
+
+	// TopicReaderStreamGaugeKind identifies a stream balance.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicReaderStreamGaugeKind int
+
+	// TopicReaderStreamGaugeStartInfo identifies a stream balance.
+	// An observer may set Enabled when it can publish this gauge.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicReaderStreamGaugeStartInfo struct {
+		Reader  TopicReaderInfo
+		Kind    TopicReaderStreamGaugeKind
+		Enabled *bool
+	}
+
+	// TopicReaderStreamGaugeUpdateInfo reports an absolute balance for one stream.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicReaderStreamGaugeUpdateInfo struct {
+		Value int64
 	}
 
 	// TopicReaderSessionErrorInfo reports a session failure and whether the SDK retries or stops.

@@ -1,6 +1,10 @@
 package topicreadercommon
 
-import "github.com/ydb-platform/ydb-go-sdk/v3/internal/xsync"
+import (
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/gtrace"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xsync"
+	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
+)
 
 // StreamGauge publishes one stream's absolute balance. Concurrent changes
 // coalesce while the observer runs, and Close publishes the final zero.
@@ -25,6 +29,22 @@ func NewStreamGauge(observe func(int64)) *StreamGauge {
 	}
 
 	return &StreamGauge{observe: observe}
+}
+
+// NewReaderStreamGauge binds a gauge only when an observer supports it.
+func NewReaderStreamGauge(
+	tracer *trace.Topic, reader trace.TopicReaderInfo, kind trace.TopicReaderStreamGaugeKind,
+) *StreamGauge {
+	if tracer == nil || tracer.OnReaderStreamGauge == nil {
+		return nil
+	}
+	var enabled bool
+	observe := gtrace.TopicOnReaderStreamGauge(tracer, reader, kind, &enabled)
+	if !enabled {
+		return nil
+	}
+
+	return NewStreamGauge(observe)
 }
 
 func (g *StreamGauge) Add(delta int64) {
