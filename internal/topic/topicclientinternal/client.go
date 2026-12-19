@@ -380,9 +380,7 @@ func (c *Client) StartWriter(topicPath string, opts ...topicoptions.WriterOption
 	cfg := c.createWriterConfig(
 		topicPath, append(
 			opts,
-			func(writerCfg *topicwriterinternal.WriterReconnectorConfig) {
-				topicwriterinternal.WithMaxGrpcMessageBytes(c.cfg.MaxGrpcMessageSize)
-			},
+			topicwriterinternal.WithMaxGrpcMessageBytes(c.cfg.MaxGrpcMessageSize),
 		),
 	)
 

@@ -1,3 +1,4 @@
+* Fixed topic writer ignoring `ydb.WithGrpcMaxMessageSize`, so a batch of messages larger than the limit was sent as one gRPC message and failed with `ResourceExhausted` instead of being split into several write requests
 * Fixed nil pointer dereference panic in `query.WithCommit` execute option when it is applied without a transaction control, for example in `db.Query().Exec(ctx, sql, query.WithCommit())`
 * Fixed `options.WithSessionStopTimeout` of coordination sessions overriding the session start timeout instead of setting the session stop timeout
 * Fixed `database/sql` statements prepared in a transaction (`sql.Tx.PrepareContext`, `sql.Tx.StmtContext`) being executed outside of that transaction
