@@ -1,3 +1,4 @@
+* Fixed `table/options.WithIgnoreTruncated()` being ignored by `table.Session.Execute` and `table.Statement.Execute`, so a truncated result still failed with `result.ErrTruncated`
 * Fixed truncation of a `database/sql` query at the U+FFFD character or an invalid UTF-8 byte by the bind lexer
 * Fixed the type of a NULL `sql.Null[uuid.UUID]` query argument in `database/sql`, which was bound as `Optional<String>` instead of `Optional<Uuid>`
 * Fixed `topictypes.PartitionStats.MaxWriteTimeLag` being always `nil` in the results of `topic.Client.Describe` and `topic.Client.DescribeTopicConsumer`

@@ -49,13 +49,12 @@ type (
 		execute(
 			ctx context.Context,
 			txControl *tx.Control,
-			request *Ydb_Table.ExecuteDataQueryRequest,
+			request *options.ExecuteDataQueryDesc,
 			callOptions ...grpc.CallOption,
 		) (*transaction, result.Result, error)
 	}
 	tableClientExecutor struct {
-		client          Ydb_Table_V1.TableServiceClient
-		ignoreTruncated bool
+		client Ydb_Table_V1.TableServiceClient
 	}
 	queryClientExecutor struct {
 		client Ydb_Query_V1.QueryServiceClient
@@ -134,7 +133,7 @@ func queryExecuteStreamResultToTableResult(
 func (e queryClientExecutor) execute(
 	ctx context.Context,
 	txControl *tx.Control,
-	executeDataQueryRequest *Ydb_Table.ExecuteDataQueryRequest,
+	executeDataQueryRequest *options.ExecuteDataQueryDesc,
 	callOptions ...grpc.CallOption,
 ) (_ *transaction, _ result.Result, finalErr error) {
 	request := &Ydb_Query.ExecuteQueryRequest{}
@@ -171,15 +170,15 @@ func (e queryClientExecutor) execute(
 func (e tableClientExecutor) execute(
 	ctx context.Context,
 	_ *tx.Control,
-	request *Ydb_Table.ExecuteDataQueryRequest,
+	request *options.ExecuteDataQueryDesc,
 	callOptions ...grpc.CallOption,
 ) (*transaction, result.Result, error) {
-	r, err := executeDataQuery(ctx, e.client, request, callOptions...)
+	r, err := executeDataQuery(ctx, e.client, request.ExecuteDataQueryRequest, callOptions...)
 	if err != nil {
 		return nil, nil, xerrors.WithStackTrace(err)
 	}
 
-	return executeQueryResult(r, request.GetTxControl(), e.ignoreTruncated)
+	return executeQueryResult(r, request.GetTxControl(), request.IgnoreTruncated)
 }
 
 var (
@@ -318,8 +317,7 @@ func newTableSession(
 	)
 	s.closeOnce = xsync.OnceFunc(closeTableSession(s.client, s.config, s.id))
 	s.dataQuery = tableClientExecutor{
-		client:          s.client,
-		ignoreTruncated: s.config.IgnoreTruncated(),
+		client: s.client,
 	}
 
 	return s, nil
@@ -411,8 +409,7 @@ func newQuerySession(
 		}
 	} else {
 		s.dataQuery = tableClientExecutor{
-			client:          s.client,
-			ignoreTruncated: s.config.IgnoreTruncated(),
+			client: s.client,
 		}
 	}
 
@@ -1071,7 +1068,7 @@ func (s *Session) Execute(ctx context.Context, txControl *table.TransactionContr
 		onDone(txr, false, r, err)
 	}()
 
-	t, r, err := s.dataQuery.execute(ctx, txControl, request.ExecuteDataQueryRequest, callOptions...)
+	t, r, err := s.dataQuery.execute(ctx, txControl, &request, callOptions...)
 	if err != nil {
 		return nil, nil, xerrors.WithStackTrace(err)
 	}
