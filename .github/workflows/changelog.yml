@@ -1,22 +1,30 @@
 name: changelog
+
 on:
   pull_request:
-    types: [opened, reopened, synchronize, labeled, unlabeled]
+    types: [opened, reopened, synchronize, edited, labeled, unlabeled]
 jobs:
   changelog:
-    name: changelog
+    name: ${{ github.base_ref == 'master' && 'ci-changelog' || 'changelog' }}
     permissions:
       pull-requests: read
     concurrency:
       group: changelog-${{ github.ref }}
       cancel-in-progress: true
-    if: (!contains(github.event.pull_request.labels.*.name, 'no changelog'))
     runs-on: ubuntu-latest
     steps:
-      - name: Changelog updated
-        uses: Zomzog/changelog-checker@v1.3.0
-        with:
-          fileName: CHANGELOG.md
-          checkNotification: Simple
+      - name: Check changelog
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.number }}
+        run: |
+          pr="repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}"
+          skip=$(gh api "$pr" --jq 'any(.labels[]; .name | ascii_downcase == "no changelog")')
+          if [[ "$skip" == true ]]; then
+            exit 0
+          fi
+          changed=$(gh api "$pr/files?per_page=100" --paginate --jq '.[] | select(.filename | test("CHANGELOG.md")) | .filename')
+          if [[ -z "$changed" ]]; then
+            echo '::error::CHANGELOG.md must be updated'
+            exit 1
+          fi

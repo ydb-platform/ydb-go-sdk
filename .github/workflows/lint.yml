@@ -1,18 +1,19 @@
 name: lint
+
 on:
   push:
     branches:
       - master
       - release-*
   pull_request:
+    types: [opened, reopened, synchronize, edited]
   workflow_dispatch:
 env:
   GOLANGCI_LINT_VERSION: v2.14.0
   GO_VERSION: '1.27'
 jobs:
   golangci:
-    if: (!contains(github.event.pull_request.labels.*.name, 'no lint'))
-    name: golangci-lint
+    name: ${{ github.event_name == 'pull_request' && github.base_ref == 'master' && 'ci-lint' || 'golangci-lint' }}
     concurrency:
       group: lint-golangci-${{ github.ref }}
       cancel-in-progress: true
@@ -28,7 +29,7 @@ jobs:
           version: ${{ env.GOLANGCI_LINT_VERSION }}
           args: --timeout=5m
   golangci-examples:
-    name: golangci-lint-examples
+    name: ${{ github.event_name == 'pull_request' && github.base_ref == 'master' && 'ci-lint-examples' || 'golangci-lint-examples' }}
     concurrency:
       group: lint-golangci-examples-${{ github.ref }}
       cancel-in-progress: true
@@ -47,8 +48,7 @@ jobs:
           args: --timeout=5m
           working-directory: examples
   golangci-slo:
-    if: (!contains(github.event.pull_request.labels.*.name, 'no lint'))
-    name: golangci-lint-slo
+    name: ${{ github.event_name == 'pull_request' && github.base_ref == 'master' && 'ci-lint-slo' || 'golangci-lint-slo' }}
     concurrency:
       group: lint-golangci-slo-${{ github.ref }}
       cancel-in-progress: true
@@ -67,8 +67,7 @@ jobs:
           args: --timeout=5m
           working-directory: tests/slo
   autoformatter:
-    if: (!contains(github.event.pull_request.labels.*.name, 'no lint'))
-    name: autoformat check
+    name: ${{ github.event_name == 'pull_request' && github.base_ref == 'master' && 'ci-autoformat' || 'autoformat check' }}
     concurrency:
       group: lint-autoformat-${{ github.ref }}
       cancel-in-progress: true

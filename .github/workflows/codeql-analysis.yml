@@ -4,6 +4,7 @@ on:
   push:
     branches: ["master", "release-*"]
   pull_request:
+    types: [opened, reopened, synchronize, edited]
     branches: ["master", "release-*"]
   merge_group:
   schedule:
@@ -19,7 +20,9 @@ concurrency:
 
 jobs:
   analyze:
-    name: CodeQL (${{ matrix.language }})
+    name: >-
+      ${{ github.event_name == 'pull_request' && github.base_ref == 'master' &&
+      format('ci-codeql-{0}', matrix.language) || format('CodeQL ({0})', matrix.language) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:

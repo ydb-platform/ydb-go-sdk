@@ -1,10 +1,12 @@
 name: examples
+
 on:
   push:
     branches:
       - master
       - release-*
   pull_request:
+    types: [opened, reopened, synchronize, edited]
   workflow_dispatch:
 jobs:
   basic-ydb:
@@ -152,3 +154,12 @@ jobs:
       - name: Run basic example ${{ matrix.application }} with sqlite
         working-directory: ./examples/basic/${{ matrix.application }}
         run: go run .
+
+  required:
+    name: ${{ github.event_name == 'pull_request' && github.base_ref == 'master' && 'ci-examples' || 'examples verdict' }}
+    if: ${{ always() && github.event_name == 'pull_request' && github.base_ref == 'master' }}
+    needs: [basic-ydb, basic-ydb-database-sql, basic-postgres, basic-sqlite]
+    permissions: {actions: read, checks: read, contents: read}
+    uses: ./.github/workflows/ci-required.yml
+    with:
+      jobs: '{"basic-ydb": 2, "basic-ydb-database-sql": 6, "basic-postgres": 2, "basic-sqlite": 2}'

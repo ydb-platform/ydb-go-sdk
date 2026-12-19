@@ -1,13 +1,18 @@
 name: check-codegen
+
 on:
   push:
     branches:
       - master
       - release-*
   pull_request:
+    types: [opened, reopened, synchronize, edited]
   workflow_dispatch:
 jobs:
   test:
+    name: >-
+      ${{ github.event_name == 'pull_request' && github.base_ref == 'master' &&
+      'ci-codegen' || format('test ({0}, {1})', matrix.os, matrix.go-version) }}
     concurrency:
       group: codegen-${{ github.ref }}-${{ matrix.os }}-${{ matrix.go-version }}
       cancel-in-progress: true

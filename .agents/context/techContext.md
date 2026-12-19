@@ -62,9 +62,21 @@ Stress a single flaky integration test: add `-count=N -run 'TestName$'` to the `
 
 The `SLO` label is added **manually by a developer**, only after all other review feedback and failing tests have been addressed. Agents must not add it automatically, even if `check-slo-label` fails. See [the SLO label rule](../rules/workflow.md#slo-label-developer-only).
 
-## PR labels that skip CI gates
+## PR labels that skip CI jobs
 
-`no lint`, `no tests`, `no integration tests`, `no changelog`, `no examples`, `no slo`, `broken changes`
+`no tests`, `no integration tests`, `no changelog`, `no examples`, `no slo`, `broken changes`
+
+After the first successful PR runs, configure these required statuses for `master`:
+
+- `ci-lint`, `ci-lint-examples`, `ci-lint-slo`, `ci-autoformat`
+- `ci-codeql-go`, `ci-codeql-actions`, `ci-codegen`, `ci-breaking`, `ci-changelog`
+- `ci-tests / result`, `ci-examples / result`
+
+GitHub queues direct statuses with their jobs. A runner outage on a direct job or verdict job requires a rerun.
+The two matrix verdicts exclude jobs only when GitHub confirms a runner acquisition failure.
+GitHub reruns each verdict with a retried dependency, but may display the previous result until the dependencies finish.
+Update `required.needs` and `required.with.jobs` when changing either matrix inventory.
+The changelog job reads current PR labels. SLO runs, SLO label validation, and benchmarks report separately.
 
 ## Changelog (unreleased)
 

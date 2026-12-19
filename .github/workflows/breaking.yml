@@ -1,12 +1,15 @@
 # This script is provided by github.com/bool64/dev.
 name: breaking
+
 on:
   pull_request:
+    types: [opened, reopened, synchronize, edited]
 env:
   GO111MODULE: "on"
 
 jobs:
   broken-changes:
+    name: ${{ github.event_name == 'pull_request' && github.base_ref == 'master' && 'ci-breaking' || 'broken-changes' }}
     concurrency:
       group: broken-changes-${{ github.ref }}
       cancel-in-progress: true
