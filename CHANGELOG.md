@@ -1,3 +1,4 @@
+## v3.159.9
 * Fixed coordination session methods `CreateSemaphore`, `UpdateSemaphore`, `DeleteSemaphore`, `DescribeSemaphore` and `AcquireSemaphore`, which ignored the status of the server result and did not return an error when the operation failed
 * Fixed `table/options.WithIgnoreTruncated()` being ignored by `table.Session.Execute` and `table.Statement.Execute`, so a truncated result still failed with `result.ErrTruncated`
 * Fixed truncation of a `database/sql` query at the U+FFFD character or an invalid UTF-8 byte by the bind lexer
