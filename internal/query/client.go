@@ -195,7 +195,7 @@ func (c *Client) ExecuteScript(
 			ctx,
 			c.config.OperationTimeout(),
 			c.config.OperationCancelAfter(),
-			operation.ModeSync,
+			operation.ModeAsync, // the server rejects a sync script execution
 		),
 	}
 
