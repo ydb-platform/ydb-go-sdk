@@ -32,6 +32,26 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
+func TestGrpcClientStream_OversizedMessage(t *testing.T) {
+	mockStream := mock.NewMockClientStream(gomock.NewController(t))
+	msg := &Ydb_Query.ExecuteQueryResponsePart{}
+	sizeErr := grpcStatus.Error(grpcCodes.ResourceExhausted, "SERVER: Received message larger than max (100 vs. 10)")
+	mockStream.EXPECT().SendMsg(msg).Return(sizeErr)
+	mockStream.EXPECT().RecvMsg(msg).Return(sizeErr)
+	mockStream.EXPECT().Trailer().Return(metadata.MD{})
+	s := &grpcClientStream{
+		parentConn: &Conn{endpoint: endpoint.New("test"), trace: &trace.Driver{}},
+		stream:     mockStream,
+		requestCtx: t.Context(),
+		wrapping:   true,
+		sentMark:   &modificationMark{},
+	}
+	for _, err := range []error{s.SendMsg(msg), s.RecvMsg(msg)} {
+		require.ErrorIs(t, err, sizeErr)
+		require.False(t, retry.Check(err).MustRetry(true))
+	}
+}
+
 func TestGrpcClientStream_Header(t *testing.T) {
 	t.Run("ReturnsHeaderFromUnderlyingStream", func(t *testing.T) {
 		ctrl := gomock.NewController(t)

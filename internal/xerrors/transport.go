@@ -91,8 +91,9 @@ func (e *transportError) Unwrap() error {
 func (e *transportError) isMessageLargerThanMax() bool {
 	msg := e.status.Message()
 
-	return strings.Contains(msg, "trying to send message larger than max") ||
-		strings.Contains(msg, "received message larger than max")
+	return strings.Contains(msg, " message larger than max") ||
+		strings.Contains(msg, "message after decompression larger than max") ||
+		strings.Contains(msg, "grpc: message too large (")
 }
 
 func (e *transportError) Type() Type {
@@ -133,6 +134,12 @@ func (e *transportError) BackoffType() backoff.Type {
 	default:
 		return backoff.TypeInstant
 	}
+}
+
+func IsNonRetryableTransportError(err error) bool {
+	transport := TransportError(err)
+
+	return transport != nil && transport.Type() == TypeNonRetryable
 }
 
 // IsTransportError reports whether err is transportError with given grpc codes

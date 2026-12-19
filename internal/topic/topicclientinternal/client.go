@@ -380,9 +380,7 @@ func (c *Client) StartWriter(topicPath string, opts ...topicoptions.WriterOption
 	cfg := c.createWriterConfig(
 		topicPath, append(
 			opts,
-			func(writerCfg *topicwriterinternal.WriterReconnectorConfig) {
-				topicwriterinternal.WithMaxGrpcMessageBytes(c.cfg.MaxGrpcMessageSize)
-			},
+			topicwriterinternal.WithMaxGrpcMessageBytes(c.cfg.MaxGrpcMessageSize),
 		),
 	)
 
@@ -426,7 +424,9 @@ func (c *Client) StartTransactionalWriter(
 		return nil, xerrors.WithStackTrace(errUnsupportedTransactionType)
 	}
 
-	cfg := c.createWriterConfig(topicPath, opts)
+	cfg := c.createWriterConfig(
+		topicPath, append(opts, topicwriterinternal.WithMaxGrpcMessageBytes(c.cfg.MaxGrpcMessageSize)),
+	)
 
 	mwCfg, ok := cfg.MultiWriterConfig.(*internalmultiwriter.MultiWriterConfig)
 

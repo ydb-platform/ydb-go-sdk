@@ -394,6 +394,9 @@ func (p *Pool[PT, T]) try(ctx context.Context,
 
 	info, err := p.getItem(ctx, &batchChanges)
 	if err != nil {
+		if xerrors.IsNonRetryableTransportError(err) {
+			return xerrors.WithStackTrace(err)
+		}
 		if isRetriable(err) {
 			return xerrors.WithStackTrace(xerrors.Retryable(err))
 		}
@@ -730,10 +733,6 @@ func (p *Pool[PT, T]) getItem(ctx context.Context, batchChanges *dynamicStats) (
 	// create item after two fails
 	item, err := p.createItem(ctx, batchChanges)
 	if err != nil {
-		if isRetriable(err) {
-			return nil, xerrors.Retryable(err)
-		}
-
 		return nil, err
 	}
 
