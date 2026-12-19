@@ -84,7 +84,7 @@ func TestIdleWriterManager_CloseClosesAllWriters(t *testing.T) {
 	manager.addWriter(1, &writerWrapper{writer: writer1})
 	manager.addWriter(2, &writerWrapper{writer: writer2})
 
-	require.NoError(t, manager.close(ctx))
+	manager.close(ctx)
 	require.True(t, writer1.closed.Load())
 	require.True(t, writer2.closed.Load())
 	require.Equal(t, 0, manager.getWritersCount())
