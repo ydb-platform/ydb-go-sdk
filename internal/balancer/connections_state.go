@@ -3,6 +3,7 @@ package balancer
 import (
 	"math"
 	"math/rand/v2"
+	"slices"
 	"sync/atomic"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer/policy"
@@ -40,7 +41,7 @@ type connectionsState struct {
 type electionSnapshot struct {
 	active        []*balancerConn
 	rpcCandidates []*balancerConn
-	fallbackIndex int
+	spares        []*balancerConn
 }
 
 func (b *Balancer) makeConnectionsState(previous *connectionsState, connections []*balancerConn) *connectionsState {
@@ -100,8 +101,9 @@ func (s *connectionsState) Next() *balancerConn {
 	if connectionCount == 1 {
 		return snapshot.rpcCandidates[0]
 	}
-	if snapshot.fallbackIndex >= 0 {
-		return snapshot.rpcCandidates[snapshot.fallbackIndex]
+	if len(snapshot.spares) > 0 {
+		// A live stream can make a recovered node lose every load comparison.
+		return snapshot.rpcCandidates[s.intN(connectionCount)]
 	}
 	first := s.intN(connectionCount)
 	second := s.intN(connectionCount - 1)
@@ -118,12 +120,18 @@ func (s *connectionsState) Next() *balancerConn {
 
 func (s *connectionsState) advanceFallback(failed *balancerConn) {
 	current := s.snapshot.Load()
-	if current.fallbackIndex < 0 || current.rpcCandidates[current.fallbackIndex] != failed {
+	if len(current.spares) == 0 {
+		return
+	}
+	i := slices.Index(current.rpcCandidates, failed)
+	if i < 0 {
 		return
 	}
 
 	next := *current
-	next.fallbackIndex = (next.fallbackIndex + 1) % len(next.rpcCandidates)
+	next.rpcCandidates = slices.Clone(current.rpcCandidates)
+	next.rpcCandidates[i] = current.spares[0]
+	next.spares = append(current.spares[1:], failed)
 	s.snapshot.Store(&next)
 }
 
@@ -132,7 +140,6 @@ func (s *connectionsState) Refresh(active []*balancerConn) {
 	snapshot := &electionSnapshot{
 		active:        active,
 		rpcCandidates: make([]*balancerConn, 0, len(active)),
-		fallbackIndex: -1,
 	}
 	minimumHealthyPriority := uint64(math.MaxUint64)
 	for _, connection := range active {
@@ -157,9 +164,10 @@ func (s *connectionsState) Refresh(active []*balancerConn) {
 			}
 		}
 		if len(snapshot.rpcCandidates) > len(active) {
-			// A live stream can make a recovered node lose every load comparison.
-			// Pick a starting point once and keep using it until it fails.
-			snapshot.fallbackIndex = s.intN(len(snapshot.rpcCandidates))
+			start := s.intN(len(snapshot.rpcCandidates))
+			candidates := slices.Concat(snapshot.rpcCandidates[start:], snapshot.rpcCandidates[:start])
+			snapshot.rpcCandidates = candidates[:len(active)]
+			snapshot.spares = candidates[len(active):]
 		}
 	}
 	s.snapshot.Store(snapshot)

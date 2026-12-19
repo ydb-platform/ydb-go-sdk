@@ -268,6 +268,37 @@ func TestBanReplacesActiveNode(t *testing.T) {
 	require.ElementsMatch(t, []uint32{1, 2}, activeNodeIDs(b))
 }
 
+func TestBannedFallbackSharesLoadAndReplacesOnlyFailedNode(t *testing.T) {
+	ctx := t.Context()
+	b := newTestBalancer(t, config.New(config.WithBalancer(
+		userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 2),
+	)))
+	b.shuffle = noShuffle
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, activeSetEndpoints(1, 2, 3), ""))
+	s := b.connections()
+	s.intN = func(int) int { return 0 }
+	for _, cc := range s.All() {
+		b.ban(ctx, cc, errors.New("unavailable"))
+	}
+
+	require.Len(t, s.snapshot.Load().rpcCandidates, 2)
+	first, err := b.acquireConn(ctx)
+	require.NoError(t, err)
+	defer first.InFlight.Add(-1)
+	s.intN = func(n int) int { return n - 1 }
+	second := s.Next()
+	require.NotSame(t, first, second)
+	b.ban(ctx, second, errors.New("unavailable"))
+	third := s.Next()
+	require.NotSame(t, second, third)
+	require.NotSame(t, first, third)
+
+	s.intN = func(int) int { return 0 }
+	require.Same(t, first, s.Next(), "a live stream must not prevent recovery")
+	b.ban(ctx, second, errors.New("late failure"))
+	require.Same(t, first, s.Next())
+}
+
 func TestRPCReachesRecoveredNodeWithOpenStream(t *testing.T) {
 	endpoints := []endpoint.Endpoint{
 		endpoint.New(startDynamicDiscoveryServer(t, []uint32{1}).endpoint(), endpoint.WithID(1)),
