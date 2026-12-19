@@ -1,3 +1,4 @@
+* Fixed transactional topic writer ignoring `ydb.WithGrpcMaxMessageSize`, so a batch of messages larger than the limit was sent as one gRPC message and failed with `ResourceExhausted` instead of being split into several write requests
 * Fixed `query.Client.ExecuteScript` not sending operation params (`ydb.WithOperationTimeout` and `ydb.WithOperationCancelAfter` values) in the execute script request
 * Fixed `table.Session.Execute` ignoring `options.WithCommit()` when data queries are executed over the query client (`ydb.WithExecuteDataQueryOverQueryClient(true)`), so transactions were not committed when the option was passed
 * Fixed negative values of the `database.sql.tx` gauge in `metrics`: commit and rollback decremented it even when `trace.DatabaseSQLTxEvents` details were disabled and the transaction begin was not counted
