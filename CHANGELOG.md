@@ -1,3 +1,4 @@
+* Fixed truncation of a `database/sql` query at the U+FFFD character or an invalid UTF-8 byte by the bind lexer
 * Fixed the type of a NULL `sql.Null[uuid.UUID]` query argument in `database/sql`, which was bound as `Optional<String>` instead of `Optional<Uuid>`
 * Fixed `topictypes.PartitionStats.MaxWriteTimeLag` being always `nil` in the results of `topic.Client.Describe` and `topic.Client.DescribeTopicConsumer`
 * Fixed wrong `WrittenOffsetMin` and `WrittenOffsetMax` values reported to `trace.Topic.OnWriterReceiveResult` (and the `written_offset_min`/`written_offset_max` log fields), which were calculated by comparing written offsets with the minimal sequence number
