@@ -249,7 +249,7 @@ func (l *streamListener) initStream(ctx context.Context, client TopicClient) err
 			err,
 		)))
 	}
-	l.stream = topicreadercommon.NewSyncedStream(stream)
+	l.stream = topicreadercommon.NewSyncedStream(stream, l.tracer, l.cfg.TopicReaderInfo)
 
 	initMessage := topicreadercommon.CreateInitMessage(l.cfg.Consumer, false, l.cfg.Selectors)
 	err = stream.Send(initMessage)
@@ -679,6 +679,7 @@ func (l *streamListener) createWorkerForPartition(session *topicreadercommon.Par
 			},
 			l.tracer,
 			l.listenerID,
+			l.cfg.TopicReaderInfo,
 		)
 		l.workers[key] = worker
 		l.workerCloseWG.Add(1)

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"time"
@@ -49,11 +50,24 @@ CREATE TABLE IF NOT EXISTS %s (
 	AUTO_PARTITIONING_BY_SIZE = ENABLED,
 	AUTO_PARTITIONING_PARTITION_SIZE_MB = %d,
 	AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = %d,
-	AUTO_PARTITIONING_MAX_PARTITIONS_COUNT = %d
+	AUTO_PARTITIONING_MAX_PARTITIONS_COUNT = %d,
+	READ_REPLICAS_SETTINGS = "PER_AZ:1"
 )
 `
 
 const dropTableQuery = `DROP TABLE %s`
+
+const lifecycleTimeout = 10 * time.Second
+
+type workload struct {
+	*kv.Workload
+
+	setup *kv.Workload
+}
+
+func (w *workload) Setup(ctx context.Context) error {
+	return w.setup.Setup(ctx)
+}
 
 type db struct {
 	driver            *ydb.Driver
@@ -65,8 +79,22 @@ type db struct {
 	maxPartitionCount uint
 }
 
+func setExperimentDefaults(fs *flag.FlagSet) {
+	for name, value := range map[string]string{
+		"read-timeout":        "100",
+		"write-timeout":       "100",
+		"min-partition-count": "30",
+	} {
+		f := fs.Lookup(name)
+		if err := f.Value.Set(value); err != nil {
+			panic(err)
+		}
+		f.DefValue = value
+	}
+}
+
 func NewStorage(ctx context.Context, fw *framework.Framework) (framework.Workload, error) {
-	params := kv.ParseParams(fw, "native-query", nil)
+	params := kv.ParseParams(fw, "native-query", setExperimentDefaults)
 
 	connectCtx, cancel := context.WithTimeout(ctx, time.Minute*5) //nolint:mnd
 	defer cancel()
@@ -80,7 +108,7 @@ func NewStorage(ctx context.Context, fw *framework.Framework) (framework.Workloa
 		return nil, err
 	}
 
-	return kv.New(fw, params, &db{
+	storage := &db{
 		driver:            driver,
 		tablePath:         fmt.Sprintf("`%s`", params.TablePath),
 		readTimeout:       params.ReadTimeout,
@@ -88,7 +116,14 @@ func NewStorage(ctx context.Context, fw *framework.Framework) (framework.Workloa
 		partitionSize:     params.PartitionSize,
 		minPartitionCount: params.MinPartitionCount,
 		maxPartitionCount: params.MaxPartitionCount,
-	}), nil
+	}
+	prefill := *storage
+	prefill.writeTimeout = lifecycleTimeout
+
+	return &workload{
+		Workload: kv.New(fw, params, storage),
+		setup:    kv.New(fw, params, &prefill),
+	}, nil
 }
 
 func (d *db) Read(ctx context.Context, id generator.RowID) (_ generator.Row, attempts int, _ error) {
@@ -114,10 +149,7 @@ func (d *db) Read(ctx context.Context, id generator.RowID) (_ generator.Row, att
 						Param("$id").Uint64(id).
 						Build(),
 				),
-				query.WithTxControl(query.TxControl(
-					query.BeginTx(query.WithSnapshotReadOnly()),
-					query.CommitTx(),
-				)),
+				query.WithTxControl(query.StaleReadOnlyTxControl()),
 			)
 			if err != nil {
 				return err
@@ -197,7 +229,7 @@ func (d *db) Write(ctx context.Context, row generator.Row) (attempts int, _ erro
 }
 
 func (d *db) CreateTable(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, d.writeTimeout)
+	ctx, cancel := context.WithTimeout(ctx, lifecycleTimeout)
 	defer cancel()
 
 	return d.driver.Query().Do(ctx,
@@ -223,7 +255,7 @@ func (d *db) DropTable(ctx context.Context) error {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, d.writeTimeout)
+	ctx, cancel := context.WithTimeout(ctx, lifecycleTimeout)
 	defer cancel()
 
 	return d.driver.Query().Do(ctx,

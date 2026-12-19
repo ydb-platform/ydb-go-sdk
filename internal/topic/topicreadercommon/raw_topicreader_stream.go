@@ -4,6 +4,8 @@ import (
 	"sync"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicreader"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/gtrace"
+	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
 type RawTopicReaderStream interface {
@@ -17,17 +19,27 @@ var _ RawTopicReaderStream = &SyncedStream{}
 type SyncedStream struct {
 	m      sync.Mutex
 	stream RawTopicReaderStream
+	tracer *trace.Topic
+	reader trace.TopicReaderInfo
 }
 
-func NewSyncedStream(stream RawTopicReaderStream) *SyncedStream {
+func NewSyncedStream(stream RawTopicReaderStream, tracer *trace.Topic, reader trace.TopicReaderInfo) *SyncedStream {
 	return &SyncedStream{
 		stream: stream,
+		tracer: tracer,
+		reader: reader,
 	}
 }
 
 func (s *SyncedStream) Recv() (rawtopicreader.ServerMessage, error) {
-	// not need synced
-	return s.stream.Recv()
+	msg, err := s.stream.Recv()
+	if s.tracer.OnReaderReceivedBytes != nil && err == nil {
+		if response, ok := msg.(*rawtopicreader.ReadResponse); ok && response.BytesSize > 0 {
+			gtrace.TopicOnReaderReceivedBytes(s.tracer, s.reader, response.BytesSize)
+		}
+	}
+
+	return msg, err
 }
 
 func (s *SyncedStream) Send(msg rawtopicreader.ClientMessage) error {
