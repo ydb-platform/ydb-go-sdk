@@ -1005,3 +1005,52 @@ func TestScannerDecimalBigDecimal(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, expectedVal, row.A)
 }
+
+func TestStructUnexportedField(t *testing.T) {
+	scanner := Struct(NewData(
+		[]*Ydb.Column{
+			{
+				Name: "a",
+				Type: &Ydb.Type{
+					Type: &Ydb.Type_TypeId{
+						TypeId: Ydb.Type_UTF8,
+					},
+				},
+			},
+			{
+				Name: "b",
+				Type: &Ydb.Type{
+					Type: &Ydb.Type_TypeId{
+						TypeId: Ydb.Type_UTF8,
+					},
+				},
+			},
+		},
+		[]*Ydb.Value{
+			{
+				Value: &Ydb.Value_TextValue{
+					TextValue: "A",
+				},
+			},
+			{
+				Value: &Ydb.Value_TextValue{
+					TextValue: "B",
+				},
+			},
+		},
+	))
+	var row struct {
+		A string `sql:"a"`
+		b string
+	}
+	require.NotPanics(t, func() {
+		err := scanner.ScanStruct(&row)
+		require.ErrorIs(t, err, ErrFieldsNotFoundInStruct)
+	})
+	require.NotPanics(t, func() {
+		err := scanner.ScanStruct(&row, WithAllowMissingFieldsInStruct())
+		require.NoError(t, err)
+	})
+	require.Equal(t, "A", row.A)
+	require.Empty(t, row.b)
+}

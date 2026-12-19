@@ -62,19 +62,13 @@ func executeQueryScriptRequest(q string, cfg executeScriptConfig) (
 	}
 
 	request := &Ydb_Query.ExecuteScriptRequest{
-		OperationParams: &Ydb_Operations.OperationParams{
-			OperationMode:    0,
-			OperationTimeout: nil,
-			CancelAfter:      nil,
-			Labels:           nil,
-			ReportCostInfo:   0,
-		},
-		ExecMode:      Ydb_Query.ExecMode(cfg.ExecMode()),
-		ScriptContent: queryQueryContent(Ydb_Query.Syntax(cfg.Syntax()), q),
-		Parameters:    params,
-		StatsMode:     Ydb_Query.StatsMode(cfg.StatsMode()),
-		ResultsTtl:    durationpb.New(cfg.ResultsTTL()),
-		PoolId:        cfg.ResourcePool(),
+		OperationParams: cfg.OperationParams(),
+		ExecMode:        Ydb_Query.ExecMode(cfg.ExecMode()),
+		ScriptContent:   queryQueryContent(Ydb_Query.Syntax(cfg.Syntax()), q),
+		Parameters:      params,
+		StatsMode:       Ydb_Query.StatsMode(cfg.StatsMode()),
+		ResultsTtl:      durationpb.New(cfg.ResultsTTL()),
+		PoolId:          cfg.ResourcePool(),
 	}
 
 	return request, cfg.CallOptions(), nil
