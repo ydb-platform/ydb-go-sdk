@@ -591,10 +591,14 @@ func (s *session) CreateSemaphore(
 
 	resp, err := s.controller.Await(ctx, req)
 	if err != nil {
-		return err
+		return xerrors.WithStackTrace(err)
 	}
 
-	return semaphoreResultError(resp.GetCreateSemaphoreResult())
+	if err := semaphoreResultError(resp.GetCreateSemaphoreResult()); err != nil {
+		return xerrors.WithStackTrace(err)
+	}
+
+	return nil
 }
 
 // semaphoreResultError returns an operation error if the semaphore operation result has a non-success status.
@@ -639,15 +643,19 @@ func (s *session) UpdateSemaphore(
 		conversation.WithIdempotence(true),
 	)
 	if err := s.controller.PushBack(req); err != nil {
-		return err
+		return xerrors.WithStackTrace(err)
 	}
 
 	resp, err := s.controller.Await(ctx, req)
 	if err != nil {
-		return err
+		return xerrors.WithStackTrace(err)
 	}
 
-	return semaphoreResultError(resp.GetUpdateSemaphoreResult())
+	if err := semaphoreResultError(resp.GetUpdateSemaphoreResult()); err != nil {
+		return xerrors.WithStackTrace(err)
+	}
+
+	return nil
 }
 
 func (s *session) DeleteSemaphore(
@@ -690,7 +698,11 @@ func (s *session) DeleteSemaphore(
 		return err
 	}
 
-	return semaphoreResultError(resp.GetDeleteSemaphoreResult())
+	if err := semaphoreResultError(resp.GetDeleteSemaphoreResult()); err != nil {
+		return xerrors.WithStackTrace(err)
+	}
+
+	return nil
 }
 
 func (s *session) DescribeSemaphore( //nolint:funlen
@@ -773,11 +785,11 @@ func (s *session) DescribeSemaphore( //nolint:funlen
 
 	resp, err := s.controller.Await(ctx, req)
 	if err != nil {
-		return nil, err
+		return nil, xerrors.WithStackTrace(err)
 	}
 
 	if err = semaphoreResultError(resp.GetDescribeSemaphoreResult()); err != nil {
-		return nil, err
+		return nil, xerrors.WithStackTrace(err)
 	}
 
 	return convertSemaphoreDescription(resp.GetDescribeSemaphoreResult().GetSemaphoreDescription()), nil
@@ -902,11 +914,11 @@ func (s *session) AcquireSemaphore( //nolint:funlen
 
 	resp, err := s.controller.Await(ctx, req)
 	if err != nil {
-		return nil, err
+		return nil, xerrors.WithStackTrace(err)
 	}
 
 	if err = semaphoreResultError(resp.GetAcquireSemaphoreResult()); err != nil {
-		return nil, err
+		return nil, xerrors.WithStackTrace(err)
 	}
 
 	if !resp.GetAcquireSemaphoreResult().GetAcquired() {
