@@ -4,15 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/ydb-platform/ydb-go-genproto/Ydb_Query_V1"
 	"github.com/ydb-platform/ydb-go-genproto/Ydb_Table_V1"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Operations"
+	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Query"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Scheme"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Table"
 	"google.golang.org/grpc"
@@ -1039,4 +1042,61 @@ func (c *failingStreamConn) NewStream(
 		OnCloseSend: func() error { return nil },
 		OnRecvMsg:   func(any) error { return c.recvErr },
 	}, nil
+}
+
+type executeQueryClientStub struct {
+	Ydb_Query_V1.QueryServiceClient
+
+	request *Ydb_Query.ExecuteQueryRequest
+}
+
+func (c *executeQueryClientStub) ExecuteQuery(
+	_ context.Context, request *Ydb_Query.ExecuteQueryRequest, _ ...grpc.CallOption,
+) (Ydb_Query_V1.QueryService_ExecuteQueryClient, error) {
+	c.request = request
+
+	return executeQueryStreamStub{}, nil
+}
+
+type executeQueryStreamStub struct {
+	Ydb_Query_V1.QueryService_ExecuteQueryClient
+}
+
+func (executeQueryStreamStub) Recv() (*Ydb_Query.ExecuteQueryResponsePart, error) {
+	return nil, io.EOF
+}
+
+func TestSessionExecuteOverQueryClientWithCommit(t *testing.T) {
+	ctx := xtest.Context(t)
+	txControl := table.TxControl(table.BeginTx(table.WithSerializableReadWrite()))
+
+	for _, tt := range []struct {
+		name   string
+		opts   []options.ExecuteDataQueryOption
+		commit bool
+	}{
+		{
+			name:   "WithoutCommit",
+			commit: false,
+		},
+		{
+			name:   "WithCommit",
+			opts:   []options.ExecuteDataQueryOption{options.WithCommit()},
+			commit: true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client := &executeQueryClientStub{}
+			s := &Session{
+				config:    config.New(),
+				dataQuery: queryClientExecutor{client: client},
+			}
+
+			_, _, err := s.Execute(ctx, txControl, "SELECT 1", nil, tt.opts...)
+			require.NoError(t, err)
+			require.NotNil(t, client.request)
+			require.NotNil(t, client.request.GetTxControl().GetBeginTx())
+			require.Equal(t, tt.commit, client.request.GetTxControl().GetCommitTx())
+		})
+	}
 }

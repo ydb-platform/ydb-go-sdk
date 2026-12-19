@@ -424,7 +424,9 @@ func (c *Client) StartTransactionalWriter(
 		return nil, xerrors.WithStackTrace(errUnsupportedTransactionType)
 	}
 
-	cfg := c.createWriterConfig(topicPath, opts)
+	cfg := c.createWriterConfig(
+		topicPath, append(opts, topicwriterinternal.WithMaxGrpcMessageBytes(c.cfg.MaxGrpcMessageSize)),
+	)
 
 	mwCfg, ok := cfg.MultiWriterConfig.(*internalmultiwriter.MultiWriterConfig)
 

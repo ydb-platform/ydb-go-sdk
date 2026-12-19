@@ -206,7 +206,7 @@ func (p *partitionWriterPool) discard(partitionID int64, failed *writerWrapper) 
 	}
 }
 
-func (p *partitionWriterPool) close(ctx context.Context) error {
+func (p *partitionWriterPool) close(ctx context.Context) {
 	var writersToClose []writer
 
 	p.mu.WithLock(func() {
@@ -214,15 +214,15 @@ func (p *partitionWriterPool) close(ctx context.Context) error {
 		for _, writer := range p.writers {
 			writersToClose = append(writersToClose, writer)
 		}
+		// Late ACKs must not move these writers to the idle pool.
+		clear(p.writers)
 	})
 
 	for _, writer := range writersToClose {
-		if err := writer.Close(ctx); err != nil {
-			return err
-		}
+		_ = writer.Close(ctx)
 	}
 
-	return p.idle.close(ctx)
+	p.idle.close(ctx)
 }
 
 func (p *partitionWriterPool) getWritersCount() int {
