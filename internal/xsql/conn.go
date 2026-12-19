@@ -149,6 +149,11 @@ func (c *Conn) Prepare(string) (driver.Stmt, error) {
 }
 
 func (c *Conn) PrepareContext(ctx context.Context, sql string) (_ driver.Stmt, finalErr error) {
+	if c.currentTx != nil {
+		// database/sql prepares statements of sql.Tx through the driver.Conn
+		return c.currentTx.PrepareContext(ctx, sql)
+	}
+
 	onDone := gtrace.DatabaseSQLOnConnPrepare(c.connector.Trace(), &ctx,
 		stack.FunctionID("database/sql.(*Conn).PrepareContext" /*stack.Package("database/sql")*/),
 		sql,
