@@ -16,6 +16,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/coordination/options"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/coordination/conversation"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/coordination/gtrace"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/operation"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/stack"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xcontext"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
@@ -588,9 +589,22 @@ func (s *session) CreateSemaphore(
 		return err
 	}
 
-	_, err := s.controller.Await(ctx, req)
+	resp, err := s.controller.Await(ctx, req)
 	if err != nil {
-		return err
+		return xerrors.WithStackTrace(err)
+	}
+
+	if err := semaphoreResultError(resp.GetCreateSemaphoreResult()); err != nil {
+		return xerrors.WithStackTrace(err)
+	}
+
+	return nil
+}
+
+// semaphoreResultError returns an operation error if the semaphore operation result has a non-success status.
+func semaphoreResultError(result operation.Status) error {
+	if result.GetStatus() != Ydb.StatusIds_SUCCESS {
+		return xerrors.WithStackTrace(xerrors.Operation(xerrors.FromOperation(result)))
 	}
 
 	return nil
@@ -629,12 +643,16 @@ func (s *session) UpdateSemaphore(
 		conversation.WithIdempotence(true),
 	)
 	if err := s.controller.PushBack(req); err != nil {
-		return err
+		return xerrors.WithStackTrace(err)
 	}
 
-	_, err := s.controller.Await(ctx, req)
+	resp, err := s.controller.Await(ctx, req)
 	if err != nil {
-		return err
+		return xerrors.WithStackTrace(err)
+	}
+
+	if err := semaphoreResultError(resp.GetUpdateSemaphoreResult()); err != nil {
+		return xerrors.WithStackTrace(err)
 	}
 
 	return nil
@@ -675,9 +693,13 @@ func (s *session) DeleteSemaphore(
 		return err
 	}
 
-	_, err := s.controller.Await(ctx, req)
+	resp, err := s.controller.Await(ctx, req)
 	if err != nil {
 		return err
+	}
+
+	if err := semaphoreResultError(resp.GetDeleteSemaphoreResult()); err != nil {
+		return xerrors.WithStackTrace(err)
 	}
 
 	return nil
@@ -763,7 +785,11 @@ func (s *session) DescribeSemaphore( //nolint:funlen
 
 	resp, err := s.controller.Await(ctx, req)
 	if err != nil {
-		return nil, err
+		return nil, xerrors.WithStackTrace(err)
+	}
+
+	if err = semaphoreResultError(resp.GetDescribeSemaphoreResult()); err != nil {
+		return nil, xerrors.WithStackTrace(err)
 	}
 
 	return convertSemaphoreDescription(resp.GetDescribeSemaphoreResult().GetSemaphoreDescription()), nil
@@ -888,7 +914,11 @@ func (s *session) AcquireSemaphore( //nolint:funlen
 
 	resp, err := s.controller.Await(ctx, req)
 	if err != nil {
-		return nil, err
+		return nil, xerrors.WithStackTrace(err)
+	}
+
+	if err = semaphoreResultError(resp.GetAcquireSemaphoreResult()); err != nil {
+		return nil, xerrors.WithStackTrace(err)
 	}
 
 	if !resp.GetAcquireSemaphoreResult().GetAcquired() {

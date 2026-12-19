@@ -1,5 +1,22 @@
 * Fixed retries getting stuck on the last active endpoints after all eligible endpoints were banned with `WithMaxConnections`.
 
+## v3.159.9
+* Fixed coordination session methods `CreateSemaphore`, `UpdateSemaphore`, `DeleteSemaphore`, `DescribeSemaphore` and `AcquireSemaphore`, which ignored the status of the server result and did not return an error when the operation failed
+* Fixed `table/options.WithIgnoreTruncated()` being ignored by `table.Session.Execute` and `table.Statement.Execute`, so a truncated result still failed with `result.ErrTruncated`
+* Fixed truncation of a `database/sql` query at the U+FFFD character or an invalid UTF-8 byte by the bind lexer
+* Fixed the type of a NULL `sql.Null[uuid.UUID]` query argument in `database/sql`, which was bound as `Optional<String>` instead of `Optional<Uuid>`
+* Fixed `topictypes.PartitionStats.MaxWriteTimeLag` being always `nil` in the results of `topic.Client.Describe` and `topic.Client.DescribeTopicConsumer`
+* Fixed wrong `WrittenOffsetMin` and `WrittenOffsetMax` values reported to `trace.Topic.OnWriterReceiveResult` (and the `written_offset_min`/`written_offset_max` log fields), which were calculated by comparing written offsets with the minimal sequence number
+* Fixed topic writer ignoring `ydb.WithGrpcMaxMessageSize`, so a batch of messages larger than the limit was sent as one gRPC message and failed with `ResourceExhausted` instead of being split into several write requests
+* Fixed nil pointer dereference panic in `query.WithCommit` execute option when it is applied without a transaction control, for example in `db.Query().Exec(ctx, sql, query.WithCommit())`
+* Fixed `options.WithSessionStopTimeout` of coordination sessions overriding the session start timeout instead of setting the session stop timeout
+* Fixed `database/sql` statements prepared in a transaction (`sql.Tx.PrepareContext`, `sql.Tx.StmtContext`) being executed outside of that transaction
+* Fixed panic in `ScanStruct` of query rows on a struct with an unexported field, unexported fields are skipped now
+* Fixed transactional topic writer ignoring `ydb.WithGrpcMaxMessageSize`, so a batch of messages larger than the limit was sent as one gRPC message and failed with `ResourceExhausted` instead of being split into several write requests
+* Fixed `query.Client.ExecuteScript` not sending operation params (`ydb.WithOperationTimeout` and `ydb.WithOperationCancelAfter` values) in the execute script request
+* Fixed `table.Session.Execute` ignoring `options.WithCommit()` when data queries are executed over the query client (`ydb.WithExecuteDataQueryOverQueryClient(true)`), so transactions were not committed when the option was passed
+* Fixed negative values of the `database.sql.tx` gauge in `metrics`: commit and rollback decremented it even when `trace.DatabaseSQLTxEvents` details were disabled and the transaction begin was not counted
+
 ## v3.159.8
 * Fixed multi-partition topic writers (`topicoptions.WithWriteToManyPartitions`) leaving active and idle sessions open when closing another partition failed.
 
