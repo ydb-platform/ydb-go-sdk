@@ -73,6 +73,10 @@ func DatabaseSQL(config Config) trace.DatabaseSQL {
 			}
 		},
 		OnTxCommit: func(info trace.DatabaseSQLTxCommitStartInfo) func(trace.DatabaseSQLTxCommitDoneInfo) {
+			if config.Details()&trace.DatabaseSQLTxEvents == 0 {
+				return nil
+			}
+
 			txs.With(nil).Add(-1)
 
 			if start, has := txStart.Extract(safeTxID(info.Tx)); has {
@@ -82,6 +86,10 @@ func DatabaseSQL(config Config) trace.DatabaseSQL {
 			return nil
 		},
 		OnTxRollback: func(info trace.DatabaseSQLTxRollbackStartInfo) func(trace.DatabaseSQLTxRollbackDoneInfo) {
+			if config.Details()&trace.DatabaseSQLTxEvents == 0 {
+				return nil
+			}
+
 			txs.With(nil).Add(-1)
 
 			if start, has := txStart.Extract(safeTxID(info.Tx)); has {
