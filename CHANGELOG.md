@@ -1,3 +1,4 @@
+* Fixed `database/sql` statements prepared in a transaction (`sql.Tx.PrepareContext`, `sql.Tx.StmtContext`) being executed outside of that transaction
 * Fixed panic in `ScanStruct` of query rows on a struct with an unexported field, unexported fields are skipped now
 * Fixed transactional topic writer ignoring `ydb.WithGrpcMaxMessageSize`, so a batch of messages larger than the limit was sent as one gRPC message and failed with `ResourceExhausted` instead of being split into several write requests
 * Fixed `query.Client.ExecuteScript` not sending operation params (`ydb.WithOperationTimeout` and `ydb.WithOperationCancelAfter` values) in the execute script request
