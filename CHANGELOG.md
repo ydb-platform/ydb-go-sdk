@@ -1,3 +1,5 @@
+* Fixed retries getting stuck on the last active endpoints after all eligible endpoints were banned with `WithMaxConnections`.
+
 ## v3.159.9
 * Fixed coordination session methods `CreateSemaphore`, `UpdateSemaphore`, `DeleteSemaphore`, `DescribeSemaphore` and `AcquireSemaphore`, which ignored the status of the server result and did not return an error when the operation failed
 * Fixed `table/options.WithIgnoreTruncated()` being ignored by `table.Session.Execute` and `table.Statement.Execute`, so a truncated result still failed with `result.ErrTruncated`

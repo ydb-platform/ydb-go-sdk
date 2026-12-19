@@ -40,6 +40,7 @@ type connectionsState struct {
 type electionSnapshot struct {
 	active        []*balancerConn
 	rpcCandidates []*balancerConn
+	fallbackIndex int
 }
 
 func (b *Balancer) makeConnectionsState(previous *connectionsState, connections []*balancerConn) *connectionsState {
@@ -99,6 +100,9 @@ func (s *connectionsState) Next() *balancerConn {
 	if connectionCount == 1 {
 		return snapshot.rpcCandidates[0]
 	}
+	if snapshot.fallbackIndex >= 0 {
+		return snapshot.rpcCandidates[snapshot.fallbackIndex]
+	}
 	first := s.intN(connectionCount)
 	second := s.intN(connectionCount - 1)
 	if second >= first {
@@ -112,12 +116,23 @@ func (s *connectionsState) Next() *balancerConn {
 	return connection
 }
 
-// Refresh publishes the best unbanned priority group, or the banned group
-// when all candidates are banned.
+func (s *connectionsState) advanceFallback(failed *balancerConn) {
+	current := s.snapshot.Load()
+	if current.fallbackIndex < 0 || current.rpcCandidates[current.fallbackIndex] != failed {
+		return
+	}
+
+	next := *current
+	next.fallbackIndex = (next.fallbackIndex + 1) % len(next.rpcCandidates)
+	s.snapshot.Store(&next)
+}
+
+// Refresh publishes the best unbanned priority group.
 func (s *connectionsState) Refresh(active []*balancerConn) {
 	snapshot := &electionSnapshot{
 		active:        active,
 		rpcCandidates: make([]*balancerConn, 0, len(active)),
+		fallbackIndex: -1,
 	}
 	minimumHealthyPriority := uint64(math.MaxUint64)
 	for _, connection := range active {
@@ -135,7 +150,17 @@ func (s *connectionsState) Refresh(active []*balancerConn) {
 		}
 	}
 	if len(snapshot.rpcCandidates) == 0 {
-		snapshot.rpcCandidates = active
+		// An endpoint evicted from the active set may recover before discovery.
+		for _, cc := range s.discovered {
+			if !s.excluded(cc) {
+				snapshot.rpcCandidates = append(snapshot.rpcCandidates, cc)
+			}
+		}
+		if len(snapshot.rpcCandidates) > len(active) {
+			// A live stream can make a recovered node lose every load comparison.
+			// Pick a starting point once and keep using it until it fails.
+			snapshot.fallbackIndex = s.intN(len(snapshot.rpcCandidates))
+		}
 	}
 	s.snapshot.Store(snapshot)
 }

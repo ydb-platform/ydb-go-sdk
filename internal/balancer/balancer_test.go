@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"path"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -259,12 +260,78 @@ func TestBanReplacesActiveNode(t *testing.T) {
 	_, err = b.nextConn(endpoint.WithNodeID(ctx, 1, endpoint.WithFallback(false)))
 	require.ErrorIs(t, err, ErrNoEndpoints)
 
+	b.connections().intN = func(int) int { return 0 }
 	b.ban(ctx, third, errors.New("overloaded"))
-	require.Same(t, third, b.connections().Next(), "keep the last candidate when all eligible nodes are banned")
+	require.ElementsMatch(t, []*balancerConn{first, pinned, third}, b.connections().snapshot.Load().rpcCandidates)
+	require.Equal(t, []uint32{3}, activeNodeIDs(b))
+	b.ban(ctx, third, errors.New("late failure"))
+	require.Same(t, first, b.connections().Next())
 	b.clearBans(ctx)
+	require.Same(t, third, b.connections().Next())
 	require.Equal(t, []uint32{3}, activeNodeIDs(b))
 	b.ban(ctx, third, errors.New("overloaded"))
 	require.Same(t, first, b.connections().Next())
+}
+
+func TestRPCReachesRecoveredNodeWithOpenStream(t *testing.T) {
+	endpoints := []endpoint.Endpoint{
+		endpoint.New(startDynamicDiscoveryServer(t, []uint32{1}).endpoint(), endpoint.WithID(1)),
+		endpoint.New(startDynamicDiscoveryServer(t, []uint32{2}).endpoint(), endpoint.WithID(2)),
+	}
+	for i, name := range []string{"evicted", "active"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			recovered := endpoints[i]
+			var targets []string
+			b := newTestBalancer(t, config.New(
+				config.WithBalancer(userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 1)),
+				config.WithGrpcOptions(grpc.WithTransportCredentials(insecure.NewCredentials()),
+					grpc.WithUnaryInterceptor(func(
+						ctx context.Context, method string, req, reply any, cc *grpc.ClientConn,
+						invoke grpc.UnaryInvoker, opts ...grpc.CallOption,
+					) error {
+						target := path.Base(cc.Target())
+						targets = append(targets, target)
+						if len(targets) <= 2 || target != recovered.Address() {
+							return status.Error(codes.Unavailable, "unavailable")
+						}
+
+						return invoke(ctx, method, req, reply, cc, opts...)
+					})),
+			))
+			b.shuffle = noShuffle
+			require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
+			client := healthpb.NewHealthClient(b)
+			req := &healthpb.HealthCheckRequest{}
+			stream, err := client.Watch(endpoint.WithNodeID(ctx, recovered.NodeID()), req)
+			require.NoError(t, err)
+			_, err = stream.Recv()
+			require.NoError(t, err)
+
+			draws := &electorDrawsRand{t: t, draws: []int{i, 1 - i}, limits: []int{2, 2}}
+			b.connections().intN = draws.Int
+			for range 2 {
+				_, err = client.Check(ctx, req)
+				require.True(t, xerrors.IsTransportError(err, codes.Unavailable))
+			}
+			for range 2 {
+				_, err = client.Check(ctx, req)
+				require.NoError(t, err)
+			}
+
+			recovered = endpoints[1-i]
+			_, err = client.Check(ctx, req)
+			require.True(t, xerrors.IsTransportError(err, codes.Unavailable))
+			_, err = client.Check(ctx, req)
+			require.NoError(t, err)
+			require.Equal(t, 1, draws.calls)
+			require.Equal(t, []string{
+				endpoints[0].Address(), endpoints[1].Address(),
+				endpoints[i].Address(), endpoints[i].Address(), endpoints[i].Address(), recovered.Address(),
+			}, targets)
+		})
+	}
 }
 
 func TestDiscoveryRestoresPreferredActiveNode(t *testing.T) {
