@@ -142,6 +142,10 @@ func (e queryClientExecutor) execute(
 	request.SessionId = executeDataQueryRequest.GetSessionId()
 	request.ExecMode = Ydb_Query.ExecMode_EXEC_MODE_EXECUTE
 	request.TxControl = txControl.ToYdbQueryTransactionControl()
+	if request.GetTxControl() != nil {
+		// options.WithCommit() sets the commit flag only in the table request
+		request.TxControl.CommitTx = executeDataQueryRequest.GetTxControl().GetCommitTx()
+	}
 	request.Query = &Ydb_Query.ExecuteQueryRequest_QueryContent{
 		QueryContent: &Ydb_Query.QueryContent{
 			Syntax: Ydb_Query.Syntax_SYNTAX_YQL_V1,
