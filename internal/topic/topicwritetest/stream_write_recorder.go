@@ -15,6 +15,7 @@ import (
 
 // StreamWriteSession records how a single StreamWrite stream was opened on the client.
 type StreamWriteSession struct {
+	Done        <-chan struct{}
 	NodeID      uint32
 	Fallback    bool
 	InitRequest *Ydb_Topic.StreamWriteMessage_InitRequest
@@ -46,6 +47,7 @@ func (r *StreamWriteRecorder) Interceptor() grpc.StreamClientInterceptor {
 		}
 
 		session := StreamWriteSession{
+			Done:     ctx.Done(),
 			Fallback: endpoint.ContextFallback(ctx),
 		}
 		if nodeID, ok := endpoint.ContextNodeID(ctx); ok {
