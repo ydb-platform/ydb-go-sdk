@@ -1,3 +1,4 @@
+* Fixed flaky `TestBalancerDiscoveryDropClosesGRPC` test by removing the racy immediate `Online` state assertion
 * Fixed implicit Query session retries getting stuck on endpoints that return `OVERLOADED` or `UNAVAILABLE` while a healthy endpoint is available.
 
 ## v3.159.5
