@@ -1,3 +1,5 @@
+* Fixed negative values of the `database.sql.tx` gauge in `metrics`: commit and rollback decremented it even when `trace.DatabaseSQLTxEvents` details were disabled and the transaction begin was not counted
+
 ## v3.159.8
 * Fixed multi-partition topic writers (`topicoptions.WithWriteToManyPartitions`) leaving active and idle sessions open when closing another partition failed.
 
