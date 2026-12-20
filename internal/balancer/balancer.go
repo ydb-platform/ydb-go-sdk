@@ -21,7 +21,6 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer/policy"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/gtrace"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/state"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/credentials"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery"
 	discoveryConfig "github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery/config"
@@ -81,7 +80,7 @@ type Balancer struct {
 	connectionsState atomic.Pointer[connectionsState]
 	shuffle          func(int, func(int, int))
 
-	// mu serializes snapshot publication, ban updates and shutdown.
+	// mu serializes snapshot publication, penalties and shutdown.
 	mu sync.Mutex
 }
 
@@ -210,8 +209,6 @@ func (b *Balancer) clusterDiscoveryAttempt(
 	if err != nil {
 		if hash.SupportsLongPolling() && errors.Is(ctx.Err(), context.DeadlineExceeded) &&
 			(errors.Is(err, context.DeadlineExceeded) || xerrors.IsTransportError(err, codes.DeadlineExceeded)) {
-			b.clearBans(ctx)
-
 			return hash, nil
 		}
 
@@ -259,13 +256,6 @@ func (b *Balancer) applyDiscoveredEndpoints(
 		b.driverConfig.Database(),
 	)
 	b.releaseConnections(ctx, previous.All())
-	if tr.OnConnAllow != nil {
-		for key, cc := range next.connByKey {
-			if old := previous.byKey(key); old != nil && old.banned.Load() {
-				b.traceAllow(ctx, cc)
-			}
-		}
-	}
 	if traceUpdate {
 		onDone(
 			endpointInfos(endpoints),
@@ -292,34 +282,6 @@ func (s *connectionsState) endpointsMissingFrom(other *connectionsState) []trace
 	slices.SortFunc(changed, endpoint.Compare)
 
 	return endpointInfos(changed)
-}
-
-func (b *Balancer) clearBans(ctx context.Context) {
-	var allowed []*balancerConn
-	b.mu.Lock()
-	current := b.connections()
-	for _, cc := range current.All() {
-		if cc.banned.Load() {
-			cc.banned.Store(false)
-			allowed = append(allowed, cc)
-		}
-	}
-	if slices.ContainsFunc(allowed, func(cc *balancerConn) bool { return !cc.priority.Excluded }) {
-		b.refreshActiveSet(current)
-	}
-	b.mu.Unlock()
-
-	for _, cc := range allowed {
-		b.traceAllow(ctx, cc)
-	}
-}
-
-func (b *Balancer) traceAllow(ctx context.Context, cc *balancerConn) {
-	gtrace.DriverOnConnAllow(
-		b.driverConfig.Trace(), &ctx,
-		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer.(*Balancer).traceAllow"),
-		cc.Endpoint(), state.Banned,
-	)(cc.State())
 }
 
 // The published state owns the new references. The caller releases previous.
@@ -493,22 +455,9 @@ func (b *Balancer) NewStream(
 }
 
 func (b *Balancer) pessimizeOnError(ctx context.Context, cc *balancerConn, err error) {
-	if err == nil || xerrors.Is(err, io.EOF) || b.policy.SingleConnection() {
-		return
-	}
-	excluded := b.driverConfig.ExcludeGRPCCodesForPessimization()
-	if transport := xerrors.TransportError(err); transport != nil {
-		code := codes.Code(transport.Code())
-		if code == codes.Unavailable || code == codes.ResourceExhausted {
-			if !slices.Contains(excluded, code) && transport.Type() != xerrors.TypeNonRetryable {
-				b.penalize(cc)
-			}
-
-			return
-		}
-	}
-	if IsBadConn(ctx, err, excluded...) {
-		b.ban(ctx, cc, err)
+	if err != nil && !xerrors.Is(err, io.EOF) &&
+		IsBadConn(ctx, err, b.driverConfig.ExcludeGRPCCodesForPessimization()...) {
+		b.penalize(cc, conn.ErrorPenaltyDuration)
 	}
 }
 
@@ -518,7 +467,7 @@ func (b *Balancer) wrapCall(ctx context.Context, f func(ctx context.Context, cc 
 		return xerrors.WithStackTrace(err)
 	}
 
-	err = f(conn.WithBanCallback(ctx, func(cause error) { b.ban(ctx, cc, cause) }), cc)
+	err = f(conn.WithPenaltyCallback(ctx, func(duration time.Duration) { b.penalize(cc, duration) }), cc)
 	b.pessimizeOnError(ctx, cc, err)
 	if err == nil || !conn.UseWrapping(ctx) {
 		return err
@@ -573,12 +522,20 @@ func (b *Balancer) selectConnection(ctx context.Context) (*balancerConn, error) 
 
 	if nodeID, ok := endpoint.ContextNodeID(ctx); ok {
 		connection := state.connByNodeID[nodeID]
-		if connection != nil && !connection.banned.Load() {
+		if connection != nil && connection.penalty.Load().at(time.Now()).load == 0 {
 			return connection, nil
 		}
 		if !endpoint.ContextFallback(ctx) {
 			return nil, xerrors.WithStackTrace(fmt.Errorf("%w: pinned node %d is not available", ErrNoEndpoints, nodeID))
 		}
+	}
+	snapshot := state.snapshot.Load()
+	if snapshot != nil && !snapshot.expires.IsZero() && !time.Now().Before(snapshot.expires) {
+		b.mu.Lock()
+		if state == b.connections() && state.snapshot.Load() == snapshot {
+			b.refresh(state, state, time.Now())
+		}
+		b.mu.Unlock()
 	}
 	c := state.Next()
 	if c == nil {
@@ -588,59 +545,23 @@ func (b *Balancer) selectConnection(ctx context.Context) (*balancerConn, error) 
 	return c, nil
 }
 
-func (b *Balancer) penalize(connection *balancerConn) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	current := b.connections()
-	candidate := current.byKey(connection.Endpoint().Key())
-	if candidate == nil || candidate.first != connection.first {
-		return
-	}
-	candidate.addPenalty(time.Now())
-	if candidate.banned.Load() {
-		current.advanceFallback(connection)
-	} else if limit := b.policy.MaxConnections(); limit > 0 && limit < len(current.discovered) &&
-		slices.Contains(current.snapshot.Load().active, candidate) {
-		b.refreshActiveSet(current)
-	}
-}
-
-func (b *Balancer) ban(ctx context.Context, connection *balancerConn, cause error) {
+func (b *Balancer) penalize(connection *balancerConn, duration time.Duration) {
 	if b.policy.SingleConnection() {
 		return
 	}
-
-	if !b.markBanned(connection) {
-		return
-	}
-
-	gtrace.DriverOnConnBan(
-		b.driverConfig.Trace(), &ctx,
-		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer.(*Balancer).ban"),
-		connection.Endpoint(), connection.State(), cause,
-	)(state.Banned)
-}
-
-func (b *Balancer) markBanned(connection *balancerConn) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	current := b.connections()
-	candidate := current.byKey(connection.Endpoint().Key())
-	if candidate == nil || candidate.first != connection.first {
-		return false
+	candidate := current.byKey(connection.priority.Key)
+	if candidate == nil || candidate.penalty != connection.penalty {
+		return
 	}
-	if candidate.banned.Swap(true) {
-		current.advanceFallback(connection)
-
-		return false
-	}
+	now := time.Now()
+	candidate.addPenalty(now, duration)
 	if candidate.priority.Excluded ||
 		b.policy.MaxConnections() > 0 && !slices.Contains(current.snapshot.Load().active, candidate) {
-		return true
+		return
 	}
-	b.refreshActiveSet(current)
-
-	return true
+	b.refresh(current, current, now)
 }

@@ -28,11 +28,7 @@ func SingleConn() policy.Policy {
 // WithMaxConnections limits the number of discovered endpoints kept in the
 // balancer's active connection set. The limit is sticky across discovery
 // updates: healthy active endpoints are retained when possible. If an active
-// endpoint is banned, the balancer tries to replace it from the last discovery response.
-// Within a priority group, endpoints without a temporary error penalty are preferred.
-// If all eligible endpoints are banned, ordinary RPCs can try any of them.
-// The balancer starts with the last active set and replaces a candidate
-// with a spare, if available, on another ban or penalty.
+// endpoint is penalized, the balancer tries to replace it from the last discovery response.
 //
 // [WithNodeID] can select an endpoint outside the active set. The driver
 // creates a gRPC channel on first use and retains it while discovery lists

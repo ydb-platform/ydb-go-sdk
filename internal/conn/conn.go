@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync/atomic"
+	"time"
 
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 	"google.golang.org/grpc"
@@ -24,6 +25,11 @@ import (
 )
 
 var errOperationNotReady = xerrors.Wrap(fmt.Errorf("operation is not ready yet"))
+
+const (
+	ErrorPenaltyDuration        = 5 * time.Second
+	NodeShutdownPenaltyDuration = time.Minute
+)
 
 // Conn adapts a pooled gRPC channel for an endpoint's RPCs.
 type Conn struct {
@@ -83,7 +89,7 @@ func (c *Conn) acquireRPCChannel(
 		return cc, nil
 	}
 	if !xerrors.Is(err, errPoolEntryReleased) {
-		Ban(ctx, err)
+		Penalize(ctx, ErrorPenaltyDuration)
 
 		return nil, finishBeforeRPC(ctx, opts, err)
 	}

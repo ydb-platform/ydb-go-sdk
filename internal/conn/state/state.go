@@ -6,7 +6,7 @@ const (
 	Unknown = State(iota)
 	Created
 	Online
-	Banned
+	_
 	Offline
 	Destroyed
 )
@@ -21,8 +21,6 @@ func (s State) String() string {
 		return "created"
 	case Online:
 		return "online"
-	case Banned:
-		return "banned"
 	case Offline:
 		return "offline"
 	case Destroyed:
@@ -34,7 +32,7 @@ func (s State) String() string {
 
 func (s State) IsValid() bool {
 	switch s {
-	case Online, Offline, Banned:
+	case Online, Offline:
 		return true
 	default:
 		return false

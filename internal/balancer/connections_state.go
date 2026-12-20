@@ -1,9 +1,8 @@
 package balancer
 
 import (
-	"math"
+	"cmp"
 	"math/rand/v2"
-	"slices"
 	"sync/atomic"
 	"time"
 
@@ -16,12 +15,13 @@ type balancerConn struct {
 	*conn.Conn
 
 	priority policy.EndpointPriority
-	banned   atomic.Bool
-	penalty  atomic.Pointer[errorPenalty]
-	// The first wrapper identifies uninterrupted membership in this balancer.
-	// Another driver can keep the channel alive after this balancer drops the node.
-	first *conn.Conn
+	penalty  *atomic.Pointer[errorPenalty]
 }
+
+const (
+	maxErrorPenalty     = 25
+	nodeShutdownPenalty = 100
+)
 
 type errorPenalty struct {
 	load  int64
@@ -36,30 +36,36 @@ func (p *errorPenalty) at(now time.Time) errorPenalty {
 	return errorPenalty{}
 }
 
-func (c *balancerConn) addPenalty(now time.Time) {
-	c.penalty.Store(&errorPenalty{
-		load:  min(c.penalty.Load().at(now).load+5, 25),
-		until: now.Add(5 * time.Second),
-	})
+func (c *balancerConn) addPenalty(now time.Time, duration time.Duration) {
+	previous := c.penalty.Load().at(now)
+	if previous.load == nodeShutdownPenalty && duration == conn.ErrorPenaltyDuration {
+		return
+	}
+	load := min(previous.load+5, maxErrorPenalty)
+	if duration == conn.NodeShutdownPenaltyDuration {
+		load = nodeShutdownPenalty
+	}
+	c.penalty.Store(&errorPenalty{load: load, until: now.Add(duration)})
 }
 
-func (c *balancerConn) pickLoad() int64 {
-	load := c.InFlight.Load()
-	if p := c.penalty.Load(); p != nil {
-		load += p.at(time.Now()).load
+func (c *balancerConn) comparePriority(other *balancerConn, now time.Time) int {
+	a, b := c.penalty.Load().at(now), other.penalty.Load().at(now)
+	if a.load != 0 || b.load != 0 {
+		return cmp.Compare(a.load, b.load)
 	}
 
-	return load
+	return cmp.Compare(c.priority.Priority, other.priority.Priority)
 }
 
 func newBalancerConn(cc *conn.Conn, priority policy.EndpointPriority, previous *balancerConn) *balancerConn {
-	c := &balancerConn{Conn: cc, priority: priority, first: cc}
+	var penalty *atomic.Pointer[errorPenalty]
 	if previous != nil {
-		c.first = previous.first
-		c.penalty.Store(previous.penalty.Load())
+		penalty = previous.penalty
+	} else {
+		penalty = new(atomic.Pointer[errorPenalty])
 	}
 
-	return c
+	return &balancerConn{Conn: cc, priority: priority, penalty: penalty}
 }
 
 type connectionsState struct {
@@ -71,9 +77,9 @@ type connectionsState struct {
 }
 
 type electionSnapshot struct {
+	expires       time.Time
 	active        []*balancerConn
 	rpcCandidates []*balancerConn
-	spares        []*balancerConn
 }
 
 func (b *Balancer) makeConnectionsState(previous *connectionsState, connections []*balancerConn) *connectionsState {
@@ -97,7 +103,7 @@ func (b *Balancer) makeConnectionsState(previous *connectionsState, connections 
 		s.connByNodeID[key.NodeID] = selected
 	}
 
-	s.Refresh(b.selectActive(s, b.discoveryRanks(previous)))
+	b.refresh(s, previous, time.Now())
 
 	return s
 }
@@ -133,57 +139,40 @@ func (s *connectionsState) Next() *balancerConn {
 	if connectionCount == 1 {
 		return snapshot.rpcCandidates[0]
 	}
-	first := snapshot.rpcCandidates[s.intN(connectionCount)]
-	second := snapshot.rpcCandidates[s.intN(connectionCount)]
-	if second.pickLoad() < first.pickLoad() {
-		return second
+	first := s.intN(connectionCount)
+	second := s.intN(connectionCount - 1)
+	if second >= first {
+		second++
+	}
+	connection := snapshot.rpcCandidates[first]
+	if other := snapshot.rpcCandidates[second]; other.InFlight.Load() < connection.InFlight.Load() {
+		connection = other
 	}
 
-	return first
+	return connection
 }
 
-func (s *connectionsState) advanceFallback(failed *balancerConn) {
-	current := s.snapshot.Load()
-	if len(current.spares) == 0 {
-		return
+func (b *Balancer) refresh(s, previous *connectionsState, now time.Time) {
+	active := b.selectActive(s, previous, now)
+	snapshot := &electionSnapshot{active: active, rpcCandidates: make([]*balancerConn, 0, len(active))}
+	for _, cc := range s.discovered {
+		until := cc.penalty.Load().at(now).until
+		if !until.IsZero() && (snapshot.expires.IsZero() || until.Before(snapshot.expires)) {
+			snapshot.expires = until
+		}
 	}
-	i := slices.Index(current.rpcCandidates, failed)
-	if i < 0 {
-		return
-	}
+	for _, cc := range active {
+		if len(snapshot.rpcCandidates) == 0 {
+			snapshot.rpcCandidates = append(snapshot.rpcCandidates, cc)
 
-	next := *current
-	next.rpcCandidates = slices.Clone(current.rpcCandidates)
-	next.rpcCandidates[i] = current.spares[0]
-	next.spares = append(current.spares[1:], failed)
-	s.snapshot.Store(&next)
-}
-
-// Refresh publishes the best unbanned priority group, or the banned group
-// when all candidates are banned.
-func (s *connectionsState) Refresh(active, spares []*balancerConn) {
-	snapshot := &electionSnapshot{
-		active:        active,
-		rpcCandidates: make([]*balancerConn, 0, len(active)),
-	}
-	minimumHealthyPriority := uint64(math.MaxUint64)
-	for _, connection := range active {
-		if connection.banned.Load() {
 			continue
 		}
-
-		priority := connection.priority.Priority
-		switch {
-		case priority < minimumHealthyPriority:
-			minimumHealthyPriority = priority
-			snapshot.rpcCandidates = append(snapshot.rpcCandidates[:0], connection)
-		case priority == minimumHealthyPriority:
-			snapshot.rpcCandidates = append(snapshot.rpcCandidates, connection)
+		switch cc.comparePriority(snapshot.rpcCandidates[0], now) {
+		case -1:
+			snapshot.rpcCandidates = append(snapshot.rpcCandidates[:0], cc)
+		case 0:
+			snapshot.rpcCandidates = append(snapshot.rpcCandidates, cc)
 		}
-	}
-	if len(snapshot.rpcCandidates) == 0 {
-		snapshot.rpcCandidates = active
-		snapshot.spares = spares
 	}
 	s.snapshot.Store(snapshot)
 }

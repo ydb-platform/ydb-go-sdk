@@ -91,8 +91,8 @@ func TestPool_Get(t *testing.T) {
 
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		var bans []error
-		ctx = WithBanCallback(ctx, func(err error) { bans = append(bans, err) })
+		var penalties int
+		ctx = WithPenaltyCallback(ctx, func(time.Duration) { penalties++ })
 		finished = nil
 		_, err := client.Check(ctx, &healthpb.HealthCheckRequest{}, onFinish)
 		require.ErrorIs(t, err, context.Canceled)
@@ -100,10 +100,7 @@ func TestPool_Get(t *testing.T) {
 		require.ErrorIs(t, err, context.Canceled)
 		_, err = client.Watch(WithoutWrapping(ctx), &healthpb.HealthCheckRequest{}, onFinish)
 		require.Equal(t, codes.Canceled, status.Code(err))
-		require.Len(t, bans, 3)
-		for _, cause := range bans {
-			require.ErrorContains(t, cause, "the provided default service config is invalid")
-		}
+		require.Equal(t, 3, penalties)
 		require.Len(t, finished, 3)
 		for _, result := range finished {
 			require.Equal(t, codes.Canceled, status.Code(result))

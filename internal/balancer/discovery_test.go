@@ -134,13 +134,13 @@ func TestDiscoveryPollErrorRecovery(t *testing.T) {
 	d := newDiscoveryTest(t, interval, "A")
 	unavailable := status.Error(codes.Unavailable, "discovery unavailable")
 	first := d.next("A")
-	banned := d.balancer.connections().connByNodeID[1]
-	d.balancer.ban(t.Context(), banned, unavailable)
+	penalized := d.balancer.connections().connByNodeID[1]
+	d.balancer.penalize(penalized, conn.ErrorPenaltyDuration)
 	first.reply <- discoveryReply{err: status.Error(codes.DeadlineExceeded, "server deadline")}
 
 	d.advance(time.Second)
 	full := d.next("")
-	require.True(t, banned.banned.Load())
+	require.EqualValues(t, 5, penalized.penalty.Load().load)
 	require.Equal(t, []uint32{1}, activeNodeIDs(d.balancer))
 	full.reply <- discoveryReply{hash: "B", node: 2}
 	poll := d.next("B")
@@ -226,8 +226,6 @@ func TestDiscoveryPollDeadlineKeepsSnapshot(t *testing.T) {
 	const interval = 10 * time.Second
 	deadlines, opt := discoveryDeadlines()
 	var updates int
-	var allows []trace.DriverConnAllowStartInfo
-	var allowStates []trace.ConnState
 	var failure error
 	d := newDiscoveryTestWithNodes(t, interval, "A", []uint32{1, 2}, opt,
 		config.WithBalancer(userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 2)),
@@ -236,13 +234,6 @@ func TestDiscoveryPollDeadlineKeepsSnapshot(t *testing.T) {
 				updates++
 
 				return nil
-			},
-			OnConnAllow: func(info trace.DriverConnAllowStartInfo) func(trace.DriverConnAllowDoneInfo) {
-				allows = append(allows, info)
-
-				return func(done trace.DriverConnAllowDoneInfo) {
-					allowStates = append(allowStates, done.State)
-				}
 			},
 			OnRepeaterWakeUp: func(trace.DriverRepeaterWakeUpStartInfo) func(trace.DriverRepeaterWakeUpDoneInfo) {
 				return func(done trace.DriverRepeaterWakeUpDoneInfo) {
@@ -257,13 +248,14 @@ func TestDiscoveryPollDeadlineKeepsSnapshot(t *testing.T) {
 	second := connections.connByNodeID[2]
 	require.NotNil(t, first)
 	require.NotNil(t, second)
-	connections.intN = drawBothCandidates()
+
 	first.InFlight.Store(3)
 	second.InFlight.Store(4)
 	previousState := first.State()
 
-	d.balancer.ban(t.Context(), first, errors.New("temporary failure"))
-	require.True(t, first.banned.Load())
+	d.balancer.penalize(first, conn.ErrorPenaltyDuration)
+	penalty := first.penalty.Load()
+	require.EqualValues(t, 5, penalty.load)
 	require.Same(t, second, connections.Next())
 
 	for range 2 {
@@ -271,8 +263,7 @@ func TestDiscoveryPollDeadlineKeepsSnapshot(t *testing.T) {
 		poll = d.next("A")
 		require.Same(t, connections, d.balancer.connections())
 		require.Same(t, first, d.balancer.connections().connByNodeID[1])
-		require.Same(t, first, connections.Next())
-		require.False(t, first.banned.Load())
+		require.Same(t, penalty, first.penalty.Load())
 		require.Equal(t, previousState, first.State())
 		require.EqualValues(t, 3, first.InFlight.Load())
 	}
@@ -281,10 +272,6 @@ func TestDiscoveryPollDeadlineKeepsSnapshot(t *testing.T) {
 
 	require.NoError(t, failure)
 	require.Equal(t, 1, updates, "only bootstrap publishes endpoints")
-	require.Len(t, allows, 1)
-	require.EqualValues(t, 1, allows[0].Endpoint.NodeID())
-	require.Equal(t, state.Banned, allows[0].State)
-	require.Equal(t, []trace.ConnState{previousState}, allowStates)
 }
 
 func TestDiscoveryPollClosesDroppedConnections(t *testing.T) {

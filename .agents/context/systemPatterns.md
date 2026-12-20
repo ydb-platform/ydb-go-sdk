@@ -53,7 +53,7 @@ Balanced service clients receive the same `*balancerWithMeta` (implements `grpc.
 
 - `Invoke()` / `NewStream()` inject `meta.Meta` into context, then delegate to `internal/balancer.Balancer`.
 - `Balancer.acquireConn` selects an endpoint from the current discovery snapshot. Its `conn.Conn` executes the RPC.
-- On stream/call errors that indicate a bad connection, the endpoint may be **banned** (pessimization) until the next successful discovery update or local long poll deadline.
+- Stream and call errors that indicate a bad connection temporarily increase its load for endpoint selection.
 
 Route service RPCs through the balancer. Discovery uses the bootstrap paths described below.
 
@@ -73,7 +73,7 @@ Route service RPCs through the balancer. Discovery uses the bootstrap paths desc
 ### Driver connection metrics
 
 - `OnConnStateChange` follows each physical transport. gRPC reports `ConnBegin` (Created → Online) and `ConnEnd` (Online → Destroyed). `driver.conns` counts open transports. A channel can outlive several transports.
-- Bans belong to the balancer. `OnConnBan` and `driver.conn.banned` report ban events. The driver no longer emits the deprecated `OnConnDial` and `OnConnPark` events.
+- The driver no longer emits the deprecated `OnConnDial`, `OnConnPark`, `OnConnBan` and `OnConnAllow` events.
 
 ### 2. YDB session pool (`internal/pool/pool.go`)
 
@@ -100,14 +100,14 @@ Query additionally has **implicit** session pool for server-side session managem
 
 The balancer uses a separate bootstrap channel for initial and background `ListEndpoints` calls.
 It applies the policy to fresh metadata, acquires pool references, publishes the new snapshot, then releases the previous references.
-If channel creation fails, the RPC returns the error and the balancer applies its usual endpoint ban policy.
-A discovery refresh or local long-poll deadline can make the same endpoint eligible again. Correct malformed addresses at the discovery source. The SDK keeps no permanent list of failed targets. With a soft node preference, fallback applies during selection. A subsequent channel construction failure ends that RPC.
+If channel creation fails, the RPC returns the error and the balancer penalizes the endpoint.
+Penalized endpoints remain eligible if every eligible endpoint has a penalty. Correct malformed addresses at the discovery source. The SDK keeps no permanent list of failed targets. With a soft node preference, fallback applies during selection. A subsequent channel construction failure ends that RPC.
 Discovery determines membership even if every replacement later fails channel creation. The SDK does not retain the old snapshot to validate replacements. Creating a channel would start gRPC goroutines without proving reachability.
 Removed nodes leave routing on the first successful update, without quarantine.
 Removing a node can interrupt an RPC that already selected it.
 
 A nonempty snapshot hash switches the worker from periodic discovery to consecutive long polls.
-On a local one-minute poll deadline the worker reuses the hash and clears bans in the current snapshot.
+On a local one-minute poll deadline the worker reuses the hash.
 It preserves channels, load and endpoint metadata. Only a new response runs address mapping and local DC detection.
 An empty response hash restores periodic discovery. After a discovery error the worker retries without a hash using backoff.
 The worker applies every successful response and passes its opaque hash back to the server.
@@ -135,20 +135,20 @@ Strict `Prefer*` constructors exclude non-matching endpoints, preserving their e
 `*WithFallback` constructors retain non-matching endpoints in a lower-priority bucket. Any strict exclusion in a
 composed pipeline wins immediately. `balancers.WithNodeID` still bypasses these policy decisions.
 
-### RPC selection, load and bans
+### RPC selection, load and penalties
 
 For node pins, `connByNodeID` intentionally keeps the [last address in discovery order](../../internal/balancer/connections_state_test.go#L68-L93) for each `NodeID`.
 A `NodeID` identifies one `ydbd` process. When it advertises both TLS and plaintext ports, discovery
 [keeps only the port matching the driver's TLS mode](../../internal/discovery/discovery_test.go#L236-L270).
 A second gRPC connection to another port would reach the same session owner and provide no failover if that process stops.
 
-1. `balancers.WithNodeID` tries the requested unbanned node first, bypassing policy and P2C. If unavailable, it falls back to normal selection. Internal callers can request a strict pin with `endpoint.WithFallback(false)`, which returns `ErrNoEndpoints` when the node is missing or banned.
-2. `connectionsState.Refresh` selects the best priority group with unbanned candidates. If all eligible nodes are banned, ordinary RPCs can try any eligible node from the last discovery without expanding the active set. When there are evicted nodes, start with the last active set. On a repeated ban or penalty, replace only the failed member with the next node from the shuffled queue and move the failed member to the back. An empty set returns `ErrNoEndpoints`.
-3. With multiple candidates, power of two choices (P2C) samples twice with replacement and compares in-flight RPC counts plus penalties. A stream counts until it finishes. gRPC `Unavailable` and retryable `ResourceExhausted` add 5 to the endpoint load (up to 25) for 5 seconds after the last error. With a connection limit, equally preferred endpoints with no penalty or an earlier expiry take precedence over recently penalized ones.
-4. Balancers sharing a pooled gRPC channel share its load counter. Each balancer tracks its own bans. A successful refresh clears bans and preserves load counters for retained endpoints. Bans change local selection without interrupting discovery. With a connection limit, the balancer immediately tries to replace a banned active node using the priorities from the last successful discovery. If no eligible spare is available, the active set stays unchanged. Clearing bans restores higher-priority nodes and keeps active nodes among equal candidates. `SingleConn` skips bans and periodic discovery.
+1. `balancers.WithNodeID` tries the requested node first, bypassing policy and P2C. If missing or penalized, it falls back to normal selection. Internal callers can request a strict pin with `endpoint.WithFallback(false)`, which returns `ErrNoEndpoints` when the node is missing or penalized.
+2. Ordinary RPCs use the best priority group without penalties. If all eligible endpoints have penalties, the lowest penalty wins across groups. An empty set returns `ErrNoEndpoints`.
+3. P2C compares the in-flight RPC counts of two distinct candidates. A stream counts until it finishes. Errors selected for pessimization, including gRPC `Unavailable` and retryable `ResourceExhausted`, add 5 penalty points (up to 25) for 5 seconds after the last error. A Query `NodeShutdown` hint assigns 100 points for one minute. Selection refreshes on expiry without waiting for discovery.
+4. Balancers sharing a pooled gRPC channel share its load counter. Each balancer retains its own penalties across discovery updates while the endpoint remains listed. `SingleConn` skips penalties and periodic discovery.
 
 A strict preference or `WithMaxConnections` can exclude a node from normal selection. A pin can open its channel outside the active set.
-The balancer holds a pool reference for every discovered endpoint. RPC selection reads the published snapshot without taking the discovery update lock. Moving an endpoint out of the active set keeps its reference, so an outstanding RPC can finish.
+The balancer holds a pool reference for every discovered endpoint. Ordinary RPC selection reads the published snapshot without locking unless a penalty has expired. Moving an endpoint out of the active set keeps its reference, so an outstanding RPC can finish.
 A channel created by a pin or an earlier selection can outlive its active membership. gRPC idle mode releases transports while the channel remains allocated. Discovery removal or balancer shutdown releases the reference.
 
 Compatibility tests must keep existing public constructor expressions source-usable and verify persisted

@@ -2,7 +2,7 @@ package test
 
 import (
 	"context"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,28 +15,30 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
-// TestNodeShutdownHintPessimizesSessionNode verifies that a NodeShutdown hint on the
-// attach stream bans the balancer connection to the node where the session was created.
-func TestNodeShutdownHintPessimizesSessionNode(t *testing.T) {
+func TestNodeShutdownHintClosesSession(t *testing.T) {
 	mockSrv := mock.Server(t, mock.WithClusterNodes(1, 2))
 
-	var (
-		banMu        sync.Mutex
-		bannedNodeID uint32
-		banCause     error
-	)
-
+	var shutdown atomic.Bool
+	var nextNode atomic.Uint32
 	openCtx := t.Context()
 
 	driver, err := ydb.Open(openCtx, mockSrv.ConnString(),
 		ydb.WithAnonymousCredentials(),
 		ydb.WithTraceDriver(trace.Driver{
-			OnConnBan: func(info trace.DriverConnBanStartInfo) func(trace.DriverConnBanDoneInfo) {
-				return func(trace.DriverConnBanDoneInfo) {
-					banMu.Lock()
-					defer banMu.Unlock()
-					bannedNodeID = info.Endpoint.NodeID()
-					banCause = info.Cause
+			OnBalancerChooseEndpoint: func(
+				trace.DriverBalancerChooseEndpointStartInfo,
+			) func(trace.DriverBalancerChooseEndpointDoneInfo) {
+				return func(info trace.DriverBalancerChooseEndpointDoneInfo) {
+					if shutdown.Load() && info.Endpoint != nil {
+						nextNode.CompareAndSwap(0, info.Endpoint.NodeID())
+					}
+				}
+			},
+		}),
+		ydb.WithTraceQuery(trace.Query{
+			OnSessionClosed: func(info trace.QuerySessionClosedInfo) {
+				if info.Reason == "node_shutdown" {
+					shutdown.Store(true)
 				}
 			},
 		}),
@@ -59,26 +61,15 @@ func TestNodeShutdownHintPessimizesSessionNode(t *testing.T) {
 
 		mockSrv.TriggerNodeShutdown()
 
-		require.Eventually(t, func() bool {
-			banMu.Lock()
-			defer banMu.Unlock()
-
-			return bannedNodeID == 1 && banCause != nil
-		}, time.Second, 10*time.Millisecond,
-			"NodeShutdown hint must pessimize the connection to the session node",
-		)
+		require.Eventually(t, shutdown.Load, time.Second, 10*time.Millisecond)
 
 		return nil
 	})
 	require.NoError(t, err)
 
-	banMu.Lock()
-	cause := banCause
-	banMu.Unlock()
-	require.ErrorContains(t, cause, "received node shutdown hint")
-
-	// The second node must stay available for new sessions.
-	err = driver.Query().Do(endpoint.WithNodeID(openCtx, 2), func(ctx context.Context, s query.Session) error {
+	// The default node preference must select node 2 after node 1 shuts down.
+	err = driver.Query().Do(ctxNode1, func(ctx context.Context, s query.Session) error {
+		require.EqualValues(t, 2, nextNode.Load())
 		result, err := s.Query(ctx, "SELECT 42")
 		if err != nil {
 			return err

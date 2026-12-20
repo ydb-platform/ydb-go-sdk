@@ -163,10 +163,11 @@ func TestApplyDiscoveredEndpoints(t *testing.T) {
 	require.Equal(t, e3.Address(), all[1].Endpoint().Address())
 	require.Equal(t, e3.NodeID(), all[1].Endpoint().NodeID())
 
-	b.ban(ctx, old, errors.New("old address failed"))
+	b.penalize(old, conn.ErrorPenaltyDuration)
 	current, err := b.nextConn(pin)
 	require.NoError(t, err)
 	require.Equal(t, e3.Key(), current.Endpoint().Key())
+	require.Zero(t, current.pickLoad())
 }
 
 func TestApplyDiscoveredEndpointsMaxConnections(t *testing.T) {
@@ -188,29 +189,22 @@ func TestApplyDiscoveredEndpointsMaxConnections(t *testing.T) {
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{endpoints[2], endpoints[1], endpoints[0]}, ""))
 	require.ElementsMatch(t, []uint32{1, 2}, activeNodeIDs(b), "healthy active set must remain sticky")
 
-	banned := b.connections().byKey(endpoints[0].Key())
-	b.ban(ctx, banned, errors.New("overloaded"))
+	first := b.connections().byKey(endpoints[0].Key())
+	b.penalize(first, conn.ErrorPenaltyDuration)
 	require.ElementsMatch(t, []uint32{2, 3}, activeNodeIDs(b))
 
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, duplicate, ""))
-	require.Equal(t, []uint32{2, 3}, activeNodeIDs(b), "a banned connection must free its active-set slot")
+	require.Equal(t, []uint32{2, 3}, activeNodeIDs(b), "a penalized connection must free its active-set slot")
 
-	b.ban(ctx, b.connections().byKey(endpoints[2].Key()), errors.New("overloaded"))
-	b.clearBans(ctx)
-	require.ElementsMatch(t, []uint32{1, 2}, activeNodeIDs(b), "a duplicate must not take two slots when bans clear")
+	b.connections().byKey(endpoints[0].Key()).penalty.Store(&errorPenalty{load: 5, until: time.Now().Add(-time.Second)})
+	b.penalize(b.connections().byKey(endpoints[2].Key()), conn.ErrorPenaltyDuration)
+	require.ElementsMatch(t, []uint32{1, 2}, activeNodeIDs(b), "duplicate endpoints must not take two slots")
 }
 
-func TestBanExcludedNodeKeepsElection(t *testing.T) {
+func TestPenaltyOnExcludedNodeKeepsElection(t *testing.T) {
 	ctx := t.Context()
 	p := userBalancers.PreferLocations(userBalancers.RandomChoice(), "local")
-	var allowed []uint32
-	b := newTestBalancer(t, config.New(config.WithBalancer(p), config.WithTrace(trace.Driver{
-		OnConnAllow: func(info trace.DriverConnAllowStartInfo) func(trace.DriverConnAllowDoneInfo) {
-			allowed = append(allowed, info.Endpoint.NodeID())
-
-			return nil
-		},
-	})))
+	b := newTestBalancer(t, config.New(config.WithBalancer(p)))
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, locationEndpoints("local", "remote"), ""))
 
 	pin := endpoint.WithNodeID(ctx, 2, endpoint.WithFallback(false))
@@ -219,23 +213,18 @@ func TestBanExcludedNodeKeepsElection(t *testing.T) {
 	require.EqualValues(t, 2, remote.NodeID())
 
 	before := b.connections().snapshot.Load()
-	b.ban(ctx, remote, errors.New("overloaded"))
+	b.penalize(remote, conn.ErrorPenaltyDuration)
 	require.Same(t, before, b.connections().snapshot.Load())
-	_, err = b.nextConn(pin)
+	require.EqualValues(t, 5, remote.pickLoad())
+	selected, err := b.nextConn(pin)
 	require.ErrorIs(t, err, ErrNoEndpoints)
+	require.Nil(t, selected)
 	local, err := b.nextConn(ctx)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, local.NodeID())
-
-	b.clearBans(ctx)
-	require.Same(t, before, b.connections().snapshot.Load())
-	require.Equal(t, []uint32{2}, allowed)
-	selected, err := b.nextConn(pin)
-	require.NoError(t, err)
-	require.Same(t, remote, selected)
 }
 
-func TestBanReplacesActiveNode(t *testing.T) {
+func TestPenaltyReplacesActiveNode(t *testing.T) {
 	ctx := t.Context()
 	nearest := userBalancers.PreferNearestDC(userBalancers.RandomChoice())
 	cfg := config.New(config.WithBalancer(userBalancers.WithMaxConnections(nearest, 2)))
@@ -252,23 +241,22 @@ func TestBanReplacesActiveNode(t *testing.T) {
 
 	first := b.connections().byKey(endpoints[0].Key())
 	second := b.connections().byKey(endpoints[1].Key())
-	b.ban(ctx, first, errors.New("overloaded"))
-	require.Equal(t, []uint32{2, 3}, activeNodeIDs(b))
-	b.ban(ctx, second, errors.New("overloaded"))
+	b.penalize(first, conn.ErrorPenaltyDuration)
+	require.ElementsMatch(t, []uint32{2, 3}, activeNodeIDs(b))
+	b.penalize(second, conn.ErrorPenaltyDuration)
 	require.Same(t, pinned, b.connections().Next())
 	_, err = b.nextConn(endpoint.WithNodeID(ctx, 1, endpoint.WithFallback(false)))
 	require.ErrorIs(t, err, ErrNoEndpoints)
 
-	b.ban(ctx, pinned, errors.New("overloaded"))
-	require.ElementsMatch(t, []uint32{2, 3}, activeNodeIDs(b))
-	require.Same(t, second, b.connections().Next(), "keep the last candidates when all eligible nodes are banned")
-	b.clearBans(ctx)
-	require.ElementsMatch(t, []uint32{2, 3}, activeNodeIDs(b))
-	b.ban(ctx, pinned, errors.New("overloaded"))
+	b.penalize(pinned, conn.ErrorPenaltyDuration)
 	require.ElementsMatch(t, []uint32{1, 2}, activeNodeIDs(b))
+	b.connections().intN = func(int) int { return 0 }
+	require.Same(t, first, b.connections().Next(), "prefer the penalized node with the earliest expiry")
+	b.penalize(first, conn.ErrorPenaltyDuration)
+	require.NotSame(t, first, b.connections().Next())
 }
 
-func TestBannedFallbackSharesLoadAndReplacesOnlyFailedNode(t *testing.T) {
+func TestPenalizedActiveSetSharesLoad(t *testing.T) {
 	ctx := t.Context()
 	b := newTestBalancer(t, config.New(config.WithBalancer(
 		userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 2),
@@ -276,28 +264,22 @@ func TestBannedFallbackSharesLoadAndReplacesOnlyFailedNode(t *testing.T) {
 	b.shuffle = noShuffle
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, activeSetEndpoints(1, 2, 3), ""))
 	s := b.connections()
-	s.intN = func(int) int { return 0 }
 	for _, cc := range s.All() {
-		b.ban(ctx, cc, errors.New("unavailable"))
+		b.penalize(cc, conn.ErrorPenaltyDuration)
 	}
 
-	require.Equal(t, s.snapshot.Load().active, s.snapshot.Load().rpcCandidates)
-	require.Len(t, s.snapshot.Load().rpcCandidates, 2)
+	s.intN = func(int) int { return 0 }
 	first, err := b.acquireConn(ctx)
 	require.NoError(t, err)
 	defer first.InFlight.Add(-1)
-	s.intN = func(n int) int { return n - 1 }
+
 	second := s.Next()
 	require.NotSame(t, first, second)
-	b.ban(ctx, second, errors.New("unavailable"))
+	b.penalize(second, conn.ErrorPenaltyDuration)
+	require.Len(t, s.snapshot.Load().rpcCandidates, 2)
 	third := s.Next()
 	require.NotSame(t, second, third)
 	require.NotSame(t, first, third)
-
-	s.intN = func(int) int { return 0 }
-	require.Same(t, first, s.Next(), "a live stream must not prevent recovery")
-	b.ban(ctx, second, errors.New("late failure"))
-	require.Same(t, first, s.Next())
 }
 
 func TestRPCReachesRecoveredNodeWithOpenStream(t *testing.T) {
@@ -361,61 +343,37 @@ func TestRPCReachesRecoveredNodeWithOpenStream(t *testing.T) {
 	}
 }
 
-func TestDiscoveryRestoresPreferredActiveNode(t *testing.T) {
-	for _, refresh := range []struct {
-		name string
-		full bool
-	}{
-		{name: "long poll deadline"},
-		{name: "full discovery", full: true},
-	} {
-		t.Run(refresh.name, func(t *testing.T) {
-			ctx := context.WithoutCancel(t.Context())
-			p := userBalancers.WithMaxConnections(
-				userBalancers.PreferLocationsWithFallback(userBalancers.RandomChoice(), "local"), 2,
-			)
-			cfg := config.New(config.WithBalancer(p))
-			b := newTestBalancer(t, cfg)
-			b.shuffle = noShuffle
-			endpoints := []endpoint.Endpoint{
-				endpoint.New("node-1", endpoint.WithID(1), endpoint.WithLocation("local")),
-				endpoint.New("node-2", endpoint.WithID(2), endpoint.WithLocation("local")),
-				endpoint.New("node-3", endpoint.WithID(3), endpoint.WithLocation("remote")),
-				endpoint.New("node-4", endpoint.WithID(4), endpoint.WithLocation("remote")),
-			}
-			require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
-			require.Equal(t, []uint32{1, 2}, activeNodeIDs(b))
-			preferred, err := b.nextConn(ctx)
-			require.NoError(t, err)
-			require.Contains(t, []uint32{1, 2}, preferred.NodeID())
-			for _, candidate := range endpoints[:2] {
-				b.ban(ctx, b.connections().byKey(candidate.Key()), errors.New("temporary failure"))
-			}
-			require.ElementsMatch(t, []uint32{3, 4}, activeNodeIDs(b))
+func TestDiscoveryKeepsFallbackUntilPenaltyExpires(t *testing.T) {
+	ctx := context.WithoutCancel(t.Context())
+	p := userBalancers.WithMaxConnections(
+		userBalancers.PreferLocationsWithFallback(userBalancers.RandomChoice(), "local"), 2,
+	)
+	cfg := config.New(config.WithBalancer(p))
+	b := newTestBalancer(t, cfg)
+	b.shuffle = noShuffle
+	endpoints := locationEndpoints("local", "remote")
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
+	preferred, err := b.acquireConn(ctx)
+	require.NoError(t, err)
+	defer preferred.InFlight.Add(-1)
+	require.Equal(t, endpoints[0].Key(), preferred.Endpoint().Key())
+	b.penalize(preferred, conn.ErrorPenaltyDuration)
 
-			fallback, err := b.acquireConn(ctx)
-			require.NoError(t, err)
-			defer fallback.InFlight.Add(-1)
-			require.Contains(t, []uint32{3, 4}, fallback.NodeID())
-
-			if refresh.full {
-				require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
-			} else {
-				b.clearBans(ctx)
-			}
-
-			selected, err := b.nextConn(ctx)
-			require.NoError(t, err)
-			require.Contains(t, []uint32{1, 2}, selected.NodeID())
-			require.ElementsMatch(t, []uint32{1, 2}, activeNodeIDs(b))
-
-			retained := b.connections().byKey(fallback.Endpoint().Key())
-			require.NotNil(t, retained)
-			require.Same(t, fallback.InFlight, retained.InFlight)
-			require.EqualValues(t, 1, retained.InFlight.Load())
-			require.NotEqual(t, state.Destroyed, fallback.State())
-		})
-	}
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
+	selected, err := b.nextConn(ctx)
+	require.NoError(t, err)
+	require.Equal(t, endpoints[1].Key(), selected.Endpoint().Key())
+	require.ElementsMatch(t, []uint32{1, 2}, activeNodeIDs(b))
+	current := b.connections()
+	local := current.connByNodeID[1]
+	require.Same(t, preferred.InFlight, local.InFlight)
+	now := time.Now().Add(-time.Minute)
+	local.penalty.Store(&errorPenalty{load: 5, until: now.Add(time.Second)})
+	b.refresh(current, current, now)
+	selected, err = b.nextConn(ctx)
+	require.NoError(t, err)
+	require.Same(t, local, selected)
+	require.NotEqual(t, state.Destroyed, preferred.State())
 }
 
 func TestAcquireConnDoesNotWaitForDiscoveryLock(t *testing.T) {
@@ -607,19 +565,15 @@ func TestMaxConnectionsWithNodeIDSoftLimit(t *testing.T) {
 	require.NotContains(t, b.connections().snapshot.Load().rpcCandidates, pinned)
 
 	before := b.connections().snapshot.Load()
-	b.ban(ctx, pinned, errors.New("pinned connection failed"))
+	b.penalize(pinned, conn.ErrorPenaltyDuration)
 	require.Same(t, before, b.connections().snapshot.Load())
 	strictPin := endpoint.WithNodeID(ctx, 3, endpoint.WithFallback(false))
-	selected, err := b.nextConn(strictPin)
+	_, err = b.nextConn(strictPin)
 	require.ErrorIs(t, err, ErrNoEndpoints)
-	require.Nil(t, selected)
-	require.True(t, pinned.banned.Load())
-
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
-	selected, err = b.nextConn(strictPin)
-	require.NoError(t, err)
-	require.Equal(t, uint32(3), selected.Endpoint().NodeID())
-	require.Same(t, pinned.InFlight, selected.InFlight)
+	_, err = b.nextConn(strictPin)
+	require.ErrorIs(t, err, ErrNoEndpoints)
+	require.Same(t, pinned.InFlight, b.connections().connByNodeID[3].InFlight)
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints[:2], ""))
 	require.Len(t, update.Dropped, 1)
 	require.EqualValues(t, 3, update.Dropped[0].NodeID())
@@ -734,16 +688,10 @@ func TestChannelCreationErrorReplacesActiveNode(t *testing.T) {
 func TestDiscoveryUpdateTracesDuplicateEndpoints(t *testing.T) {
 	ctx := t.Context()
 	var update trace.DriverBalancerUpdateDoneInfo
-	var allowed []trace.EndpointInfo
 	p := userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 2)
 	cfg := config.New(config.WithBalancer(p), config.WithTrace(trace.Driver{
 		OnBalancerUpdate: func(trace.DriverBalancerUpdateStartInfo) func(trace.DriverBalancerUpdateDoneInfo) {
 			return func(info trace.DriverBalancerUpdateDoneInfo) { update = info }
-		},
-		OnConnAllow: func(info trace.DriverConnAllowStartInfo) func(trace.DriverConnAllowDoneInfo) {
-			allowed = append(allowed, info.Endpoint)
-
-			return nil
 		},
 	}))
 	b := newTestBalancer(t, cfg)
@@ -757,24 +705,24 @@ func TestDiscoveryUpdateTracesDuplicateEndpoints(t *testing.T) {
 		otherAddress, second, sameAddress, sameNodeID, second, first,
 	}, ""))
 	require.Equal(t, []trace.EndpointInfo{first, second, sameNodeID, sameAddress, otherAddress}, update.Added)
-	b.ban(ctx, b.connections().byKey(first.Key()), errors.New("overloaded"))
+	b.penalize(b.connections().byKey(first.Key()), conn.ErrorPenaltyDuration)
 
 	moved := first.Copy(endpoint.WithLocation("local"))
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{moved, moved}, ""))
-	require.Equal(t, []trace.EndpointInfo{moved}, allowed)
+	require.EqualValues(t, 5, b.connections().byKey(moved.Key()).pickLoad())
 	require.Equal(t, []trace.EndpointInfo{moved, moved}, update.Endpoints)
 	require.Empty(t, update.Added)
 	require.Equal(t, []trace.EndpointInfo{second, sameNodeID, sameAddress, otherAddress}, update.Dropped)
 
 	endpoints := []endpoint.Endpoint{moved}
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
-	require.Equal(t, []trace.EndpointInfo{moved}, allowed)
+	require.EqualValues(t, 5, b.connections().byKey(moved.Key()).pickLoad())
 	require.Empty(t, update.Dropped)
 
 	cfg.Trace().OnBalancerUpdate = nil
-	b.ban(ctx, b.connections().byKey(moved.Key()), errors.New("overloaded"))
+	b.penalize(b.connections().byKey(moved.Key()), conn.ErrorPenaltyDuration)
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
-	require.Equal(t, []trace.EndpointInfo{moved, moved}, allowed)
+	require.EqualValues(t, 10, b.connections().byKey(moved.Key()).pickLoad())
 }
 
 func TestDiscoveryUpdateCompletesOneShotTrace(t *testing.T) {
@@ -831,7 +779,8 @@ func TestBalancer_Close(t *testing.T) {
 		require.NoError(t, b.Close(ctx))
 
 		require.Equal(t, state.Destroyed, cc.State())
-		require.False(t, b.markBanned(cc), "ignore a late RPC failure after Close")
+		b.penalize(cc, conn.ErrorPenaltyDuration)
+		require.Zero(t, cc.pickLoad(), "ignore a late RPC failure after Close")
 		err := b.Invoke(ctx, "/test.Service/Method", nil, nil)
 		require.Error(t, err)
 		require.True(t, errors.Is(err, errBalancerClosed))
@@ -1175,7 +1124,7 @@ func TestNew(t *testing.T) {
 	})
 }
 
-func TestBalancerSelectsHealthyFallbackAfterBans(t *testing.T) {
+func TestBalancerUsesFallbackAfterPenalty(t *testing.T) {
 	ctx := t.Context()
 	preferred := userBalancerConn(t, 1, "preferred", false)
 	firstFallback := userBalancerConn(t, 2, "fallback", false)
@@ -1186,36 +1135,18 @@ func TestBalancerSelectsHealthyFallbackAfterBans(t *testing.T) {
 			return candidate.Location() == "preferred"
 		},
 	)
-	var bannedNodeIDs []uint32
-	cfg := config.New(config.WithTrace(trace.Driver{
-		OnConnBan: func(info trace.DriverConnBanStartInfo) func(trace.DriverConnBanDoneInfo) {
-			bannedNodeIDs = append(bannedNodeIDs, info.Endpoint.NodeID())
-
-			return nil
-		},
-	}))
-	pool := conn.NewPool(ctx, cfg)
-	defer func() { require.NoError(t, pool.RemoveRef(ctx)) }()
-	balancer := &Balancer{driverConfig: cfg, pool: pool, policy: p}
+	balancer := &Balancer{driverConfig: config.New(), policy: p}
 	balancer.connectionsState.Store(balancer.newConnectionsStateWithPolicy(
 		[]*balancerConn{preferred, firstFallback, secondFallback}, policy.Info{},
 	))
 
-	balancer.ban(ctx, preferred, errors.New("preferred unavailable"))
+	balancer.penalize(preferred, conn.ErrorPenaltyDuration)
 	selected, err := balancer.nextConn(ctx)
 	require.NoError(t, err)
 	require.True(t, selected == firstFallback || selected == secondFallback)
-
-	balancer.ban(ctx, firstFallback, errors.New("first fallback unavailable"))
-	balancer.ban(ctx, firstFallback, errors.New("duplicate ban"))
-	require.Equal(t, []uint32{1, 2}, bannedNodeIDs)
-
-	selected, err = balancer.nextConn(ctx)
-	require.NoError(t, err)
-	require.Same(t, secondFallback, selected)
 }
 
-func TestSingleConnectionPolicyDoesNotBanItsOnlyConnection(t *testing.T) {
+func TestSingleConnectionPolicyDoesNotPenalizeItsOnlyConnection(t *testing.T) {
 	connection := userBalancerConn(t, 1, "entrypoint", false)
 	balancer := &Balancer{
 		driverConfig: config.New(),
@@ -1223,12 +1154,12 @@ func TestSingleConnectionPolicyDoesNotBanItsOnlyConnection(t *testing.T) {
 	}
 	balancer.connectionsState.Store(balancer.newConnectionsStateWithPolicy([]*balancerConn{connection}, policy.Info{}))
 
-	balancer.ban(t.Context(), connection, errors.New("temporary failure"))
+	balancer.pessimizeOnError(t.Context(), connection, status.Error(codes.Unavailable, "temporary failure"))
 	selected, err := balancer.nextConn(t.Context())
 
 	require.NoError(t, err)
 	require.Same(t, connection, selected)
-	require.False(t, connection.banned.Load())
+	require.Zero(t, connection.pickLoad())
 }
 
 func newRPCBalancer(t *testing.T, opts ...grpc.DialOption) *Balancer {
@@ -1253,16 +1184,21 @@ func TestTransportPenalty(t *testing.T) {
 				return failure
 			}))
 			s := b.connections()
-			s.intN = drawBothCandidates()
+
 			first, second := s.connByNodeID[1], s.connByNodeID[2]
-			second.InFlight.Store(1)
+			second.InFlight.Store(30)
 			require.Same(t, first, s.Next())
-			pin := endpoint.WithNodeID(ctx, 1, endpoint.WithFallback(false))
+			pin := userBalancers.WithNodeID(ctx, 1)
 			for _, want := range []int64{5, 10, 15, 20, 25, 25} {
 				start := time.Now()
-				err := b.Invoke(pin, "/test", nil, nil)
-				require.True(t, xerrors.IsTransportError(err, code))
-				require.False(t, first.banned.Load())
+				if want == 5 {
+					require.True(t, xerrors.IsTransportError(b.Invoke(pin, "/test", nil, nil), code))
+				} else {
+					b.pessimizeOnError(ctx, first, failure)
+				}
+				selected, err := b.nextConn(pin)
+				require.NoError(t, err)
+				require.Same(t, second, selected)
 				require.Equal(t, want, first.pickLoad())
 				require.False(t, first.penalty.Load().until.Before(start.Add(5*time.Second)))
 				require.Same(t, second, s.Next())
@@ -1271,13 +1207,33 @@ func TestTransportPenalty(t *testing.T) {
 	}
 }
 
+func TestNodeShutdownPenaltyOutlastsTransportErrors(t *testing.T) {
+	ctx := t.Context()
+	b := newTestBalancer(t, config.New())
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, activeSetEndpoints(1, 2), ""))
+	first, second := b.connections().connByNodeID[1], b.connections().connByNodeID[2]
+	start := time.Now()
+	b.penalize(first, conn.NodeShutdownPenaltyDuration)
+	shutdown := first.penalty.Load()
+	require.False(t, shutdown.until.Before(start.Add(time.Minute)))
+	b.penalize(first, conn.ErrorPenaltyDuration)
+	require.Same(t, shutdown, first.penalty.Load())
+	for range 6 {
+		b.penalize(second, conn.ErrorPenaltyDuration)
+	}
+	second.InFlight.Store(200)
+	selected, err := b.nextConn(userBalancers.WithNodeID(ctx, 1))
+	require.NoError(t, err)
+	require.Same(t, second, selected)
+}
+
 func TestTransportPenaltyExpires(t *testing.T) {
 	ctx := t.Context()
 	b := newTestBalancer(t, config.New())
 	endpoints := activeSetEndpoints(1, 2)
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
 	old := b.connections().connByNodeID[1]
-	b.penalize(old)
+	b.penalize(old, conn.ErrorPenaltyDuration)
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
 	current := b.connections().connByNodeID[1]
 	require.EqualValues(t, 5, current.pickLoad())
@@ -1286,11 +1242,11 @@ func TestTransportPenaltyExpires(t *testing.T) {
 	require.Zero(t, current.penalty.Load().at(until).load)
 	current.penalty.Store(&errorPenalty{load: 25, until: time.Now().Add(-time.Second)})
 	require.Zero(t, current.pickLoad())
-	b.penalize(old)
+	b.penalize(old, conn.ErrorPenaltyDuration)
 	require.EqualValues(t, 5, current.pickLoad())
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints[1:], ""))
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
-	b.penalize(old)
+	b.penalize(old, conn.ErrorPenaltyDuration)
 	require.Zero(t, b.connections().connByNodeID[1].pickLoad())
 }
 
@@ -1313,35 +1269,33 @@ func TestTransportPenaltyIgnored(t *testing.T) {
 			require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), activeSetEndpoints(1, 2), ""))
 			cc := b.connections().connByNodeID[1]
 			b.pessimizeOnError(t.Context(), cc, status.Error(tc.code, tc.message))
-			require.False(t, cc.banned.Load())
 			require.Zero(t, cc.pickLoad())
 		})
 	}
 }
 
-func TestResourceExhaustedAdvancesBannedFallback(t *testing.T) {
+func TestResourceExhaustedReplacesPenalizedConnection(t *testing.T) {
 	ctx := t.Context()
 	b := newTestBalancer(t, config.New(config.WithBalancer(
-		userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 1),
+		userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 2),
 	)))
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, activeSetEndpoints(1, 2), ""))
 	s := b.connections()
+	s.intN = func(int) int { return 0 }
 	first := s.Next()
-	b.ban(ctx, first, errors.New("down"))
+	b.penalize(first, conn.ErrorPenaltyDuration)
 	second := s.Next()
 	require.NotSame(t, first, second)
-	b.ban(ctx, second, errors.New("down"))
-	require.Same(t, second, s.Next())
 	b.pessimizeOnError(ctx, second, status.Error(codes.ResourceExhausted, "overloaded"))
 	require.Same(t, first, s.Next())
 }
 
 func TestPessimizationOnOverloaded(t *testing.T) {
 	for _, tt := range []struct {
-		name     string
-		status   Ydb.StatusIds_StatusCode
-		deadline bool
-		banned   bool
+		name      string
+		status    Ydb.StatusIds_StatusCode
+		deadline  bool
+		penalized bool
 	}{
 		{"success", Ydb.StatusIds_SUCCESS, false, false},
 		{"overloaded", Ydb.StatusIds_OVERLOADED, false, true},
@@ -1362,7 +1316,7 @@ func TestPessimizationOnOverloaded(t *testing.T) {
 				return nil
 			}))
 			for _, id := range []uint32{1, 2} {
-				ctx := BanOnSessionCreate(endpoint.WithNodeID(t.Context(), id))
+				ctx := PenalizeOnSessionCreate(endpoint.WithNodeID(t.Context(), id))
 				err := b.Invoke(ctx, "/test.Service/Method", nil, &Ydb_Discovery.WhoAmIResponse{})
 				switch {
 				case tt.deadline:
@@ -1373,15 +1327,16 @@ func TestPessimizationOnOverloaded(t *testing.T) {
 					require.True(t, xerrors.IsOperationError(err, tt.status))
 				}
 				cc := b.connections().connByNodeID[id]
-				require.Equal(t, tt.banned, cc.banned.Load())
+				require.Equal(t, tt.penalized, cc.pickLoad() > 0)
+
 				require.Zero(t, cc.InFlight.Load())
 				selected, err := b.nextConn(t.Context())
 				require.NoError(t, err)
-				if tt.banned && id == 1 {
+				if tt.penalized && id == 1 {
 					require.EqualValues(t, 2, selected.NodeID())
 				}
-				if tt.banned && id == 2 {
-					require.True(t, selected.banned.Load())
+				if tt.penalized && id == 2 {
+					require.EqualValues(t, 5, selected.pickLoad())
 				}
 			}
 		})
@@ -1405,23 +1360,24 @@ func TestAccessErrorIdentifiesSelectedEndpoint(t *testing.T) {
 	require.Same(t, denied, b.Invoke(conn.WithoutWrapping(ctx), "/test", nil, nil))
 }
 
-func TestBanCallbackSurvivesSuccessfulRPC(t *testing.T) {
+func TestPenaltyCallbackSurvivesSuccessfulRPC(t *testing.T) {
 	b := newRPCBalancer(t, grpc.WithUnaryInterceptor(func(
 		ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn,
 		_ grpc.UnaryInvoker, _ ...grpc.CallOption,
 	) error {
-		conn.Ban(ctx, errors.New("node shutdown hint"))
+		conn.Penalize(ctx, conn.ErrorPenaltyDuration)
 
 		return nil
 	}))
 	require.NoError(t, b.Invoke(endpoint.WithNodeID(t.Context(), 1), "/test", nil, nil))
-	require.True(t, b.connections().connByNodeID[1].banned.Load())
+	require.EqualValues(t, 5, b.connections().connByNodeID[1].penalty.Load().load)
+
 	selected, err := b.nextConn(t.Context())
 	require.NoError(t, err)
 	require.EqualValues(t, 2, selected.NodeID())
 }
 
-func TestStreamErrorsBanConnection(t *testing.T) {
+func TestStreamErrorsPenalizeConnection(t *testing.T) {
 	for _, method := range []string{"SendMsg", "RecvMsg"} {
 		t.Run(method, func(t *testing.T) {
 			overloaded := xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_OVERLOADED))
@@ -1431,7 +1387,7 @@ func TestStreamErrorsBanConnection(t *testing.T) {
 			) (grpc.ClientStream, error) {
 				return inner, nil
 			}))
-			ctx := BanOnOperationError(endpoint.WithNodeID(conn.WithoutWrapping(t.Context()), 1), Ydb.StatusIds_OVERLOADED)
+			ctx := PenalizeOnOperationError(endpoint.WithNodeID(conn.WithoutWrapping(t.Context()), 1), Ydb.StatusIds_OVERLOADED)
 			stream, err := b.NewStream(ctx, &grpc.StreamDesc{}, "/test")
 			require.NoError(t, err)
 			if method == "SendMsg" {
@@ -1443,7 +1399,8 @@ func TestStreamErrorsBanConnection(t *testing.T) {
 				err = stream.RecvMsg(nil)
 			}
 			require.ErrorIs(t, err, overloaded)
-			require.True(t, b.connections().connByNodeID[1].banned.Load())
+			require.EqualValues(t, 5, b.connections().connByNodeID[1].penalty.Load().load)
+
 			selected, err := b.nextConn(t.Context())
 			require.NoError(t, err)
 			require.EqualValues(t, 2, selected.NodeID())
@@ -1697,25 +1654,19 @@ func TestPinnedNodeIDDoesNotFallbackToAnotherConnection(t *testing.T) {
 	require.Nil(t, selected)
 }
 
-func TestBalancerHandlesBanAndUnban(t *testing.T) {
+func TestBalancerRetainsPenaltyAcrossDiscovery(t *testing.T) {
 	ctx := t.Context()
-	p := userBalancers.PreferLocationsWithFallback(userBalancers.RandomChoice(), "preferred")
-	cfg := config.New(config.WithBalancer(p))
-	b := newBalancer(cfg, conn.NewPool(ctx, cfg))
-	defer func() { require.NoError(t, b.pool.RemoveRef(ctx)) }()
+	cfg := config.New()
+	b := newTestBalancer(t, cfg)
 	endpoints := locationEndpoints("preferred", "fallback")
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
-	preferred, err := b.nextConn(ctx)
-	require.NoError(t, err)
-	require.EqualValues(t, 1, preferred.NodeID())
-	b.ban(ctx, preferred, errors.New("overloaded"))
+	preferred := b.connections().connByNodeID[1]
+	b.penalize(preferred, conn.ErrorPenaltyDuration)
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
+
 	selected, err := b.nextConn(ctx)
 	require.NoError(t, err)
 	require.EqualValues(t, 2, selected.NodeID())
-	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
-	selected, err = b.nextConn(ctx)
-	require.NoError(t, err)
-	require.EqualValues(t, 1, selected.NodeID())
 }
 
 func TestUserBalancerConfigurations(t *testing.T) {
@@ -1766,7 +1717,7 @@ func TestUserBalancerConfigurations(t *testing.T) {
 			allowed: []uint32{1},
 		},
 		{
-			name: "prefer nearest dc remains strict when preferred endpoint is banned",
+			name: "prefer nearest dc remains strict when preferred endpoint is penalized",
 			option: config.WithBalancer(userBalancers.PreferNearestDC(
 				userBalancers.RandomChoice(),
 			)),
@@ -1802,7 +1753,7 @@ func TestUserBalancerConfigurations(t *testing.T) {
 			allowed: []uint32{1, 3},
 		},
 		{
-			name: "prefer locations remains strict when preferred endpoint is banned",
+			name: "prefer locations remains strict when preferred endpoint is penalized",
 			option: config.WithBalancer(userBalancers.PreferLocations(
 				userBalancers.RandomChoice(), "a",
 			)),
@@ -1887,26 +1838,26 @@ func userConfiguredBalancer(option config.Option, connections []*balancerConn, s
 	return balancer
 }
 
-func userBalancerConn(t testing.TB, nodeID uint32, location string, banned bool) *balancerConn {
-	return testBalancerConn(t, endpoint.New(location, endpoint.WithLocation(location), endpoint.WithID(nodeID)), banned)
+func userBalancerConn(t testing.TB, nodeID uint32, location string, penalized bool) *balancerConn {
+	return testBalancerConn(t, endpoint.New(location, endpoint.WithLocation(location), endpoint.WithID(nodeID)), penalized)
 }
 
 func userBalancerConnWithPileState(
-	t testing.TB, nodeID uint32, pileState endpoint.PileState, banned bool,
+	t testing.TB, nodeID uint32, pileState endpoint.PileState, penalized bool,
 ) *balancerConn {
 	e := endpoint.New(fmt.Sprintf("node-%d", nodeID), endpoint.WithID(nodeID),
 		endpoint.WithMetadata(endpoint.Metadata{BridgePileState: pileState}),
 	)
 
-	return testBalancerConn(t, e, banned)
+	return testBalancerConn(t, e, penalized)
 }
 
 func BenchmarkNextConn(b *testing.B) {
 	tests := []struct {
-		name        string
-		nodeCount   int
-		bannedCount int
-		balancer    func() config.Option
+		name           string
+		nodeCount      int
+		penalizedCount int
+		balancer       func() config.Option
 	}{
 		{
 			name:      "RandomChoice",
@@ -1951,9 +1902,9 @@ func BenchmarkNextConn(b *testing.B) {
 			},
 		},
 		{
-			name:        "RandomChoiceHalfBanned",
-			nodeCount:   1000,
-			bannedCount: 500,
+			name:           "RandomChoiceHalfPenalized",
+			nodeCount:      1000,
+			penalizedCount: 500,
 			balancer: func() config.Option {
 				return config.WithBalancer(userBalancers.RandomChoice())
 			},
@@ -1962,12 +1913,12 @@ func BenchmarkNextConn(b *testing.B) {
 
 	for _, test := range tests {
 		b.Run(test.name+"/"+strconv.Itoa(test.nodeCount), func(b *testing.B) {
-			benchmarkNextConn(b, test.nodeCount, test.bannedCount, test.balancer())
+			benchmarkNextConn(b, test.nodeCount, test.penalizedCount, test.balancer())
 		})
 	}
 }
 
-func benchmarkNextConn(b *testing.B, nodeCount, bannedCount int, balancerOption config.Option) {
+func benchmarkNextConn(b *testing.B, nodeCount, penalizedCount int, balancerOption config.Option) {
 	nodeIDs := make([]uint32, nodeCount)
 	for i := range nodeIDs {
 		nodeIDs[i] = uint32(i + 1)
@@ -1994,11 +1945,9 @@ func benchmarkNextConn(b *testing.B, nodeCount, bannedCount int, balancerOption 
 		}
 	})
 	connections := balancer.connections().All()
-	for i := range min(bannedCount, len(connections)) {
-		connections[i].banned.Store(true)
+	for i := range min(penalizedCount, len(connections)) {
+		balancer.penalize(connections[i], conn.ErrorPenaltyDuration)
 	}
-	current := balancer.connections()
-	balancer.refreshActiveSet(current)
 	for range nodeCount {
 		if _, err = balancer.nextConn(ctx); err != nil {
 			b.Fatal(err)

@@ -20,7 +20,6 @@ func driver(config Config) (t trace.Driver) {
 	balancersDiscoveries := config.WithSystem("balancer").CounterVec("discoveries", statusLabel, causeLabel)
 	balancerUpdates := config.WithSystem("balancer").CounterVec("updates", causeLabel)
 	conns := config.GaugeVec("conns", endpointLabel, nodeIDLabel, "state")
-	banned := config.WithSystem("conn").CounterVec("banned", endpointLabel, nodeIDLabel, causeLabel)
 	requestStatuses := config.WithSystem("conn").CounterVec("request_statuses", statusLabel, endpointLabel, nodeIDLabel)
 	requestMethods := config.WithSystem("conn").CounterVec("request_methods", methodLabel, endpointLabel, nodeIDLabel)
 	tli := config.CounterVec("transaction_locks_invalidated")
@@ -95,19 +94,6 @@ func driver(config Config) (t trace.Driver) {
 				nodeIDLabel:   strconv.FormatUint(uint64(nodeID), 10),
 			}).Inc()
 		}
-	}
-	t.OnConnBan = func(info trace.DriverConnBanStartInfo) func(trace.DriverConnBanDoneInfo) {
-		if config.Details()&trace.DriverConnEvents == 0 {
-			return nil
-		}
-
-		banned.With(map[string]string{
-			endpointLabel: safeEndpointAddress(info.Endpoint),
-			nodeIDLabel:   idToString(safeEndpointNodeID(info.Endpoint)),
-			causeLabel:    errorBrief(info.Cause),
-		}).Inc()
-
-		return nil
 	}
 	t.OnBalancerClusterDiscoveryAttempt = func(info trace.DriverBalancerClusterDiscoveryAttemptStartInfo) func(
 		trace.DriverBalancerClusterDiscoveryAttemptDoneInfo,

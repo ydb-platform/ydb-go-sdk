@@ -2,8 +2,8 @@ package conn
 
 import (
 	"context"
-	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -36,23 +36,10 @@ func TestUseWrapping(t *testing.T) {
 	})
 }
 
-func TestBan(t *testing.T) {
-	t.Run("WithBanCallback", func(t *testing.T) {
-		var (
-			errCause = errors.New("test cause")
-			called   bool
-		)
-		ctx := WithBanCallback(t.Context(), func(cause error) {
-			called = true
-			require.ErrorIs(t, cause, errCause)
-		})
-		Ban(ctx, errCause)
-		require.True(t, called)
-	})
-
-	t.Run("WithoutCallback", func(t *testing.T) {
-		require.NotPanics(t, func() {
-			Ban(t.Context(), errors.New("test cause"))
-		})
-	})
+func TestPenalize(t *testing.T) {
+	var got time.Duration
+	ctx := WithPenaltyCallback(t.Context(), func(duration time.Duration) { got = duration })
+	Penalize(ctx, time.Second)
+	require.Equal(t, time.Second, got)
+	Penalize(t.Context(), time.Second)
 }

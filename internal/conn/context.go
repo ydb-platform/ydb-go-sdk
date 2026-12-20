@@ -1,11 +1,13 @@
 package conn
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 type (
 	ctxNoWrappingKey struct{}
-	ctxBan           struct{}
-	onBan            func(cause error)
+	ctxPenalty       struct{}
 )
 
 func WithoutWrapping(ctx context.Context) context.Context {
@@ -18,16 +20,16 @@ func UseWrapping(ctx context.Context) bool {
 	return !ok || !b
 }
 
-func WithBanCallback(ctx context.Context, callback func(cause error)) context.Context {
+func WithPenaltyCallback(ctx context.Context, callback func(time.Duration)) context.Context {
 	if callback == nil {
 		return ctx
 	}
 
-	return context.WithValue(ctx, ctxBan{}, onBan(callback))
+	return context.WithValue(ctx, ctxPenalty{}, callback)
 }
 
-func Ban(ctx context.Context, cause error) {
-	if onBan, ok := ctx.Value(ctxBan{}).(onBan); ok {
-		onBan(cause)
+func Penalize(ctx context.Context, duration time.Duration) {
+	if penalize, ok := ctx.Value(ctxPenalty{}).(func(time.Duration)); ok {
+		penalize(duration)
 	}
 }

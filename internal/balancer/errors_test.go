@@ -33,7 +33,7 @@ func TestIsBadConn(t *testing.T) {
 		},
 		{
 			err:     xerrors.Transport(grpcStatus.Error(grpcCodes.ResourceExhausted, "")),
-			badConn: false,
+			badConn: true,
 		},
 		{
 			err:     xerrors.Transport(grpcStatus.Error(grpcCodes.Unavailable, "")),
@@ -115,10 +115,10 @@ func TestIsBadConn(t *testing.T) {
 	}
 }
 
-func TestBanOnOperationError(t *testing.T) {
+func TestPenalizeOnOperationError(t *testing.T) {
 	ctx := xtest.Context(t)
-	// Ban on operation error ABORTED only
-	ctx = BanOnOperationError(ctx, Ydb.StatusIds_ABORTED)
+	// Penalize on operation error ABORTED only
+	ctx = PenalizeOnOperationError(ctx, Ydb.StatusIds_ABORTED)
 	require.False(t, IsBadConn(ctx, nil))
 	require.False(t, IsBadConn(ctx, errors.New("test")))
 	require.False(t, IsBadConn(ctx, xerrors.WithStackTrace(
@@ -129,7 +129,7 @@ func TestBanOnOperationError(t *testing.T) {
 	))
 
 	// Add OVERLOADED to operation error codes
-	ctx = BanOnOperationError(ctx, Ydb.StatusIds_OVERLOADED)
+	ctx = PenalizeOnOperationError(ctx, Ydb.StatusIds_OVERLOADED)
 	require.False(t, IsBadConn(ctx, nil))
 	require.False(t, IsBadConn(ctx, errors.New("test")))
 	require.True(t, IsBadConn(ctx, xerrors.WithStackTrace(
@@ -140,20 +140,20 @@ func TestBanOnOperationError(t *testing.T) {
 	))
 }
 
-func TestBanOnContextDeadlineExceeded(t *testing.T) {
+func TestPenalizeOnContextDeadlineExceeded(t *testing.T) {
 	ctx := xtest.Context(t)
 
 	require.False(t, IsBadConn(ctx, context.DeadlineExceeded))
 	require.False(t, IsBadConn(ctx, xerrors.WithStackTrace(context.DeadlineExceeded)))
 
-	ctx = BanOnContextDeadlineExceeded(ctx)
+	ctx = PenalizeOnContextDeadlineExceeded(ctx)
 	require.False(t, IsBadConn(ctx, context.Canceled))
 	require.True(t, IsBadConn(ctx, context.DeadlineExceeded))
 	require.True(t, IsBadConn(ctx, xerrors.WithStackTrace(context.DeadlineExceeded)))
 }
 
-func TestBanOnSessionCreate(t *testing.T) {
-	ctx := BanOnSessionCreate(xtest.Context(t))
+func TestPenalizeOnSessionCreate(t *testing.T) {
+	ctx := PenalizeOnSessionCreate(xtest.Context(t))
 
 	require.True(t, IsBadConn(ctx, xerrors.WithStackTrace(
 		xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_OVERLOADED))),

@@ -8,6 +8,7 @@ import (
 	userBalancers "github.com/ydb-platform/ydb-go-sdk/v3/balancers"
 	"github.com/ydb-platform/ydb-go-sdk/v3/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer/policy"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 )
 
@@ -36,12 +37,8 @@ func TestSelectActiveEndpointsUnlimited(t *testing.T) {
 	require.Same(t, all[2], active[1])
 	require.Same(t, all[0], current.Next())
 
-	require.True(t, b.markBanned(all[0]))
+	b.penalize(all[0], conn.ErrorPenaltyDuration)
 	require.Same(t, all[2], current.Next())
-	require.Same(t, &active[0], &current.snapshot.Load().active[0])
-
-	b.clearBans(ctx)
-	require.Same(t, all[0], current.Next())
 	require.Same(t, &active[0], &current.snapshot.Load().active[0])
 
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{fallback, excluded}, "local"))
@@ -104,7 +101,7 @@ func TestSelectActiveEndpointsUsesBestDuplicatePriority(t *testing.T) {
 	require.Equal(t, endpoints[:2], selected)
 }
 
-func TestSelectActiveEndpointsReplacesBannedConnections(t *testing.T) {
+func TestSelectActiveEndpointsReplacesPenalizedConnections(t *testing.T) {
 	endpoints := activeSetEndpoints(1, 2, 3, 4)
 	priorities := activeSetPriorities(endpoints)
 	previous := []*balancerConn{
@@ -120,7 +117,7 @@ func TestSelectActiveEndpointsReplacesBannedConnections(t *testing.T) {
 	require.Equal(t, []endpoint.Endpoint{endpoints[1], endpoints[2]}, selected)
 }
 
-func TestSelectActiveEndpointsUsesPriorityBeforePreviousBans(t *testing.T) {
+func TestSelectActiveEndpointsUsesPenaltiesBeforePriority(t *testing.T) {
 	endpoints := activeSetEndpoints(1, 2, 3)
 	priorities := []policy.EndpointPriority{
 		{Key: endpoints[0].Key()},
@@ -138,7 +135,7 @@ func TestSelectActiveEndpointsUsesPriorityBeforePreviousBans(t *testing.T) {
 		endpoints, priorities, 3, noShuffle,
 	)
 
-	require.Equal(t, []endpoint.Endpoint{endpoints[1], endpoints[0], endpoints[2]}, selected)
+	require.Equal(t, []endpoint.Endpoint{endpoints[1], endpoints[2], endpoints[0]}, selected)
 }
 
 func TestSelectActiveEndpointsExcludesIneligibleEndpoints(t *testing.T) {
@@ -216,6 +213,9 @@ func selectActiveEndpoints(
 	connections := make([]*balancerConn, 0, len(endpoints))
 	for i, e := range endpoints {
 		cc := testBalancerConn(t, e, false)
+		if old := previous.byKey(e.Key()); old != nil {
+			cc.penalty = old.penalty
+		}
 		cc.priority = priorities[i]
 		connections = append(connections, cc)
 	}
