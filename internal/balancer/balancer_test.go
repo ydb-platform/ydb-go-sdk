@@ -281,6 +281,7 @@ func TestBannedFallbackSharesLoadAndReplacesOnlyFailedNode(t *testing.T) {
 		b.ban(ctx, cc, errors.New("unavailable"))
 	}
 
+	require.Equal(t, s.snapshot.Load().active, s.snapshot.Load().rpcCandidates)
 	require.Len(t, s.snapshot.Load().rpcCandidates, 2)
 	first, err := b.acquireConn(ctx)
 	require.NoError(t, err)
@@ -335,9 +336,11 @@ func TestRPCReachesRecoveredNodeWithOpenStream(t *testing.T) {
 			_, err = stream.Recv()
 			require.NoError(t, err)
 
-			draws := &electorDrawsRand{t: t, draws: []int{i, 1 - i}, limits: []int{2, 2}}
-			b.connections().intN = draws.Int
-			for range 2 {
+			want := []string{endpoints[0].Address(), endpoints[1].Address()}
+			if name == "evicted" {
+				want = append(want, endpoints[1].Address())
+			}
+			for range want {
 				_, err = client.Check(ctx, req)
 				require.True(t, xerrors.IsTransportError(err, codes.Unavailable))
 			}
@@ -351,11 +354,9 @@ func TestRPCReachesRecoveredNodeWithOpenStream(t *testing.T) {
 			require.True(t, xerrors.IsTransportError(err, codes.Unavailable))
 			_, err = client.Check(ctx, req)
 			require.NoError(t, err)
-			require.Equal(t, 1, draws.calls)
-			require.Equal(t, []string{
-				endpoints[0].Address(), endpoints[1].Address(),
+			require.Equal(t, append(want,
 				endpoints[i].Address(), endpoints[i].Address(), endpoints[i].Address(), recovered.Address(),
-			}, targets)
+			), targets)
 		})
 	}
 }

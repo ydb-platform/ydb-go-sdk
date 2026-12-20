@@ -45,16 +45,17 @@ func (b *Balancer) discoveryRanks(previous *connectionsState) map[endpoint.Key]a
 
 func (b *Balancer) refreshActiveSet(current *connectionsState) {
 	active := current.snapshot.Load().active
+	var spares []*balancerConn
 	if b.policy.MaxConnections() > 0 {
-		active = b.selectActive(current, b.activeRanks(current))
+		active, spares = b.selectActive(current, b.activeRanks(current))
 	}
-	current.Refresh(active)
+	current.Refresh(active, spares)
 }
 
 func (b *Balancer) selectActive(
 	current *connectionsState,
 	ranks map[endpoint.Key]activeSelectionRank,
-) []*balancerConn {
+) (active, spares []*balancerConn) {
 	limit := b.policy.MaxConnections()
 	candidates := current.discovered
 	if limit > 0 || slices.ContainsFunc(candidates, current.excluded) {
@@ -62,7 +63,7 @@ func (b *Balancer) selectActive(
 		candidates = slices.DeleteFunc(slices.Clone(candidates), current.excluded)
 	}
 	if limit <= 0 {
-		return candidates
+		return candidates, nil
 	}
 	b.shuffle(len(candidates), func(i, j int) {
 		candidates[i], candidates[j] = candidates[j], candidates[i]
@@ -76,7 +77,7 @@ func (b *Balancer) selectActive(
 
 			return -1
 		}
-		// Keep the last active nodes so they stay preferred when bans are cleared.
+		// Keep the last active nodes as a fallback when all candidates are banned.
 		if !aBanned && a.priority.Priority != b.priority.Priority {
 			return cmp.Compare(a.priority.Priority, b.priority.Priority)
 		}
@@ -84,5 +85,7 @@ func (b *Balancer) selectActive(
 		return cmp.Compare(ranks[a.priority.Key], ranks[b.priority.Key])
 	})
 
-	return candidates[:min(limit, len(candidates))]
+	limit = min(limit, len(candidates))
+
+	return candidates[:limit], candidates[limit:]
 }

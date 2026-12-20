@@ -30,8 +30,8 @@ func SingleConn() policy.Policy {
 // updates: healthy active endpoints are retained when possible. If an active
 // endpoint is banned, the balancer tries to replace it from the last discovery response.
 // If all eligible endpoints are banned, ordinary RPCs can try any of them.
-// When this includes evicted endpoints, the balancer distributes RPCs across
-// up to maxConnections endpoints and replaces a candidate on errors that would ban it.
+// The balancer starts with the last active set and replaces a candidate
+// with a spare, if available, on another error that would ban it.
 //
 // [WithNodeID] can select an endpoint outside the active set. The driver
 // creates a gRPC channel on first use and retains it while discovery lists

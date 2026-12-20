@@ -135,8 +135,9 @@ func (s *connectionsState) advanceFallback(failed *balancerConn) {
 	s.snapshot.Store(&next)
 }
 
-// Refresh publishes the best unbanned priority group.
-func (s *connectionsState) Refresh(active []*balancerConn) {
+// Refresh publishes the best unbanned priority group, or the banned group
+// when all candidates are banned.
+func (s *connectionsState) Refresh(active, spares []*balancerConn) {
 	snapshot := &electionSnapshot{
 		active:        active,
 		rpcCandidates: make([]*balancerConn, 0, len(active)),
@@ -157,18 +158,8 @@ func (s *connectionsState) Refresh(active []*balancerConn) {
 		}
 	}
 	if len(snapshot.rpcCandidates) == 0 {
-		// An endpoint evicted from the active set may recover before discovery.
-		for _, cc := range s.discovered {
-			if !s.excluded(cc) {
-				snapshot.rpcCandidates = append(snapshot.rpcCandidates, cc)
-			}
-		}
-		if len(snapshot.rpcCandidates) > len(active) {
-			start := s.intN(len(snapshot.rpcCandidates))
-			candidates := slices.Concat(snapshot.rpcCandidates[start:], snapshot.rpcCandidates[:start])
-			snapshot.rpcCandidates = candidates[:len(active)]
-			snapshot.spares = candidates[len(active):]
-		}
+		snapshot.rpcCandidates = active
+		snapshot.spares = spares
 	}
 	s.snapshot.Store(snapshot)
 }
