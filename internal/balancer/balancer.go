@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/ydb-platform/ydb-go-genproto/Ydb_Discovery_V1"
 	"google.golang.org/grpc"
@@ -480,7 +481,7 @@ func (b *Balancer) NewStream(
 		}
 		stream = &streamWrapper{
 			ClientStream: inner,
-			onErr:        func(err error) { b.banOnError(ctx, cc, err) },
+			onErr:        func(err error) { b.pessimizeOnError(ctx, cc, err) },
 		}
 
 		return nil
@@ -491,9 +492,22 @@ func (b *Balancer) NewStream(
 	return stream, nil
 }
 
-func (b *Balancer) banOnError(ctx context.Context, cc *balancerConn, err error) {
-	if err != nil && !xerrors.Is(err, io.EOF) &&
-		IsBadConn(ctx, err, b.driverConfig.ExcludeGRPCCodesForPessimization()...) {
+func (b *Balancer) pessimizeOnError(ctx context.Context, cc *balancerConn, err error) {
+	if err == nil || xerrors.Is(err, io.EOF) || b.policy.SingleConnection() {
+		return
+	}
+	excluded := b.driverConfig.ExcludeGRPCCodesForPessimization()
+	if transport := xerrors.TransportError(err); transport != nil {
+		code := codes.Code(transport.Code())
+		if code == codes.Unavailable || code == codes.ResourceExhausted {
+			if !slices.Contains(excluded, code) && transport.Type() != xerrors.TypeNonRetryable {
+				b.penalize(cc)
+			}
+
+			return
+		}
+	}
+	if IsBadConn(ctx, err, excluded...) {
 		b.ban(ctx, cc, err)
 	}
 }
@@ -505,7 +519,7 @@ func (b *Balancer) wrapCall(ctx context.Context, f func(ctx context.Context, cc 
 	}
 
 	err = f(conn.WithBanCallback(ctx, func(cause error) { b.ban(ctx, cc, cause) }), cc)
-	b.banOnError(ctx, cc, err)
+	b.pessimizeOnError(ctx, cc, err)
 	if err == nil || !conn.UseWrapping(ctx) {
 		return err
 	}
@@ -572,6 +586,24 @@ func (b *Balancer) selectConnection(ctx context.Context) (*balancerConn, error) 
 	}
 
 	return c, nil
+}
+
+func (b *Balancer) penalize(connection *balancerConn) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	current := b.connections()
+	candidate := current.byKey(connection.Endpoint().Key())
+	if candidate == nil || candidate.first != connection.first {
+		return
+	}
+	candidate.addPenalty(time.Now())
+	if candidate.banned.Load() {
+		current.advanceFallback(connection)
+	} else if limit := b.policy.MaxConnections(); limit > 0 && limit < len(current.discovered) &&
+		slices.Contains(current.snapshot.Load().active, candidate) {
+		b.refreshActiveSet(current)
+	}
 }
 
 func (b *Balancer) ban(ctx context.Context, connection *balancerConn, cause error) {

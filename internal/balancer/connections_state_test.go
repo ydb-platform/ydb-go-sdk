@@ -232,7 +232,7 @@ func TestBalancersShareConnectionLoadAndKeepBansLocal(t *testing.T) {
 	endpoints := []endpoint.Endpoint{busy, idle}
 	require.NoError(t, first.applyDiscoveredEndpoints(ctx, endpoints, ""))
 	require.NoError(t, second.applyDiscoveredEndpoints(ctx, endpoints, ""))
-	second.connections().intN = func(int) int { return 0 }
+	second.connections().intN = drawBothCandidates()
 	other := second.connections().connByNodeID[busy.NodeID()]
 	selected, err := second.nextConn(ctx)
 	require.NoError(t, err)
@@ -331,7 +331,7 @@ func TestConnectionsStatePessimizeAndLastResort(t *testing.T) {
 	second := electorConnection(t, "second", 2, false)
 	s := makeConnectionsState([]*balancerConn{first, second})
 
-	s.intN = func(int) int { return 0 }
+	s.intN = drawBothCandidates()
 
 	first.banned.Store(true)
 	s.Refresh(s.snapshot.Load().active, nil)
@@ -412,10 +412,11 @@ func TestConnectionsStateChoosesLessBusyConnection(t *testing.T) {
 		loads  [3]int64
 		want   int
 	}{
-		{"second wins", 0, 0, [3]int64{10, 2, 5}, 1},
+		{"second wins with lower load", 0, 1, [3]int64{10, 2, 5}, 1},
 		{"first wins", 1, 0, [3]int64{10, 2, 5}, 1},
-		{"skip first index", 0, 1, [3]int64{10, 20, 1}, 2},
+		{"third wins with lower load", 0, 2, [3]int64{10, 20, 1}, 2},
 		{"last first index", 2, 1, [3]int64{10, 1, 5}, 1},
+		{"same candidate twice", 1, 1, [3]int64{0, 20, 5}, 1},
 		{"tie keeps first zero", 0, 0, [3]int64{5, 5, 5}, 0},
 		{"tie keeps first middle", 1, 0, [3]int64{5, 5, 5}, 1},
 		{"tie keeps first last", 2, 0, [3]int64{5, 5, 5}, 2},
@@ -428,7 +429,7 @@ func TestConnectionsStateChoosesLessBusyConnection(t *testing.T) {
 				c.InFlight.Store(test.loads[i])
 				connections[i] = c
 			}
-			rand := &electorDrawsRand{t: t, draws: []int{test.first, test.second}, limits: []int{3, 2}}
+			rand := &electorDrawsRand{t: t, draws: []int{test.first, test.second}, limits: []int{3, 3}}
 			s := makeConnectionsState(connections)
 			s.intN = rand.Int
 			selected := s.Next()
@@ -443,6 +444,7 @@ func TestConnectionsStateReadsCurrentLoadWithoutRefresh(t *testing.T) {
 	second := electorConnection(t, "second", 2, false)
 	first.InFlight.Store(10)
 	s := makeConnectionsState([]*balancerConn{first, second})
+	s.intN = drawBothCandidates()
 	selected := s.Next()
 	require.Same(t, second, selected)
 	first.InFlight.Store(0)
@@ -451,7 +453,7 @@ func TestConnectionsStateReadsCurrentLoadWithoutRefresh(t *testing.T) {
 	require.Same(t, first, selected)
 }
 
-func TestConnectionsStateConcurrentSelectionsAvoidBusyConnection(t *testing.T) {
+func TestConnectionsStateConcurrentSelectionsTrackLoad(t *testing.T) {
 	const workers = 16
 	connections := []*balancerConn{
 		electorConnection(t, "first", 1, false),
@@ -490,11 +492,16 @@ func TestConnectionsStateConcurrentSelectionsAvoidBusyConnection(t *testing.T) {
 			close(release)
 			wg.Wait()
 
+			var busyCount int64
 			for _, result := range selected {
-				require.Same(t, connections[idle], result)
+				if result == connections[busy] {
+					busyCount++
+				} else {
+					require.Same(t, connections[idle], result)
+				}
 			}
-			require.EqualValues(t, 2*workers, heldBusy)
-			require.EqualValues(t, workers, heldIdle)
+			require.EqualValues(t, 2*workers+busyCount, heldBusy)
+			require.EqualValues(t, workers-busyCount, heldIdle)
 			require.EqualValues(t, 2*workers, connections[busy].InFlight.Load())
 			require.Zero(t, connections[idle].InFlight.Load())
 		})
@@ -623,6 +630,17 @@ func connectionPriorities(connections []*balancerConn) []policy.EndpointPriority
 	}
 
 	return priorities
+}
+
+func drawBothCandidates() func(int) int {
+	next := 0
+
+	return func(int) int {
+		i := next
+		next = 1 - next
+
+		return i
+	}
 }
 
 type electorDrawsRand struct {

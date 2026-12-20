@@ -257,6 +257,7 @@ func TestDiscoveryPollDeadlineKeepsSnapshot(t *testing.T) {
 	second := connections.connByNodeID[2]
 	require.NotNil(t, first)
 	require.NotNil(t, second)
+	connections.intN = drawBothCandidates()
 	first.InFlight.Store(3)
 	second.InFlight.Store(4)
 	previousState := first.State()

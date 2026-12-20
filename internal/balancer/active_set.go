@@ -3,6 +3,7 @@ package balancer
 import (
 	"cmp"
 	"slices"
+	"time"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 )
@@ -68,6 +69,7 @@ func (b *Balancer) selectActive(
 	b.shuffle(len(candidates), func(i, j int) {
 		candidates[i], candidates[j] = candidates[j], candidates[i]
 	})
+	now := time.Now()
 	slices.SortStableFunc(candidates, func(a, b *balancerConn) int {
 		aBanned, bBanned := a.banned.Load(), b.banned.Load()
 		if aBanned != bBanned {
@@ -78,8 +80,13 @@ func (b *Balancer) selectActive(
 			return -1
 		}
 		// Keep the last active nodes as a fallback when all candidates are banned.
-		if !aBanned && a.priority.Priority != b.priority.Priority {
-			return cmp.Compare(a.priority.Priority, b.priority.Priority)
+		if !aBanned {
+			if a.priority.Priority != b.priority.Priority {
+				return cmp.Compare(a.priority.Priority, b.priority.Priority)
+			}
+			if order := a.penalty.Load().at(now).until.Compare(b.penalty.Load().at(now).until); order != 0 {
+				return order
+			}
 		}
 
 		return cmp.Compare(ranks[a.priority.Key], ranks[b.priority.Key])

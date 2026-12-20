@@ -337,8 +337,8 @@ func TestRPCReachesRecoveredNodeWithOpenStream(t *testing.T) {
 			require.NoError(t, err)
 
 			want := []string{endpoints[0].Address(), endpoints[1].Address()}
-			if name == "evicted" {
-				want = append(want, endpoints[1].Address())
+			if name == "active" {
+				want = append(want, endpoints[0].Address())
 			}
 			for range want {
 				_, err = client.Check(ctx, req)
@@ -1240,6 +1240,100 @@ func newRPCBalancer(t *testing.T, opts ...grpc.DialOption) *Balancer {
 	}, ""))
 
 	return b
+}
+
+func TestTransportPenalty(t *testing.T) {
+	for _, code := range []codes.Code{codes.Unavailable, codes.ResourceExhausted} {
+		t.Run(code.String(), func(t *testing.T) {
+			ctx := t.Context()
+			failure := status.Error(code, "failed")
+			b := newRPCBalancer(t, grpc.WithUnaryInterceptor(func(
+				context.Context, string, any, any, *grpc.ClientConn, grpc.UnaryInvoker, ...grpc.CallOption,
+			) error {
+				return failure
+			}))
+			s := b.connections()
+			s.intN = drawBothCandidates()
+			first, second := s.connByNodeID[1], s.connByNodeID[2]
+			second.InFlight.Store(1)
+			require.Same(t, first, s.Next())
+			pin := endpoint.WithNodeID(ctx, 1, endpoint.WithFallback(false))
+			for _, want := range []int64{5, 10, 15, 20, 25, 25} {
+				start := time.Now()
+				err := b.Invoke(pin, "/test", nil, nil)
+				require.True(t, xerrors.IsTransportError(err, code))
+				require.False(t, first.banned.Load())
+				require.Equal(t, want, first.pickLoad())
+				require.False(t, first.penalty.Load().until.Before(start.Add(5*time.Second)))
+				require.Same(t, second, s.Next())
+			}
+		})
+	}
+}
+
+func TestTransportPenaltyExpires(t *testing.T) {
+	ctx := t.Context()
+	b := newTestBalancer(t, config.New())
+	endpoints := activeSetEndpoints(1, 2)
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
+	old := b.connections().connByNodeID[1]
+	b.penalize(old)
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
+	current := b.connections().connByNodeID[1]
+	require.EqualValues(t, 5, current.pickLoad())
+	until := current.penalty.Load().until
+	require.EqualValues(t, 5, current.penalty.Load().at(until.Add(-time.Nanosecond)).load)
+	require.Zero(t, current.penalty.Load().at(until).load)
+	current.penalty.Store(&errorPenalty{load: 25, until: time.Now().Add(-time.Second)})
+	require.Zero(t, current.pickLoad())
+	b.penalize(old)
+	require.EqualValues(t, 5, current.pickLoad())
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints[1:], ""))
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
+	b.penalize(old)
+	require.Zero(t, b.connections().connByNodeID[1].pickLoad())
+}
+
+func TestTransportPenaltyIgnored(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		code    codes.Code
+		cfg     *config.Config
+		message string
+	}{
+		{
+			"excluded", codes.ResourceExhausted,
+			config.New(config.ExcludeGRPCCodesForPessimization(codes.ResourceExhausted)), "busy",
+		},
+		{"unavailable", codes.Unavailable, config.New(config.ExcludeGRPCCodesForPessimization(codes.Unavailable)), "down"},
+		{"message size", codes.ResourceExhausted, config.New(), "grpc: received message larger than max (100 vs. 50)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newTestBalancer(t, tc.cfg)
+			require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), activeSetEndpoints(1, 2), ""))
+			cc := b.connections().connByNodeID[1]
+			b.pessimizeOnError(t.Context(), cc, status.Error(tc.code, tc.message))
+			require.False(t, cc.banned.Load())
+			require.Zero(t, cc.pickLoad())
+		})
+	}
+}
+
+func TestResourceExhaustedAdvancesBannedFallback(t *testing.T) {
+	ctx := t.Context()
+	b := newTestBalancer(t, config.New(config.WithBalancer(
+		userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 1),
+	)))
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, activeSetEndpoints(1, 2), ""))
+	s := b.connections()
+	first := s.Next()
+	b.ban(ctx, first, errors.New("down"))
+	second := s.Next()
+	require.NotSame(t, first, second)
+	b.ban(ctx, second, errors.New("down"))
+	require.Same(t, second, s.Next())
+	b.pessimizeOnError(ctx, second, status.Error(codes.ResourceExhausted, "overloaded"))
+	require.Same(t, first, s.Next())
 }
 
 func TestPessimizationOnOverloaded(t *testing.T) {

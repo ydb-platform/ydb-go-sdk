@@ -5,6 +5,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer/policy"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
@@ -16,18 +17,49 @@ type balancerConn struct {
 
 	priority policy.EndpointPriority
 	banned   atomic.Bool
+	penalty  atomic.Pointer[errorPenalty]
 	// The first wrapper identifies uninterrupted membership in this balancer.
 	// Another driver can keep the channel alive after this balancer drops the node.
 	first *conn.Conn
 }
 
-func newBalancerConn(cc *conn.Conn, priority policy.EndpointPriority, previous *balancerConn) *balancerConn {
-	first := cc
-	if previous != nil {
-		first = previous.first
+type errorPenalty struct {
+	load  int64
+	until time.Time
+}
+
+func (p *errorPenalty) at(now time.Time) errorPenalty {
+	if p != nil && now.Before(p.until) {
+		return *p
 	}
 
-	return &balancerConn{Conn: cc, priority: priority, first: first}
+	return errorPenalty{}
+}
+
+func (c *balancerConn) addPenalty(now time.Time) {
+	c.penalty.Store(&errorPenalty{
+		load:  min(c.penalty.Load().at(now).load+5, 25),
+		until: now.Add(5 * time.Second),
+	})
+}
+
+func (c *balancerConn) pickLoad() int64 {
+	load := c.InFlight.Load()
+	if p := c.penalty.Load(); p != nil {
+		load += p.at(time.Now()).load
+	}
+
+	return load
+}
+
+func newBalancerConn(cc *conn.Conn, priority policy.EndpointPriority, previous *balancerConn) *balancerConn {
+	c := &balancerConn{Conn: cc, priority: priority, first: cc}
+	if previous != nil {
+		c.first = previous.first
+		c.penalty.Store(previous.penalty.Load())
+	}
+
+	return c
 }
 
 type connectionsState struct {
@@ -101,21 +133,13 @@ func (s *connectionsState) Next() *balancerConn {
 	if connectionCount == 1 {
 		return snapshot.rpcCandidates[0]
 	}
-	if len(snapshot.spares) > 0 {
-		// A live stream can make a recovered node lose every load comparison.
-		return snapshot.rpcCandidates[s.intN(connectionCount)]
-	}
-	first := s.intN(connectionCount)
-	second := s.intN(connectionCount - 1)
-	if second >= first {
-		second++
-	}
-	connection := snapshot.rpcCandidates[first]
-	if other := snapshot.rpcCandidates[second]; other.InFlight.Load() < connection.InFlight.Load() {
-		connection = other
+	first := snapshot.rpcCandidates[s.intN(connectionCount)]
+	second := snapshot.rpcCandidates[s.intN(connectionCount)]
+	if second.pickLoad() < first.pickLoad() {
+		return second
 	}
 
-	return connection
+	return first
 }
 
 func (s *connectionsState) advanceFallback(failed *balancerConn) {
