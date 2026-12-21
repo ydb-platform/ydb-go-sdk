@@ -172,11 +172,11 @@ func TestReplacePenalizedNodeWithinSameTier(t *testing.T) {
 		for _, id := range []int{0, 1, 3} {
 			b.penalize(nodes[id], kind)
 		}
+		require.ElementsMatch(t, []uint32{1, 4}, activeNodeIDs(b))
+		b.penalize(nodes[3], kind)
 		require.ElementsMatch(t, []uint32{1, 2}, activeNodeIDs(b))
-		b.penalize(nodes[1], kind)
-		require.ElementsMatch(t, []uint32{1, 4}, activeNodeIDs(b))
-		b.penalize(nodes[1], shutdownPenalty)
-		require.ElementsMatch(t, []uint32{1, 4}, activeNodeIDs(b))
+		b.penalize(nodes[3], shutdownPenalty)
+		require.ElementsMatch(t, []uint32{1, 2}, activeNodeIDs(b))
 	}
 }
 
@@ -327,7 +327,12 @@ func TestRPCRecoversWithOpenStreamAndConnectionLimit(t *testing.T) {
 			}
 
 			recovered = endpoints[test.streamNode].Address()
-			requireRPCRecovery(t, rpc, isFailure)
+			if test.streamNode == 0 {
+				require.True(t, isFailure(rpc()))
+				require.Equal(t, endpoints[1].Address(), target)
+			}
+			require.NoError(t, rpc())
+			require.Equal(t, recovered, target)
 			require.NoError(t, rpc())
 
 			recovered = endpoints[1-test.streamNode].Address()

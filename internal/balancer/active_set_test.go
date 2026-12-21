@@ -39,7 +39,7 @@ func TestSelectActiveEndpointsUnlimited(t *testing.T) {
 	b.penalize(all[0], failurePenalty)
 	require.Same(t, all[2], b.connections().Next())
 	require.Same(t, all[0], current.Next(), "the previous snapshot is immutable")
-	b.refresh(b.connections(), all[0].penalty.Load().until, nil)
+	b.refresh(b.connections(), all[0].penalty.Load().until, 0)
 	require.Same(t, all[0], b.connections().Next())
 
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{fallback, excluded}, "local"))

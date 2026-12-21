@@ -22,7 +22,7 @@ func (b *Balancer) orderEndpoints(s *connectionsState) {
 	})
 }
 
-func (b *Balancer) selectActive(s *connectionsState, now time.Time, failed *balancerConn) {
+func (b *Balancer) selectActive(s *connectionsState, now time.Time, start int) {
 	limit := b.policy.MaxConnections()
 	if limit <= 0 || limit > len(s.eligible) {
 		limit = len(s.eligible)
@@ -55,10 +55,6 @@ func (b *Balancer) selectActive(s *connectionsState, now time.Time, failed *bala
 		return
 	}
 
-	start := 0
-	if failed != nil {
-		start = slices.Index(s.eligible, failed) + 1
-	}
 	s.active = make([]*balancerConn, 0, limit)
 	for i := range s.eligible {
 		cc := s.eligible[(start+i)%len(s.eligible)]

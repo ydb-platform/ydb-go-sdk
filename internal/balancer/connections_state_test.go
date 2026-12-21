@@ -296,7 +296,7 @@ func TestConnectionsStatePessimizationPromotesNextPriority(t *testing.T) {
 
 	now := time.Now()
 	local.penalize(failurePenalty, now)
-	(&Balancer{}).selectActive(s, now, nil)
+	(&Balancer{}).selectActive(s, now, 0)
 	selected = s.Next()
 
 	require.Same(t, remote, selected)
@@ -329,17 +329,17 @@ func TestConnectionsStatePessimizeAndLastResort(t *testing.T) {
 
 	now := time.Now()
 	first.penalize(shutdownPenalty, now)
-	(&Balancer{}).selectActive(s, now, nil)
+	(&Balancer{}).selectActive(s, now, 0)
 	selected := s.Next()
 	require.Same(t, second, selected)
 
 	second.penalize(failurePenalty, now)
-	(&Balancer{}).selectActive(s, now, nil)
+	(&Balancer{}).selectActive(s, now, 0)
 	require.Len(t, s.active, 1)
 	require.Same(t, second, s.Next())
 
 	first.InFlight.Store(1)
-	(&Balancer{}).selectActive(s, now.Add(time.Minute), nil)
+	(&Balancer{}).selectActive(s, now.Add(time.Minute), 0)
 	require.Same(t, second, s.Next())
 	require.Same(t, second, s.Next())
 }
@@ -353,7 +353,7 @@ func TestConnectionsStateRefreshRestoresExpiredConnection(t *testing.T) {
 	selected := s.Next()
 	require.Same(t, fallback, selected)
 
-	(&Balancer{}).selectActive(s, preferred.penalty.Load().until, nil)
+	(&Balancer{}).selectActive(s, preferred.penalty.Load().until, 0)
 	selected = s.Next()
 	require.Same(t, preferred, selected)
 }
@@ -372,7 +372,7 @@ func TestConnectionsStateUsesOneWrapperForDuplicateKeys(t *testing.T) {
 
 	now := time.Now()
 	preferred.penalize(failurePenalty, now)
-	(&Balancer{}).selectActive(s, now, nil)
+	(&Balancer{}).selectActive(s, now, 0)
 	require.Same(t, fallback, s.Next())
 }
 
@@ -399,7 +399,7 @@ func TestConnectionsStatePenalizedPriorityDoesNotCollideWithHealthyMaxPriority(t
 
 	now := time.Now()
 	healthy.penalize(failurePenalty, now.Add(time.Second))
-	(&Balancer{}).selectActive(s, now, nil)
+	(&Balancer{}).selectActive(s, now, 0)
 	require.Len(t, s.active, 2)
 	require.ElementsMatch(t, []*balancerConn{healthy, penalized}, s.candidates)
 }

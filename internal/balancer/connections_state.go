@@ -105,7 +105,7 @@ func (b *Balancer) makeConnectionsState(previous *connectionsState, connections 
 	if previous != nil {
 		s.active = previous.active
 	}
-	b.selectActive(s, time.Now(), nil)
+	b.selectActive(s, time.Now(), 0)
 
 	return s
 }

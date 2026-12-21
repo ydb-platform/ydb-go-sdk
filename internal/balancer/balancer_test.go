@@ -250,7 +250,7 @@ func TestPenaltyReplacesActiveNode(t *testing.T) {
 	require.Same(t, third, selected)
 
 	b.penalize(third, failurePenalty)
-	for _, cc := range []*balancerConn{first, pinned, third} {
+	for _, cc := range []*balancerConn{third, first, pinned, third} {
 		require.Same(t, cc, b.connections().Next())
 		require.Len(t, activeNodeIDs(b), 1)
 		b.penalize(cc, failurePenalty)
@@ -1813,7 +1813,7 @@ func benchmarkNextConn(b *testing.B, nodeCount, penalizedCount int, balancerOpti
 		connections[i].penalty.Store(&penalty{kind: failurePenalty, until: time.Now().Add(time.Hour)})
 	}
 	current := balancer.connections()
-	balancer.refresh(current, time.Now(), nil)
+	balancer.refresh(current, time.Now(), 0)
 	for range nodeCount {
 		if _, err = balancer.nextConn(ctx); err != nil {
 			b.Fatal(err)
@@ -2062,7 +2062,7 @@ func expirePenalties(b *Balancer, connections ...*balancerConn) {
 	for _, cc := range connections {
 		cc.penalty.Store(&penalty{kind: failurePenalty, until: now.Add(-time.Second)})
 	}
-	b.refresh(b.connections(), now.Add(-2*time.Second), nil)
+	b.refresh(b.connections(), now.Add(-2*time.Second), 0)
 }
 
 func activeNodeIDs(balancer *Balancer) []uint32 {

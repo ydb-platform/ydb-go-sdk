@@ -540,7 +540,7 @@ func (b *Balancer) selectConnection(ctx context.Context) (*balancerConn, error) 
 	}
 	if !state.expires.IsZero() && !time.Now().Before(state.expires) && b.mu.TryLock() {
 		if state == b.connections() {
-			state = b.refresh(state, time.Now(), nil)
+			state = b.refresh(state, time.Now(), 0)
 		}
 		b.mu.Unlock()
 	}
@@ -552,9 +552,9 @@ func (b *Balancer) selectConnection(ctx context.Context) (*balancerConn, error) 
 	return c, nil
 }
 
-func (b *Balancer) refresh(current *connectionsState, now time.Time, failed *balancerConn) *connectionsState {
+func (b *Balancer) refresh(current *connectionsState, now time.Time, start int) *connectionsState {
 	next := *current
-	b.selectActive(&next, now, failed)
+	b.selectActive(&next, now, start)
 	b.connectionsState.Store(&next)
 
 	return &next
@@ -581,5 +581,9 @@ func (b *Balancer) penalize(cc *balancerConn, kind penaltyKind) {
 	if kind <= previous && (b.policy.MaxConnections() == 0 || len(s.active) == len(s.eligible)) {
 		return
 	}
-	b.refresh(s, now, current)
+	start := slices.Index(s.eligible, current)
+	if previous != noPenalty {
+		start++
+	}
+	b.refresh(s, now, start)
 }
