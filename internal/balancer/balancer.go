@@ -425,7 +425,8 @@ func (b *Balancer) Invoke(
 		if err != nil || p == nil || p.succeeded || p.kind == shutdownPenalty {
 			return err
 		}
-		if _, pinned := endpoint.ContextNodeID(ctx); !pinned && b.policy.MaxConnections() > 0 {
+		if _, pinned := endpoint.ContextNodeID(ctx); b.policy.MaxConnections() > 0 &&
+			(!pinned || (ctx.Value(ctxSessionCreate{}) != nil && endpoint.ContextFallback(ctx))) {
 			next := *p
 			next.succeeded = true
 			cc.penalty.CompareAndSwap(p, &next)

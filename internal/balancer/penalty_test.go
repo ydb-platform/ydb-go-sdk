@@ -268,11 +268,16 @@ func TestRPCRecoversWithOpenStreamAndConnectionLimit(t *testing.T) {
 		name       string
 		streamNode int
 		failure    Ydb.StatusIds_StatusCode
+		preferred  uint32
 	}{
-		{"unavailable/first node", 0, 0},
-		{"unavailable/second node", 1, 0},
-		{"overloaded/first node", 0, overloaded},
-		{"overloaded/second node", 1, overloaded},
+		{"unavailable/first node", 0, 0, 0},
+		{"unavailable/second node", 1, 0, 0},
+		{"unavailable/prefer failed peer", 1, 0, 1},
+		{"unavailable/prefer recovered node", 1, 0, 2},
+		{"unavailable/prefer missing node", 1, 0, 99},
+		{"overloaded/first node", 0, overloaded, 0},
+		{"overloaded/second node", 1, overloaded, 0},
+		{"overloaded/prefer recovered node", 1, overloaded, 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -309,11 +314,12 @@ func TestRPCRecoversWithOpenStreamAndConnectionLimit(t *testing.T) {
 			require.NoError(t, err)
 
 			client := Ydb_Query_V1.NewQueryServiceClient(b)
-			rpc := func() error {
+			createSession := func(ctx context.Context) error {
 				_, err := client.CreateSession(PenalizeOnSessionCreate(ctx), &Ydb_Query.CreateSessionRequest{})
 
 				return err
 			}
+			rpc := func() error { return createSession(ctx) }
 			isFailure := func(err error) bool {
 				if test.failure != 0 {
 					return xerrors.IsOperationError(err, test.failure)
@@ -333,7 +339,11 @@ func TestRPCRecoversWithOpenStreamAndConnectionLimit(t *testing.T) {
 			}
 			node := b.connections().All()[test.streamNode]
 			before := node.penalty.Load()
-			require.NoError(t, rpc())
+			createCtx := ctx
+			if test.preferred != 0 {
+				createCtx = userBalancers.WithNodeID(ctx, test.preferred)
+			}
+			require.NoError(t, createSession(createCtx))
 			require.Equal(t, recovered, target)
 			require.Equal(t, before.kind, node.penaltyAt(time.Now()))
 			require.Equal(t, before.until, node.penalty.Load().until)
@@ -380,6 +390,12 @@ func TestPenaltyStreakWithConnectionLimit(t *testing.T) {
 	b.penalize(second, failurePenalty)
 	b.penalize(first, failurePenalty)
 	require.Same(t, second, b.connections().Next())
+	require.NoError(t, b.Invoke(userBalancers.WithNodeID(ctx, 1), "/session", nil, nil))
+	require.False(t, second.penalty.Load().succeeded, "a session RPC can reach its owner through another node")
+	strict := endpoint.WithNodeID(ctx, 2, endpoint.WithFallback(false))
+	require.NoError(t, b.Invoke(PenalizeOnSessionCreate(strict), "/create", nil, nil))
+	require.False(t, second.penalty.Load().succeeded, "a strict pin bypasses normal selection")
+
 	until := second.penalty.Load().until
 	require.NoError(t, b.Invoke(ctx, "/test", nil, nil))
 	b.penalize(second, overloadPenalty)
