@@ -451,72 +451,6 @@ func Compose(lhs *trace.Driver, rhs *trace.Driver, opts ...DriverComposeOption) 
 			}
 		}
 	}
-	if h1, h2 := lhs.OnConnBan, rhs.OnConnBan; h1 != nil || h2 != nil {
-		ret.OnConnBan = func(d trace.DriverConnBanStartInfo) func(trace.DriverConnBanDoneInfo) {
-			if options.panicCallback != nil {
-				defer func() {
-					if e := recover(); e != nil {
-						options.panicCallback(e)
-					}
-				}()
-			}
-			var r, r1 func(trace.DriverConnBanDoneInfo)
-			if h1 != nil {
-				r = h1(d)
-			}
-			if h2 != nil {
-				r1 = h2(d)
-			}
-			return func(d trace.DriverConnBanDoneInfo) {
-				if options.panicCallback != nil {
-					defer func() {
-						if e := recover(); e != nil {
-							options.panicCallback(e)
-						}
-					}()
-				}
-				if r != nil {
-					r(d)
-				}
-				if r1 != nil {
-					r1(d)
-				}
-			}
-		}
-	}
-	if h1, h2 := lhs.OnConnAllow, rhs.OnConnAllow; h1 != nil || h2 != nil {
-		ret.OnConnAllow = func(d trace.DriverConnAllowStartInfo) func(trace.DriverConnAllowDoneInfo) {
-			if options.panicCallback != nil {
-				defer func() {
-					if e := recover(); e != nil {
-						options.panicCallback(e)
-					}
-				}()
-			}
-			var r, r1 func(trace.DriverConnAllowDoneInfo)
-			if h1 != nil {
-				r = h1(d)
-			}
-			if h2 != nil {
-				r1 = h2(d)
-			}
-			return func(d trace.DriverConnAllowDoneInfo) {
-				if options.panicCallback != nil {
-					defer func() {
-						if e := recover(); e != nil {
-							options.panicCallback(e)
-						}
-					}()
-				}
-				if r != nil {
-					r(d)
-				}
-				if r1 != nil {
-					r1(d)
-				}
-			}
-		}
-	}
 	if h1, h2 := lhs.OnConnClose, rhs.OnConnClose; h1 != nil || h2 != nil {
 		ret.OnConnClose = func(d trace.DriverConnCloseStartInfo) func(trace.DriverConnCloseDoneInfo) {
 			if options.panicCallback != nil {
@@ -970,36 +904,6 @@ func onConnStreamFinish(t *trace.Driver, info trace.DriverConnStreamFinishInfo) 
 	}
 	fn(info)
 }
-func onConnBan(t *trace.Driver, d trace.DriverConnBanStartInfo) func(trace.DriverConnBanDoneInfo) {
-	fn := t.OnConnBan
-	if fn == nil {
-		return func(trace.DriverConnBanDoneInfo) {
-			return
-		}
-	}
-	res := fn(d)
-	if res == nil {
-		return func(trace.DriverConnBanDoneInfo) {
-			return
-		}
-	}
-	return res
-}
-func onConnAllow(t *trace.Driver, d trace.DriverConnAllowStartInfo) func(trace.DriverConnAllowDoneInfo) {
-	fn := t.OnConnAllow
-	if fn == nil {
-		return func(trace.DriverConnAllowDoneInfo) {
-			return
-		}
-	}
-	res := fn(d)
-	if res == nil {
-		return func(trace.DriverConnAllowDoneInfo) {
-			return
-		}
-	}
-	return res
-}
 func onConnClose(t *trace.Driver, d trace.DriverConnCloseStartInfo) func(trace.DriverConnCloseDoneInfo) {
 	fn := t.OnConnClose
 	if fn == nil {
@@ -1288,35 +1192,6 @@ func DriverOnConnStreamFinish(t *trace.Driver, c context.Context, c1 trace.Call,
 	p.Call = c1
 	p.Error = e
 	onConnStreamFinish(t, p)
-}
-// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
-func DriverOnConnBan(t *trace.Driver, c *context.Context, c1 trace.Call, endpoint trace.EndpointInfo, state trace.ConnState, cause error) func(state trace.ConnState) {
-	var p trace.DriverConnBanStartInfo
-	p.Context = c
-	p.Call = c1
-	p.Endpoint = endpoint
-	p.State = state
-	p.Cause = cause
-	res := onConnBan(t, p)
-	return func(state trace.ConnState) {
-		var p trace.DriverConnBanDoneInfo
-		p.State = state
-		res(p)
-	}
-}
-// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
-func DriverOnConnAllow(t *trace.Driver, c *context.Context, c1 trace.Call, endpoint trace.EndpointInfo, state trace.ConnState) func(state trace.ConnState) {
-	var p trace.DriverConnAllowStartInfo
-	p.Context = c
-	p.Call = c1
-	p.Endpoint = endpoint
-	p.State = state
-	res := onConnAllow(t, p)
-	return func(state trace.ConnState) {
-		var p trace.DriverConnAllowDoneInfo
-		p.State = state
-		res(p)
-	}
 }
 // Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 func DriverOnConnClose(t *trace.Driver, c *context.Context, c1 trace.Call, endpoint trace.EndpointInfo) func(error) {

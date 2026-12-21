@@ -2,89 +2,71 @@ package test
 
 import (
 	"context"
-	"sync"
+	"net/url"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Discovery"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/mock"
 	"github.com/ydb-platform/ydb-go-sdk/v3/query"
-	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
-// TestNodeShutdownHintPessimizesSessionNode verifies that a NodeShutdown hint on the
-// attach stream bans the balancer connection to the node where the session was created.
-func TestNodeShutdownHintPessimizesSessionNode(t *testing.T) {
-	mockSrv := mock.Server(t, mock.WithClusterNodes(1, 2))
+func TestNodeShutdownHintPenalizesSessionNode(t *testing.T) {
+	healthy := mock.Server(t, mock.WithClusterNodes(2))
+	addr, err := url.Parse(healthy.ConnString())
+	require.NoError(t, err)
+	port, err := strconv.ParseUint(addr.Port(), 10, 32)
+	require.NoError(t, err)
 
-	var (
-		banMu        sync.Mutex
-		bannedNodeID uint32
-		banCause     error
-	)
+	shuttingDown := mock.Server(t,
+		mock.WithClusterNodes(1),
+		mock.WithListEndpoints(func(
+			_ context.Context, _ *Ydb_Discovery.ListEndpointsRequest, res *Ydb_Discovery.ListEndpointsResult,
+		) error {
+			res.Endpoints = append(res.Endpoints, &Ydb_Discovery.EndpointInfo{
+				Address: addr.Hostname(),
+				Port:    uint32(port),
+				NodeId:  2,
+			})
 
-	openCtx := t.Context()
-
-	driver, err := ydb.Open(openCtx, mockSrv.ConnString(),
-		ydb.WithAnonymousCredentials(),
-		ydb.WithTraceDriver(trace.Driver{
-			OnConnBan: func(info trace.DriverConnBanStartInfo) func(trace.DriverConnBanDoneInfo) {
-				return func(trace.DriverConnBanDoneInfo) {
-					banMu.Lock()
-					defer banMu.Unlock()
-					bannedNodeID = info.Endpoint.NodeID()
-					banCause = info.Cause
-				}
-			},
+			return nil
 		}),
 	)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		_ = driver.Close(openCtx)
-	})
 
-	ctxNode1 := endpoint.WithNodeID(openCtx, 1)
+	ctx := t.Context()
+	driver, err := ydb.Open(ctx, shuttingDown.ConnString(), ydb.WithAnonymousCredentials())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = driver.Close(ctx) })
+
+	ctxNode1, cancel := context.WithTimeout(endpoint.WithNodeID(ctx, 1), 5*time.Second)
+	defer cancel()
 
 	err = driver.Query().Do(ctxNode1, func(ctx context.Context, s query.Session) error {
-		result, err := s.Query(ctx, "SELECT 42")
-		if err != nil {
-			return err
-		}
-		defer func() {
-			_ = result.Close(ctx)
-		}()
+		require.EqualValues(t, 1, s.NodeID())
+		require.NoError(t, s.Exec(ctx, "SELECT 42"))
 
-		mockSrv.TriggerNodeShutdown()
-
+		shuttingDown.TriggerNodeShutdown()
 		require.Eventually(t, func() bool {
-			banMu.Lock()
-			defer banMu.Unlock()
-
-			return bannedNodeID == 1 && banCause != nil
-		}, time.Second, 10*time.Millisecond,
-			"NodeShutdown hint must pessimize the connection to the session node",
-		)
+			return s.Status() == "Closed"
+		}, time.Second, time.Millisecond)
 
 		return nil
 	})
 	require.NoError(t, err)
+	require.EqualValues(t, 1, shuttingDown.ExecuteQueryCalls())
+	require.Zero(t, healthy.ExecuteQueryCalls())
 
-	banMu.Lock()
-	cause := banCause
-	banMu.Unlock()
-	require.ErrorContains(t, cause, "received node shutdown hint")
+	err = driver.Query().Do(ctxNode1, func(ctx context.Context, s query.Session) error {
+		require.EqualValues(t, 2, s.NodeID())
 
-	// The second node must stay available for new sessions.
-	err = driver.Query().Do(endpoint.WithNodeID(openCtx, 2), func(ctx context.Context, s query.Session) error {
-		result, err := s.Query(ctx, "SELECT 42")
-		if err != nil {
-			return err
-		}
-
-		return result.Close(ctx)
+		return s.Exec(ctx, "SELECT 42")
 	})
 	require.NoError(t, err)
+	require.EqualValues(t, 1, shuttingDown.ExecuteQueryCalls())
+	require.EqualValues(t, 1, healthy.ExecuteQueryCalls())
 }

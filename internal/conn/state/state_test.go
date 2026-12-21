@@ -23,11 +23,6 @@ func TestState_String(t *testing.T) {
 			expected: "online",
 		},
 		{
-			name:     "Banned",
-			state:    Banned,
-			expected: "banned",
-		},
-		{
 			name:     "Offline",
 			state:    Offline,
 			expected: "offline",
@@ -78,11 +73,6 @@ func TestState_Code(t *testing.T) {
 			expected: 2,
 		},
 		{
-			name:     "Banned",
-			state:    Banned,
-			expected: 3,
-		},
-		{
 			name:     "Offline",
 			state:    Offline,
 			expected: 4,
@@ -115,11 +105,6 @@ func TestState_IsValid(t *testing.T) {
 		{
 			name:     "Offline is valid",
 			state:    Offline,
-			expected: true,
-		},
-		{
-			name:     "Banned is valid",
-			state:    Banned,
 			expected: true,
 		},
 		{

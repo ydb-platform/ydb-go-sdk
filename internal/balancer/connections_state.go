@@ -1,32 +1,64 @@
 package balancer
 
 import (
-	"math"
 	"math/rand/v2"
 	"sync/atomic"
+	"time"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer/policy"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 )
 
+type penaltyKind uint8
+
+const (
+	noPenalty penaltyKind = iota
+	overloadPenalty
+	failurePenalty
+	shutdownPenalty
+)
+
+type penalty struct {
+	kind        penaltyKind
+	last, until time.Time
+}
+
 type balancerConn struct {
 	*conn.Conn
 
 	priority policy.EndpointPriority
-	banned   atomic.Bool
-	// The first wrapper identifies uninterrupted membership in this balancer.
-	// Another driver can keep the channel alive after this balancer drops the node.
-	first *conn.Conn
+	penalty  *atomic.Pointer[penalty]
 }
 
 func newBalancerConn(cc *conn.Conn, priority policy.EndpointPriority, previous *balancerConn) *balancerConn {
-	first := cc
+	c := &balancerConn{Conn: cc, priority: priority}
 	if previous != nil {
-		first = previous.first
+		c.penalty = previous.penalty
+	} else {
+		c.penalty = new(atomic.Pointer[penalty])
 	}
 
-	return &balancerConn{Conn: cc, priority: priority, first: first}
+	return c
+}
+
+func (c *balancerConn) penalize(kind penaltyKind, now time.Time) {
+	p := penalty{kind: kind, last: now, until: now.Add(5 * time.Second)}
+	if kind == shutdownPenalty {
+		p.until = now.Add(time.Minute)
+	}
+	if old := c.penalty.Load(); old != nil && old.kind > kind && now.Before(old.until) {
+		p.kind, p.until = old.kind, old.until
+	}
+	c.penalty.Store(&p)
+}
+
+func (c *balancerConn) penaltyAt(now time.Time) penaltyKind {
+	if p := c.penalty.Load(); p != nil && now.Before(p.until) {
+		return p.kind
+	}
+
+	return noPenalty
 }
 
 type connectionsState struct {
@@ -34,12 +66,10 @@ type connectionsState struct {
 	connByKey    map[endpoint.Key]*balancerConn
 	connByNodeID map[uint32]*balancerConn
 	intN         func(int) int
-	snapshot     atomic.Pointer[electionSnapshot]
-}
-
-type electionSnapshot struct {
-	active        []*balancerConn
-	rpcCandidates []*balancerConn
+	eligible     []*balancerConn
+	active       []*balancerConn
+	candidates   []*balancerConn
+	expires      time.Time
 }
 
 func (b *Balancer) makeConnectionsState(previous *connectionsState, connections []*balancerConn) *connectionsState {
@@ -63,7 +93,8 @@ func (b *Balancer) makeConnectionsState(previous *connectionsState, connections 
 		s.connByNodeID[key.NodeID] = selected
 	}
 
-	s.Refresh(b.selectActive(s, b.discoveryRanks(previous)))
+	b.orderEndpoints(s, previous)
+	b.selectActive(s, time.Now())
 
 	return s
 }
@@ -85,57 +116,31 @@ func (s *connectionsState) byKey(key endpoint.Key) *balancerConn {
 	return s.connByKey[key]
 }
 
-func (s *connectionsState) excluded(cc *balancerConn) bool {
-	return cc.priority.Excluded || s.connByKey[cc.priority.Key] != cc
-}
-
 func (s *connectionsState) Next() *balancerConn {
-	snapshot := s.snapshot.Load()
-	if snapshot == nil || len(snapshot.rpcCandidates) == 0 {
+	candidates := s.candidates
+	if len(candidates) == 0 {
+		candidates = s.active
+	}
+	switch len(candidates) {
+	case 0:
 		return nil
+	case 1:
+		return candidates[0]
 	}
-
-	connectionCount := len(snapshot.rpcCandidates)
-	if connectionCount == 1 {
-		return snapshot.rpcCandidates[0]
-	}
-	first := s.intN(connectionCount)
-	second := s.intN(connectionCount - 1)
+	first := s.intN(len(candidates))
+	second := s.intN(len(candidates) - 1)
 	if second >= first {
 		second++
 	}
-	connection := snapshot.rpcCandidates[first]
-	if other := snapshot.rpcCandidates[second]; other.InFlight.Load() < connection.InFlight.Load() {
-		connection = other
-	}
-
-	return connection
-}
-
-// Refresh publishes the best unbanned priority group, or the banned group
-// when all candidates are banned.
-func (s *connectionsState) Refresh(active []*balancerConn) {
-	snapshot := &electionSnapshot{
-		active:        active,
-		rpcCandidates: make([]*balancerConn, 0, len(active)),
-	}
-	minimumHealthyPriority := uint64(math.MaxUint64)
-	for _, connection := range active {
-		if connection.banned.Load() {
-			continue
+	a, b := candidates[first], candidates[second]
+	if len(s.candidates) == 0 {
+		// When every node failed, a long-lived stream must not prevent a retry.
+		if b.penalty.Load().last.Before(a.penalty.Load().last) {
+			return b
 		}
+	} else if b.InFlight.Load() < a.InFlight.Load() {
+		return b
+	}
 
-		priority := connection.priority.Priority
-		switch {
-		case priority < minimumHealthyPriority:
-			minimumHealthyPriority = priority
-			snapshot.rpcCandidates = append(snapshot.rpcCandidates[:0], connection)
-		case priority == minimumHealthyPriority:
-			snapshot.rpcCandidates = append(snapshot.rpcCandidates, connection)
-		}
-	}
-	if len(snapshot.rpcCandidates) == 0 {
-		snapshot.rpcCandidates = active
-	}
-	s.snapshot.Store(snapshot)
+	return a
 }
