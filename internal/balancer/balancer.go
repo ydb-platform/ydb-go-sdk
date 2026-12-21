@@ -540,7 +540,7 @@ func (b *Balancer) selectConnection(ctx context.Context) (*balancerConn, error) 
 	}
 	if !state.expires.IsZero() && !time.Now().Before(state.expires) && b.mu.TryLock() {
 		if state == b.connections() {
-			state = b.refresh(state, time.Now())
+			state = b.refresh(state, time.Now(), nil)
 		}
 		b.mu.Unlock()
 	}
@@ -552,9 +552,9 @@ func (b *Balancer) selectConnection(ctx context.Context) (*balancerConn, error) 
 	return c, nil
 }
 
-func (b *Balancer) refresh(current *connectionsState, now time.Time) *connectionsState {
+func (b *Balancer) refresh(current *connectionsState, now time.Time, failed *balancerConn) *connectionsState {
 	next := *current
-	b.selectActive(&next, now)
+	b.selectActive(&next, now, failed)
 	b.connectionsState.Store(&next)
 
 	return &next
@@ -574,19 +574,11 @@ func (b *Balancer) penalize(cc *balancerConn, kind penaltyKind) {
 	}
 	now := time.Now()
 	current.penalize(kind, now)
-	if s.roundRobin == nil {
-		if slices.Contains(s.active, current) {
-			b.refresh(s, now)
-		}
-	} else if len(s.active) < len(s.eligible) && slices.Contains(s.active, current) {
-		next := *s
-		start := (slices.Index(s.eligible, current) + 1) % len(s.eligible)
-		limit := b.activeLimit(s)
-		next.active = s.eligible[start:min(start+limit, len(s.eligible))]
-		if len(next.active) < limit {
-			next.active = slices.Concat(next.active, s.eligible[:limit-len(next.active)])
-		}
-		next.roundRobin = new(atomic.Uint64)
-		b.connectionsState.Store(&next)
+	if !slices.Contains(s.active, current) {
+		return
 	}
+	if s.roundRobin != nil && kind != shutdownPenalty && s.fullRotation(now) {
+		return
+	}
+	b.refresh(s, now, current)
 }

@@ -94,8 +94,11 @@ func (b *Balancer) makeConnectionsState(previous *connectionsState, connections 
 		s.connByNodeID[key.NodeID] = selected
 	}
 
-	b.orderEndpoints(s, previous)
-	b.selectActive(s, time.Now())
+	b.orderEndpoints(s)
+	if previous != nil {
+		s.active = previous.active
+	}
+	b.selectActive(s, time.Now(), nil)
 
 	return s
 }

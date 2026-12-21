@@ -39,7 +39,7 @@ func TestSelectActiveEndpointsUnlimited(t *testing.T) {
 	b.penalize(all[0], failurePenalty)
 	require.Same(t, all[2], b.connections().Next())
 	require.Same(t, all[0], current.Next(), "the previous snapshot is immutable")
-	b.refresh(b.connections(), all[0].penalty.Load().until)
+	b.refresh(b.connections(), all[0].penalty.Load().until, nil)
 	require.Same(t, all[0], b.connections().Next())
 
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{fallback, excluded}, "local"))
@@ -49,6 +49,31 @@ func TestSelectActiveEndpointsUnlimited(t *testing.T) {
 	require.Len(t, active, 1)
 	require.Same(t, fallback, active[0].Endpoint())
 	require.Same(t, active[0], next.Next())
+}
+
+func TestSelectActiveEndpointsKeepsActiveSetAfterPenaltiesExpire(t *testing.T) {
+	p := userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 2)
+	b := newTestBalancer(t, config.New(config.WithBalancer(p)))
+	b.shuffle = noShuffle
+	endpoints := activeSetEndpoints(1, 2, 3, 4)
+	require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), endpoints, ""))
+
+	nodes := b.connections().All()
+	b.penalize(nodes[0], failurePenalty)
+	b.penalize(nodes[1], failurePenalty)
+	require.ElementsMatch(t, []uint32{3, 4}, activeNodeIDs(b))
+
+	expirePenalties(b, nodes[0], nodes[1])
+	_, err := b.nextConn(t.Context())
+	require.NoError(t, err)
+	require.ElementsMatch(t, []uint32{3, 4}, activeNodeIDs(b))
+
+	b.penalize(nodes[2], failurePenalty)
+	active := activeNodeIDs(b)
+	require.Len(t, active, 2)
+	require.Contains(t, active, uint32(4))
+	require.NotContains(t, active, uint32(3))
+	require.NotEqual(t, active[0], active[1])
 }
 
 func TestSelectActiveEndpointsUsesPriorityBeforeStickiness(t *testing.T) {

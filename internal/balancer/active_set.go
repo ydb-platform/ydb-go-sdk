@@ -5,88 +5,120 @@ import (
 	"slices"
 	"sync/atomic"
 	"time"
-
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 )
 
-// Order once per discovery. Among equal priorities keep the previous active nodes first.
-func (b *Balancer) orderEndpoints(s, previous *connectionsState) {
+func (b *Balancer) orderEndpoints(s *connectionsState) {
 	for _, cc := range s.discovered {
 		if !cc.priority.Excluded && s.byKey(cc.priority.Key) == cc {
 			s.eligible = append(s.eligible, cc)
 		}
 	}
-	var ranks map[endpoint.Key]int
 	if b.policy.MaxConnections() > 0 {
-		if previous != nil {
-			ranks = make(map[endpoint.Key]int, len(previous.active))
-			for _, cc := range previous.active {
-				ranks[cc.priority.Key] = -1
-			}
-		}
 		b.shuffle(len(s.eligible), func(i, j int) {
 			s.eligible[i], s.eligible[j] = s.eligible[j], s.eligible[i]
 		})
 	}
 	slices.SortStableFunc(s.eligible, func(a, b *balancerConn) int {
-		if order := cmp.Compare(a.priority.Priority, b.priority.Priority); order != 0 {
-			return order
-		}
-
-		return cmp.Compare(ranks[a.priority.Key], ranks[b.priority.Key])
+		return cmp.Compare(a.priority.Priority, b.priority.Priority)
 	})
 }
 
-func (b *Balancer) activeLimit(s *connectionsState) int {
-	if limit := b.policy.MaxConnections(); limit > 0 {
-		return min(limit, len(s.eligible))
+func (s *connectionsState) fullRotation(now time.Time) bool {
+	if len(s.active) == len(s.eligible) {
+		return true
+	}
+	available := 0
+	for _, cc := range s.eligible {
+		if cc.penaltyAt(now) != shutdownPenalty {
+			available++
+		}
 	}
 
-	return len(s.eligible)
+	return len(s.active) == available
 }
 
-func (b *Balancer) selectActive(s *connectionsState, now time.Time) {
-	limit := b.activeLimit(s)
-	s.active = make([]*balancerConn, 0, limit)
+func (b *Balancer) selectActive(s *connectionsState, now time.Time, failed *balancerConn) {
+	limit := b.policy.MaxConnections()
+	if limit <= 0 || limit > len(s.eligible) {
+		limit = len(s.eligible)
+	}
 	s.expires = time.Time{}
-	s.candidates = nil
-	s.roundRobin = nil
+	best := shutdownPenalty
 	for _, cc := range s.eligible {
-		if p := cc.penalty.Load(); p != nil && now.Before(p.until) {
-			if s.expires.IsZero() || p.until.Before(s.expires) {
-				s.expires = p.until
-			}
+		p := cc.penalty.Load()
+		if p == nil || !now.Before(p.until) {
+			best = noPenalty
 
 			continue
 		}
-		s.active = append(s.active, cc)
-		if cc.priority.Priority == s.active[0].priority.Priority {
-			s.candidates = s.active
-		}
-		if len(s.active) == limit {
-			// A recovered peer need not displace a healthy node of the same priority.
-			if cc.priority.Priority == s.eligible[0].priority.Priority {
-				s.expires = time.Time{}
-			}
-
-			break
+		best = min(best, p.kind)
+		if s.expires.IsZero() || p.until.Before(s.expires) {
+			s.expires = p.until
 		}
 	}
-	if len(s.active) > 0 || len(s.eligible) == 0 {
+
+	s.candidates = nil
+	if best == noPenalty || limit == 0 {
+		s.active = s.healthyNodes(now, limit)
+		s.roundRobin = nil
+		for i, cc := range s.active {
+			if cc.priority.Priority != s.active[0].priority.Priority {
+				break
+			}
+			s.candidates = s.active[:i+1]
+		}
+
 		return
 	}
 
-	// Prefer overloaded nodes until another error opens the rotation to all eligible nodes.
+	// After another failure, rotate through both overloaded and failed nodes.
+	// Use shutting-down nodes only if all eligible nodes are shutting down.
+	start := 0
+	if s.roundRobin != nil && failed != nil {
+		start = slices.Index(s.eligible, failed) + 1
+		best = max(best, failurePenalty)
+	}
+	s.active = make([]*balancerConn, 0, limit)
 	s.roundRobin = new(atomic.Uint64)
-	for _, cc := range s.eligible {
-		if cc.penaltyAt(now) == overloadPenalty {
+	for i := range s.eligible {
+		cc := s.eligible[(start+i)%len(s.eligible)]
+		if cc.penaltyAt(now) <= best {
 			s.active = append(s.active, cc)
 			if len(s.active) == limit {
 				break
 			}
 		}
 	}
-	if len(s.active) == 0 {
-		s.active = s.eligible[:limit]
+}
+
+// Keep healthy active nodes before filling vacancies at the same priority.
+func (s *connectionsState) healthyNodes(now time.Time, limit int) []*balancerConn {
+	var previous map[*balancerConn]bool
+	if limit < len(s.eligible) && len(s.active) != 0 {
+		previous = make(map[*balancerConn]bool, len(s.active))
+		for _, cc := range s.active {
+			previous[s.byKey(cc.priority.Key)] = true
+		}
 	}
+
+	active := make([]*balancerConn, 0, limit)
+	var spare []*balancerConn
+	for i, cc := range s.eligible {
+		if cc.penaltyAt(now) == noPenalty {
+			if previous == nil || previous[cc] {
+				active = append(active, cc)
+			} else if len(spare) < limit {
+				spare = append(spare, cc)
+			}
+		}
+		if i+1 == len(s.eligible) || s.eligible[i+1].priority.Priority != cc.priority.Priority {
+			active = append(active, spare[:min(len(spare), limit-len(active))]...)
+			spare = spare[:0]
+		}
+		if len(active) == limit {
+			break
+		}
+	}
+
+	return active
 }

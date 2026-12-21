@@ -165,6 +165,53 @@ func TestMixedPenaltiesRotateAcrossConnectionLimit(t *testing.T) {
 	require.Equal(t, []uint32{2, 3}, activeNodeIDs(b), "a late failure must not advance the active set")
 }
 
+func TestShutdownNodeStaysOutOfRotation(t *testing.T) {
+	for _, limit := range []int{0, 1} {
+		p := userBalancers.WithMaxConnections(userBalancers.RandomChoice(), limit)
+		b := newTestBalancer(t, config.New(config.WithBalancer(p)))
+		b.shuffle = noShuffle
+		require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), activeSetEndpoints(1, 2), ""))
+
+		first, second := b.connections().All()[0], b.connections().All()[1]
+		b.penalize(first, shutdownPenalty)
+		for range 2 {
+			b.pessimizeOnError(t.Context(), second, status.Error(codes.ResourceExhausted, "overloaded"))
+			require.Same(t, second, b.connections().Next())
+		}
+		b.penalize(second, failurePenalty)
+		require.Same(t, second, b.connections().Next())
+	}
+}
+
+func TestShutdownDuringRoundRobin(t *testing.T) {
+	b := newTestBalancer(t, config.New())
+	require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), activeSetEndpoints(1, 2, 3), ""))
+	for _, cc := range b.connections().All() {
+		b.penalize(cc, failurePenalty)
+	}
+	nodes := b.connections().All()
+	b.penalize(nodes[0], shutdownPenalty)
+	require.ElementsMatch(t, []uint32{2, 3}, activeNodeIDs(b))
+	require.Same(t, nodes[1], b.connections().Next())
+	require.Same(t, nodes[2], b.connections().Next())
+	b.penalize(nodes[1], failurePenalty)
+	require.Same(t, nodes[1], b.connections().Next(), "a late failure must not restart a full rotation")
+
+	b.penalize(nodes[1], shutdownPenalty)
+	require.Equal(t, []uint32{3}, activeNodeIDs(b))
+
+	b.penalize(nodes[2], shutdownPenalty)
+	for _, id := range []uint32{1, 2, 3, 1} {
+		require.Equal(t, id, b.connections().Next().NodeID())
+	}
+
+	expirePenalties(b, nodes[1])
+	selected, err := b.nextConn(t.Context())
+	require.NoError(t, err)
+	require.Same(t, nodes[1], selected)
+	require.Equal(t, []uint32{2}, activeNodeIDs(b))
+}
+
 func TestRPCRecoversWithOpenStreamAndConnectionLimit(t *testing.T) {
 	endpoints := []endpoint.Endpoint{
 		endpoint.New(startDynamicDiscoveryServer(t, []uint32{1}).endpoint(), endpoint.WithID(1)),

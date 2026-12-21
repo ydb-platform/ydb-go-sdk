@@ -190,7 +190,6 @@ func TestApplyDiscoveredEndpointsMaxConnections(t *testing.T) {
 	penalized := b.connections().byKey(endpoints[0].Key())
 	b.penalize(penalized, failurePenalty)
 	require.ElementsMatch(t, []uint32{2, 3}, activeNodeIDs(b))
-	require.True(t, b.connections().expires.IsZero(), "equal-priority peers keep their slots")
 
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, duplicate, ""))
 	require.Equal(t, []uint32{2, 3}, activeNodeIDs(b), "a penalized connection must free its active-set slot")
@@ -1806,7 +1805,7 @@ func benchmarkNextConn(b *testing.B, nodeCount, penalizedCount int, balancerOpti
 		connections[i].penalty.Store(&penalty{kind: failurePenalty, until: time.Now().Add(time.Hour)})
 	}
 	current := balancer.connections()
-	balancer.refresh(current, time.Now())
+	balancer.refresh(current, time.Now(), nil)
 	for range nodeCount {
 		if _, err = balancer.nextConn(ctx); err != nil {
 			b.Fatal(err)
@@ -2055,7 +2054,7 @@ func expirePenalties(b *Balancer, connections ...*balancerConn) {
 	for _, cc := range connections {
 		cc.penalty.Store(&penalty{kind: failurePenalty, until: now.Add(-time.Second)})
 	}
-	b.refresh(b.connections(), now.Add(-2*time.Second))
+	b.refresh(b.connections(), now.Add(-2*time.Second), nil)
 }
 
 func activeNodeIDs(balancer *Balancer) []uint32 {
