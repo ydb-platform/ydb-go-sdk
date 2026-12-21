@@ -37,11 +37,16 @@ func (b *Balancer) orderEndpoints(s, previous *connectionsState) {
 	})
 }
 
-func (b *Balancer) selectActive(s *connectionsState, now time.Time) {
-	limit := b.policy.MaxConnections()
-	if limit <= 0 || limit > len(s.eligible) {
-		limit = len(s.eligible)
+func (b *Balancer) activeLimit(s *connectionsState) int {
+	if limit := b.policy.MaxConnections(); limit > 0 {
+		return min(limit, len(s.eligible))
 	}
+
+	return len(s.eligible)
+}
+
+func (b *Balancer) selectActive(s *connectionsState, now time.Time) {
+	limit := b.activeLimit(s)
 	s.active = make([]*balancerConn, 0, limit)
 	s.expires = time.Time{}
 	s.candidates = nil
@@ -71,23 +76,17 @@ func (b *Balancer) selectActive(s *connectionsState, now time.Time) {
 		return
 	}
 
-	// With no healthy nodes, try all locations allowed by the policy.
-	s.candidates = s.active
+	// Prefer overloaded nodes until another error opens the rotation to all eligible nodes.
+	s.roundRobin = new(atomic.Uint64)
 	for _, cc := range s.eligible {
 		if cc.penaltyAt(now) == overloadPenalty {
-			s.candidates = append(s.candidates, cc)
+			s.active = append(s.active, cc)
+			if len(s.active) == limit {
+				break
+			}
 		}
 	}
-	if len(s.candidates) == 0 {
-		s.candidates = s.eligible
+	if len(s.active) == 0 {
+		s.active = s.eligible[:limit]
 	}
-	s.selectFallback(0, min(limit, len(s.candidates)))
-}
-
-func (s *connectionsState) selectFallback(start, limit int) {
-	s.active = s.candidates[start:min(start+limit, len(s.candidates))]
-	if len(s.active) < limit {
-		s.active = slices.Concat(s.active, s.candidates[:limit-len(s.active)])
-	}
-	s.roundRobin = new(atomic.Uint64)
 }

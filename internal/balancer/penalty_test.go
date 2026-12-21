@@ -68,8 +68,9 @@ func TestRPCOverloadPreservesNodePin(t *testing.T) {
 	require.NoError(t, rpc(ctx))
 
 	failure = codes.Unavailable
-	require.True(t, xerrors.IsTransportError(rpc(strict), codes.Unavailable))
-	require.ErrorIs(t, rpc(strict), ErrNoEndpoints)
+	for range 2 {
+		require.True(t, xerrors.IsTransportError(rpc(strict), codes.Unavailable))
+	}
 	require.NoError(t, rpc(soft))
 	require.NoError(t, rpc(ctx))
 }
@@ -106,7 +107,7 @@ func TestPenalizedNodesShareLoad(t *testing.T) {
 }
 
 func TestOverloadedNodeBeforeFailedNode(t *testing.T) {
-	for _, limit := range []int{0, 1} {
+	for _, limit := range []int{0, 1, 2} {
 		p := userBalancers.PreferLocationsWithFallback(userBalancers.RandomChoice(), "local")
 		b := newTestBalancer(t, config.New(config.WithBalancer(userBalancers.WithMaxConnections(p, limit))))
 		require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), locationEndpoints("local", "remote"), ""))
@@ -116,11 +117,16 @@ func TestOverloadedNodeBeforeFailedNode(t *testing.T) {
 		b.pessimizeOnError(t.Context(), local, status.Error(codes.Unavailable, "unavailable"))
 		b.pessimizeOnError(t.Context(), remote, status.Error(codes.ResourceExhausted, "overloaded"))
 
-		selected, err := b.nextConn(t.Context())
-		require.NoError(t, err)
-		require.Same(t, remote, selected)
+		for range 2 {
+			require.Same(t, remote, b.connections().Next(), "keep using the overloaded node until it fails again")
+		}
+		b.penalize(remote, overloadPenalty)
+		require.Same(t, local, b.connections().Next(), "retry the failed node before its penalty expires")
+		if limit != 1 {
+			require.Same(t, remote, b.connections().Next())
+		}
 		expirePenalties(b, local)
-		selected, err = b.nextConn(t.Context())
+		selected, err := b.nextConn(t.Context())
 		require.NoError(t, err)
 		require.Same(t, local, selected)
 	}
@@ -139,7 +145,7 @@ func TestFailedNodesRotateAcrossConnectionLimit(t *testing.T) {
 	require.Equal(t, []uint32{3, 1}, activeNodeIDs(b))
 }
 
-func TestOverloadedNodesRotateAcrossConnectionLimit(t *testing.T) {
+func TestMixedPenaltiesRotateAcrossConnectionLimit(t *testing.T) {
 	p := userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 2)
 	b := newTestBalancer(t, config.New(config.WithBalancer(p)))
 	b.shuffle = noShuffle
@@ -148,16 +154,15 @@ func TestOverloadedNodesRotateAcrossConnectionLimit(t *testing.T) {
 	for _, id := range []uint32{1, 3, 4} {
 		b.penalize(b.connections().connByNodeID[id], overloadPenalty)
 	}
-	for _, id := range []uint32{1, 3, 4, 1} {
+	require.Equal(t, []uint32{1, 3}, activeNodeIDs(b))
+	for _, id := range []uint32{1, 2, 3, 4, 1} {
 		cc := b.connections().Next()
 		require.Equal(t, id, cc.NodeID())
-		b.penalize(cc, overloadPenalty)
+		b.penalize(cc, failurePenalty)
 		require.Len(t, b.connections().active, 2)
 	}
-	// A late failure on a node outside the active set removes it from the next rotation.
-	b.penalize(b.connections().connByNodeID[1], failurePenalty)
-	b.penalize(b.connections().connByNodeID[3], overloadPenalty)
-	require.ElementsMatch(t, []uint32{3, 4}, activeNodeIDs(b))
+	b.penalize(b.connections().connByNodeID[1], shutdownPenalty)
+	require.Equal(t, []uint32{2, 3}, activeNodeIDs(b), "a late failure must not advance the active set")
 }
 
 func TestRPCRecoversWithOpenStreamAndConnectionLimit(t *testing.T) {
@@ -165,15 +170,19 @@ func TestRPCRecoversWithOpenStreamAndConnectionLimit(t *testing.T) {
 		endpoint.New(startDynamicDiscoveryServer(t, []uint32{1}).endpoint(), endpoint.WithID(1)),
 		endpoint.New(startDynamicDiscoveryServer(t, []uint32{2}).endpoint(), endpoint.WithID(2)),
 	}
+	const overloaded, unavailable = Ydb.StatusIds_OVERLOADED, Ydb.StatusIds_UNAVAILABLE
 	for _, test := range []struct {
 		name       string
 		streamNode int
-		overloaded bool
+		first      Ydb.StatusIds_StatusCode
+		second     Ydb.StatusIds_StatusCode
 	}{
-		{"unavailable/first node", 0, false},
-		{"unavailable/second node", 1, false},
-		{"overloaded/first node", 0, true},
-		{"overloaded/second node", 1, true},
+		{"unavailable/first node", 0, 0, 0},
+		{"unavailable/second node", 1, 0, 0},
+		{"overloaded/first node", 0, overloaded, overloaded},
+		{"overloaded/second node", 1, overloaded, overloaded},
+		{"first node overloaded", 1, overloaded, unavailable},
+		{"second node overloaded", 0, unavailable, overloaded},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -192,13 +201,16 @@ func TestRPCRecoversWithOpenStreamAndConnectionLimit(t *testing.T) {
 
 							return nil
 						}
-						if test.overloaded {
-							reply.(*Ydb_Query.CreateSessionResponse).Status = Ydb.StatusIds_OVERLOADED
-
-							return nil
+						if test.first == 0 {
+							return status.Error(codes.Unavailable, "node down")
+						}
+						res := reply.(*Ydb_Query.CreateSessionResponse)
+						res.Status = test.first
+						if target == endpoints[1].Address() {
+							res.Status = test.second
 						}
 
-						return status.Error(codes.Unavailable, "node down")
+						return nil
 					})),
 			))
 			b.shuffle = noShuffle
@@ -217,8 +229,8 @@ func TestRPCRecoversWithOpenStreamAndConnectionLimit(t *testing.T) {
 				return err
 			}
 			isFailure := func(err error) bool {
-				if test.overloaded {
-					return xerrors.IsOperationError(err, Ydb.StatusIds_OVERLOADED)
+				if test.first != 0 {
+					return xerrors.IsOperationError(err, test.first, test.second)
 				}
 
 				return xerrors.IsTransportError(err, codes.Unavailable)

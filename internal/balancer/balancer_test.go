@@ -216,17 +216,12 @@ func TestPenalizedExcludedNodeKeepsElection(t *testing.T) {
 	before := b.connections()
 	b.penalize(remote, failurePenalty)
 	require.Same(t, before, b.connections())
-	_, err = b.nextConn(pin)
-	require.ErrorIs(t, err, ErrNoEndpoints)
-	local, err := b.nextConn(ctx)
-	require.NoError(t, err)
-	require.EqualValues(t, 1, local.NodeID())
-
-	remote.penalty.Store(&penalty{kind: failurePenalty, until: time.Now().Add(-time.Second)})
-	require.Same(t, before, b.connections())
 	selected, err := b.nextConn(pin)
 	require.NoError(t, err)
 	require.Same(t, remote, selected)
+	local, err := b.nextConn(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, local.NodeID())
 }
 
 func TestPenaltyReplacesActiveNode(t *testing.T) {
@@ -251,8 +246,9 @@ func TestPenaltyReplacesActiveNode(t *testing.T) {
 	b.penalize(pinned, failurePenalty)
 	third := b.connections().Next()
 	require.EqualValues(t, 3, third.NodeID())
-	_, err = b.nextConn(endpoint.WithNodeID(ctx, 1, endpoint.WithFallback(false)))
-	require.ErrorIs(t, err, ErrNoEndpoints)
+	selected, err := b.nextConn(userBalancers.WithNodeID(ctx, 1))
+	require.NoError(t, err)
+	require.Same(t, third, selected)
 
 	b.penalize(third, failurePenalty)
 	for _, cc := range []*balancerConn{first, pinned, third} {
@@ -261,7 +257,7 @@ func TestPenaltyReplacesActiveNode(t *testing.T) {
 		b.penalize(cc, failurePenalty)
 	}
 	expirePenalties(b, first, pinned, third)
-	selected, err := b.nextConn(ctx)
+	selected, err = b.nextConn(ctx)
 	require.NoError(t, err)
 	require.Same(t, first, selected)
 	b.penalize(first, failurePenalty)
@@ -494,28 +490,38 @@ func TestMaxConnectionsWithNodeIDSoftLimit(t *testing.T) {
 		require.Equal(t, uint32(1), selected.Endpoint().NodeID(), "soft-limit overflow must not enter normal election")
 	}
 
-	before := b.connections()
-	b.penalize(pinned, failurePenalty)
-	require.Same(t, before, b.connections())
 	strictPin := endpoint.WithNodeID(ctx, 2, endpoint.WithFallback(false))
-	selected, err := b.nextConn(strictPin)
-	require.ErrorIs(t, err, ErrNoEndpoints)
-	require.Nil(t, selected)
-	require.Equal(t, failurePenalty, pinned.penaltyAt(time.Now()))
+	for _, kind := range []penaltyKind{overloadPenalty, failurePenalty, shutdownPenalty} {
+		before := b.connections()
+		b.penalize(pinned, kind)
+		require.Same(t, before, b.connections())
+		selected, err := b.nextConn(strictPin)
+		require.NoError(t, err)
+		require.Same(t, b.connections().connByNodeID[2], selected)
+		require.Equal(t, kind, selected.penaltyAt(time.Now()))
 
-	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
-	selected, err = b.nextConn(strictPin)
-	require.ErrorIs(t, err, ErrNoEndpoints)
-	require.Nil(t, selected)
-	pinned.penalty.Store(&penalty{kind: failurePenalty, until: time.Now().Add(-time.Second)})
-	selected, err = b.nextConn(strictPin)
-	require.NoError(t, err)
-	require.Equal(t, uint32(2), selected.Endpoint().NodeID())
-	require.Same(t, pinned.InFlight, selected.InFlight)
+		require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
+		selected, err = b.nextConn(strictPin)
+		require.NoError(t, err)
+		require.Same(t, b.connections().connByNodeID[2], selected)
+		require.Equal(t, kind, selected.penaltyAt(time.Now()))
+		require.Same(t, pinned.InFlight, selected.InFlight)
+
+		selected, err = b.nextConn(userBalancers.WithNodeID(ctx, 2))
+		require.NoError(t, err)
+		if kind == overloadPenalty {
+			require.EqualValues(t, 2, selected.NodeID())
+		} else {
+			require.EqualValues(t, 1, selected.NodeID())
+		}
+	}
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints[:1], ""))
 	require.Len(t, update.Dropped, 1)
 	require.EqualValues(t, 2, update.Dropped[0].NodeID())
 	require.Equal(t, state.Destroyed, pinned.State())
+	selected, err := b.nextConn(strictPin)
+	require.ErrorIs(t, err, ErrNoEndpoints)
+	require.Nil(t, selected)
 }
 
 func TestWithNodeIDFallbackAfterChannelError(t *testing.T) {
@@ -1211,6 +1217,9 @@ func TestPenaltyCallbackSurvivesSuccessfulRPC(t *testing.T) {
 	selected, err := b.nextConn(t.Context())
 	require.NoError(t, err)
 	require.EqualValues(t, 2, selected.NodeID())
+	selected, err = b.nextConn(endpoint.WithNodeID(t.Context(), 1, endpoint.WithFallback(false)))
+	require.NoError(t, err)
+	require.EqualValues(t, 1, selected.NodeID())
 }
 
 func TestStreamErrorsPenalizeConnection(t *testing.T) {

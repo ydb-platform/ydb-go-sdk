@@ -530,10 +530,11 @@ func (b *Balancer) selectConnection(ctx context.Context) (*balancerConn, error) 
 
 	if nodeID, ok := endpoint.ContextNodeID(ctx); ok {
 		connection := state.connByNodeID[nodeID]
-		if connection != nil && connection.penaltyAt(time.Now()) < failurePenalty {
+		fallback := endpoint.ContextFallback(ctx)
+		if connection != nil && (!fallback || connection.penaltyAt(time.Now()) < failurePenalty) {
 			return connection, nil
 		}
-		if !endpoint.ContextFallback(ctx) {
+		if !fallback {
 			return nil, xerrors.WithStackTrace(fmt.Errorf("%w: pinned node %d is not available", ErrNoEndpoints, nodeID))
 		}
 	}
@@ -572,19 +573,20 @@ func (b *Balancer) penalize(cc *balancerConn, kind penaltyKind) {
 		return
 	}
 	now := time.Now()
-	if current.penalize(kind, now) {
-		if slices.Contains(s.active, current) || slices.Contains(s.candidates, current) {
+	current.penalize(kind, now)
+	if s.roundRobin == nil {
+		if slices.Contains(s.active, current) {
 			b.refresh(s, now)
 		}
-
-		return
+	} else if len(s.active) < len(s.eligible) && slices.Contains(s.active, current) {
+		next := *s
+		start := (slices.Index(s.eligible, current) + 1) % len(s.eligible)
+		limit := b.activeLimit(s)
+		next.active = s.eligible[start:min(start+limit, len(s.eligible))]
+		if len(next.active) < limit {
+			next.active = slices.Concat(next.active, s.eligible[:limit-len(next.active)])
+		}
+		next.roundRobin = new(atomic.Uint64)
+		b.connectionsState.Store(&next)
 	}
-	if s.roundRobin == nil || len(s.active) == len(s.candidates) || !slices.Contains(s.active, current) {
-		return
-	}
-
-	next := *s
-	start := (slices.Index(s.candidates, current) + 1) % len(s.candidates)
-	next.selectFallback(start, len(s.active))
-	b.connectionsState.Store(&next)
 }

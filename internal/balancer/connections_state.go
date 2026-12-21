@@ -42,19 +42,15 @@ func newBalancerConn(cc *conn.Conn, priority policy.EndpointPriority, previous *
 	return c
 }
 
-// penalize reports whether the penalty kind changed.
-func (c *balancerConn) penalize(kind penaltyKind, now time.Time) bool {
-	previous := c.penaltyAt(now)
-	if previous > kind {
-		return false
+func (c *balancerConn) penalize(kind penaltyKind, now time.Time) {
+	if c.penaltyAt(now) > kind {
+		return
 	}
 	p := penalty{kind: kind, until: now.Add(5 * time.Second)}
 	if kind == shutdownPenalty {
 		p.until = now.Add(time.Minute)
 	}
 	c.penalty.Store(&p)
-
-	return previous != kind
 }
 
 func (c *balancerConn) penaltyAt(now time.Time) penaltyKind {
@@ -72,7 +68,7 @@ type connectionsState struct {
 	intN         func(int) int
 	eligible     []*balancerConn
 	active       []*balancerConn
-	candidates   []*balancerConn // Best healthy priority, or the full fallback group before applying the limit.
+	candidates   []*balancerConn
 	roundRobin   *atomic.Uint64
 	expires      time.Time
 }

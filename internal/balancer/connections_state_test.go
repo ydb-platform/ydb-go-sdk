@@ -80,8 +80,9 @@ func TestConnectionsStatePinUsesDiscoveryOrder(t *testing.T) {
 
 	balancer.penalize(selected, failurePenalty)
 	require.Equal(t, failurePenalty, selected.penaltyAt(time.Now()))
-	_, err = balancer.nextConn(pin)
-	require.ErrorIs(t, err, ErrNoEndpoints)
+	selected, err = balancer.nextConn(pin)
+	require.NoError(t, err)
+	require.Equal(t, b.Key(), selected.Endpoint().Key())
 	active, err := balancer.nextConn(ctx)
 	require.NoError(t, err)
 	require.Equal(t, a.Key(), active.Endpoint().Key())
