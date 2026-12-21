@@ -71,6 +71,60 @@ func TestRPCOverloadPreservesNodePin(t *testing.T) {
 	require.NoError(t, rpc(ctx))
 }
 
+func TestOverloadedNodesShareLoad(t *testing.T) {
+	b := newTestBalancer(t, config.New())
+	require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), activeSetEndpoints(1, 2), ""))
+	for _, cc := range b.connections().All() {
+		b.pessimizeOnError(t.Context(), cc, status.Error(codes.ResourceExhausted, "overloaded"))
+	}
+	before := b.connections()
+	b.penalize(before.Next(), overloadPenalty)
+	require.Same(t, before, b.connections(), "renewing overload does not change the candidate group")
+
+	for range 10 {
+		cc, err := b.acquireConn(t.Context())
+		require.NoError(t, err)
+		defer cc.InFlight.Add(-1)
+	}
+	for _, cc := range b.connections().All() {
+		require.EqualValues(t, 5, cc.InFlight.Load())
+	}
+}
+
+func TestOverloadedNodeBeforeFailedNode(t *testing.T) {
+	for _, limit := range []int{0, 1} {
+		p := userBalancers.PreferLocationsWithFallback(userBalancers.RandomChoice(), "local")
+		b := newTestBalancer(t, config.New(config.WithBalancer(userBalancers.WithMaxConnections(p, limit))))
+		require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), locationEndpoints("local", "remote"), ""))
+		local, remote := b.connections().All()[0], b.connections().All()[1]
+		b.penalize(local, overloadPenalty)
+		require.Same(t, remote, b.connections().Next(), "a healthy fallback takes priority over overload")
+		b.pessimizeOnError(t.Context(), local, status.Error(codes.Unavailable, "unavailable"))
+		b.pessimizeOnError(t.Context(), remote, status.Error(codes.ResourceExhausted, "overloaded"))
+
+		selected, err := b.nextConn(t.Context())
+		require.NoError(t, err)
+		require.Same(t, remote, selected)
+		expirePenalties(b, local)
+		selected, err = b.nextConn(t.Context())
+		require.NoError(t, err)
+		require.Same(t, local, selected)
+	}
+}
+
+func TestFailedNodesRotateAcrossConnectionLimit(t *testing.T) {
+	p := userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 2)
+	b := newTestBalancer(t, config.New(config.WithBalancer(p)))
+	b.shuffle = noShuffle
+	require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), activeSetEndpoints(1, 2, 3), ""))
+	for _, cc := range b.connections().All() {
+		b.penalize(cc, failurePenalty)
+	}
+	require.Equal(t, []uint32{1, 2}, activeNodeIDs(b))
+	b.penalize(b.connections().connByNodeID[2], failurePenalty)
+	require.Equal(t, []uint32{3, 1}, activeNodeIDs(b))
+}
+
 func TestRPCRecoversWithOpenStreamAndConnectionLimit(t *testing.T) {
 	endpoints := []endpoint.Endpoint{
 		endpoint.New(startDynamicDiscoveryServer(t, []uint32{1}).endpoint(), endpoint.WithID(1)),

@@ -142,11 +142,17 @@ func TestSessionPenalties(t *testing.T) {
 	ctx := t.Context()
 	create := PenalizeOnSessionCreate(ctx)
 	implicit := PenalizeOnImplicitQuery(ctx)
-	for _, code := range []Ydb.StatusIds_StatusCode{Ydb.StatusIds_OVERLOADED, Ydb.StatusIds_UNAVAILABLE} {
-		err := xerrors.WithStackTrace(xerrors.Operation(xerrors.WithStatusCode(code)))
+	for _, tt := range []struct {
+		code    Ydb.StatusIds_StatusCode
+		penalty penaltyKind
+	}{
+		{Ydb.StatusIds_OVERLOADED, overloadPenalty},
+		{Ydb.StatusIds_UNAVAILABLE, failurePenalty},
+	} {
+		err := xerrors.WithStackTrace(xerrors.Operation(xerrors.WithStatusCode(tt.code)))
 		require.Equal(t, noPenalty, penaltyForError(ctx, err))
-		require.Equal(t, failurePenalty, penaltyForError(create, err))
-		require.Equal(t, failurePenalty, penaltyForError(implicit, err))
+		require.Equal(t, tt.penalty, penaltyForError(create, err))
+		require.Equal(t, tt.penalty, penaltyForError(implicit, err))
 	}
 	for _, ctx := range []context.Context{ctx, create, implicit} {
 		require.Equal(t, noPenalty, penaltyForError(ctx, context.Canceled))

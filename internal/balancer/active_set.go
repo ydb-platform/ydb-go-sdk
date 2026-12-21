@@ -44,19 +44,28 @@ func (b *Balancer) selectActive(s *connectionsState, now time.Time) {
 	s.active = make([]*balancerConn, 0, limit)
 	s.expires = time.Time{}
 	s.candidates = nil
+	best := overloadPenalty
 	for _, cc := range s.eligible {
+		kind := noPenalty
 		if p := cc.penalty.Load(); p != nil && now.Before(p.until) {
+			kind = p.kind
 			if s.expires.IsZero() || p.until.Before(s.expires) {
 				s.expires = p.until
 			}
-
+		}
+		// The first healthy node displaces all overloaded candidates, even across locations.
+		if kind < best {
+			best = kind
+			s.active = s.active[:0]
+		}
+		if kind != best || len(s.active) == limit {
 			continue
 		}
 		s.active = append(s.active, cc)
 		if cc.priority.Priority == s.active[0].priority.Priority {
 			s.candidates = s.active
 		}
-		if len(s.active) == limit {
+		if best == noPenalty && len(s.active) == limit {
 			// A recovered peer need not displace a healthy node of the same priority.
 			if cc.priority.Priority == s.eligible[0].priority.Priority {
 				s.expires = time.Time{}

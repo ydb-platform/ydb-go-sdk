@@ -311,6 +311,47 @@ func TestCreateSessionAttachWaitContextRace(t *testing.T) {
 	}, xtest.StopAfter(time.Second))
 }
 
+func TestSessionCoreShutdownOnAttach(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		msg     *Ydb_Query.SessionState
+		err     error
+		penalty error
+	}{
+		{
+			name: "NodeShutdown",
+			msg: &Ydb_Query.SessionState{SessionHint: &Ydb_Query.SessionState_NodeShutdown{
+				NodeShutdown: &Ydb_Query.NodeShutdownHint{},
+			}},
+			err:     conn.ErrNodeShutdown,
+			penalty: conn.ErrNodeShutdown,
+		},
+		{
+			name: "SessionShutdown",
+			msg: &Ydb_Query.SessionState{SessionHint: &Ydb_Query.SessionState_SessionShutdown{
+				SessionShutdown: &Ydb_Query.SessionShutdownHint{},
+			}},
+			err: errSessionShutdownHint,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			client := NewMockQueryServiceClient(ctrl)
+			stream := NewMockQueryService_AttachSessionClient(ctrl)
+			var penalty error
+			stubAttachStreamContextWith(conn.WithPenaltyCallback(t.Context(), func(err error) {
+				penalty = err
+			}), stream)
+			client.EXPECT().AttachSession(gomock.Any(), gomock.Any()).Return(stream, nil)
+			stream.EXPECT().Recv().Return(tt.msg, nil)
+
+			core := &sessionCore{Client: client, Trace: &trace.Query{}}
+			require.ErrorIs(t, core.attach(t.Context(), t.Context()), tt.err)
+			require.ErrorIs(t, penalty, tt.penalty)
+		})
+	}
+}
+
 func TestSessionCoreClosedReasons(t *testing.T) {
 	tests := []struct {
 		name   string

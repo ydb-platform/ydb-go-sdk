@@ -1122,16 +1122,16 @@ func newRPCBalancer(t *testing.T, opts ...grpc.DialOption) *Balancer {
 
 func TestPessimizationOnOverloaded(t *testing.T) {
 	for _, tt := range []struct {
-		name      string
-		status    Ydb.StatusIds_StatusCode
-		deadline  bool
-		penalized bool
+		name     string
+		status   Ydb.StatusIds_StatusCode
+		deadline bool
+		penalty  penaltyKind
 	}{
-		{"success", Ydb.StatusIds_SUCCESS, false, false},
-		{"overloaded", Ydb.StatusIds_OVERLOADED, false, true},
-		{"not found", Ydb.StatusIds_NOT_FOUND, false, false},
-		{"unavailable", Ydb.StatusIds_UNAVAILABLE, false, true},
-		{"deadline", 0, true, true},
+		{"success", Ydb.StatusIds_SUCCESS, false, noPenalty},
+		{"overloaded", Ydb.StatusIds_OVERLOADED, false, overloadPenalty},
+		{"not found", Ydb.StatusIds_NOT_FOUND, false, noPenalty},
+		{"unavailable", Ydb.StatusIds_UNAVAILABLE, false, failurePenalty},
+		{"deadline", 0, true, failurePenalty},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			b := newRPCBalancer(t, grpc.WithUnaryInterceptor(func(
@@ -1157,15 +1157,23 @@ func TestPessimizationOnOverloaded(t *testing.T) {
 					require.True(t, xerrors.IsOperationError(err, tt.status))
 				}
 				cc := b.connections().connByNodeID[id]
-				require.Equal(t, tt.penalized, cc.penaltyAt(time.Now()) == failurePenalty)
+				require.Equal(t, tt.penalty, cc.penaltyAt(time.Now()))
 				require.Zero(t, cc.InFlight.Load())
+				if tt.penalty == overloadPenalty {
+					pinned, err := b.nextConn(userBalancers.WithNodeID(t.Context(), id))
+					require.NoError(t, err)
+					require.Same(t, cc, pinned)
+					pinned, err = b.nextConn(endpoint.WithNodeID(t.Context(), id, endpoint.WithFallback(false)))
+					require.NoError(t, err)
+					require.Same(t, cc, pinned)
+				}
 				selected, err := b.nextConn(t.Context())
 				require.NoError(t, err)
-				if tt.penalized && id == 1 {
+				if tt.penalty != noPenalty && id == 1 {
 					require.EqualValues(t, 2, selected.NodeID())
 				}
-				if tt.penalized && id == 2 {
-					require.Equal(t, failurePenalty, selected.penaltyAt(time.Now()))
+				if tt.penalty != noPenalty && id == 2 {
+					require.Equal(t, tt.penalty, selected.penaltyAt(time.Now()))
 				}
 			}
 		})
@@ -1227,7 +1235,7 @@ func TestStreamErrorsPenalizeConnection(t *testing.T) {
 				err = stream.RecvMsg(nil)
 			}
 			require.ErrorIs(t, err, overloaded)
-			require.Equal(t, failurePenalty, b.connections().connByNodeID[1].penaltyAt(time.Now()))
+			require.Equal(t, overloadPenalty, b.connections().connByNodeID[1].penaltyAt(time.Now()))
 			selected, err := b.nextConn(t.Context())
 			require.NoError(t, err)
 			require.EqualValues(t, 2, selected.NodeID())

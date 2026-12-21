@@ -30,9 +30,13 @@ func penaltyForError(ctx context.Context, err error, ignoreCodes ...grpcCodes.Co
 	if creatingSession && xerrors.Is(err, context.DeadlineExceeded) {
 		return failurePenalty
 	}
-	if (creatingSession || ctx.Value(ctxImplicitQuery{}) != nil) &&
-		xerrors.IsOperationError(err, Ydb.StatusIds_OVERLOADED, Ydb.StatusIds_UNAVAILABLE) {
-		return failurePenalty
+	if creatingSession || ctx.Value(ctxImplicitQuery{}) != nil {
+		if xerrors.IsOperationError(err, Ydb.StatusIds_OVERLOADED) {
+			return overloadPenalty
+		}
+		if xerrors.IsOperationError(err, Ydb.StatusIds_UNAVAILABLE) {
+			return failurePenalty
+		}
 	}
 
 	transport := xerrors.TransportError(err)
