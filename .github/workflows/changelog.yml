@@ -18,10 +18,8 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - name: Check new changelog fragments
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          changes=$(git diff --name-status --no-renames "$BASE_SHA" HEAD -- CHANGELOG.md changelog.d)
+          changes=$(git diff --name-status --no-renames HEAD^1 HEAD -- CHANGELOG.md changelog.d)
           if [[ -z "$changes" ]]; then
             echo "Add a new changelog.d/<number>.feature.md or changelog.d/<number>.bugfix.md file. See CONTRIBUTING.md."
             exit 1
