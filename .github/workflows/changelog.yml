@@ -6,17 +6,35 @@ jobs:
   changelog:
     name: changelog
     permissions:
-      pull-requests: read
+      contents: read
     concurrency:
       group: changelog-${{ github.ref }}
       cancel-in-progress: true
     if: (!contains(github.event.pull_request.labels.*.name, 'no changelog'))
     runs-on: ubuntu-latest
     steps:
-      - name: Changelog updated
-        uses: Zomzog/changelog-checker@v1.3.0
+      - uses: actions/checkout@v4
         with:
-          fileName: CHANGELOG.md
-          checkNotification: Simple
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check new changelog fragments
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          changes=$(git diff --name-status --no-renames "$BASE_SHA" HEAD -- CHANGELOG.md changelog.d)
+          if [[ -z "$changes" ]]; then
+            echo "Add a new changelog.d/<number>.feature.md or changelog.d/<number>.bugfix.md file. See CONTRIBUTING.md."
+            exit 1
+          fi
+          fragment='^changelog\.d/([1-9][0-9]*|\+[0-9a-f]+)\.(feature|bugfix)(\.[1-9][0-9]*)?\.md$'
+          while IFS=$'\t' read -r status path; do
+            if [[ "$status" != A || ! "$path" =~ $fragment ]]; then
+              echo "Unexpected change to $path. Only new changelog fragments are allowed. See CONTRIBUTING.md."
+              exit 1
+            fi
+            if [[ -L "$path" || ! -f "$path" ]] || ! grep -q '[^[:space:]]' "$path" ||
+               grep -Eq '^[[:space:]]*(#+|[-*+])([[:space:]]|$)' "$path"; then
+              echo "$path must contain a change description without a heading or bullet."
+              exit 1
+            fi
+          done <<< "$changes"
