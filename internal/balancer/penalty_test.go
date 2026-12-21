@@ -2,6 +2,7 @@ package balancer
 
 import (
 	"context"
+	"fmt"
 	"path"
 	"sync/atomic"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
+	"github.com/ydb-platform/ydb-go-sdk/v3/retry"
 )
 
 func TestPenaltyTTL(t *testing.T) {
@@ -82,28 +84,59 @@ func TestPenalizedNodesShareLoad(t *testing.T) {
 			b := newTestBalancer(t, config.New(config.WithBalancer(p)))
 			require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), locationEndpoints("local", "remote"), ""))
 			for _, cc := range b.connections().All() {
-				b.pessimizeOnError(t.Context(), cc, status.Error(code, "node failed"))
+				require.Error(t, b.pessimizeOnError(t.Context(), cc, status.Error(code, "node failed")))
 			}
 
 			first, second := b.connections().All()[0], b.connections().All()[1]
-			for _, busy := range []*balancerConn{first, second} {
-				busy.InFlight.Add(1)
-				errs := make(chan error, 10)
-				for range 10 {
-					go func() {
-						_, err := b.acquireConn(t.Context())
-						errs <- err
-					}()
+			if code == codes.ResourceExhausted {
+				for _, busy := range []*balancerConn{first, second} {
+					busy.InFlight.Store(20)
+					for range 10 {
+						selected, err := b.acquireConn(t.Context())
+						require.NoError(t, err)
+						require.NotSame(t, busy, selected)
+						selected.InFlight.Add(-1)
+					}
+					busy.InFlight.Store(0)
 				}
-				for range 10 {
-					require.NoError(t, <-errs)
-				}
-				busy.InFlight.Add(-1)
-				require.EqualValues(t, 5, first.InFlight.Swap(0))
-				require.EqualValues(t, 5, second.InFlight.Swap(0))
 			}
+			for range 10 {
+				_, err := b.acquireConn(t.Context())
+				require.NoError(t, err)
+			}
+			require.EqualValues(t, 5, first.InFlight.Swap(0))
+			require.EqualValues(t, 5, second.InFlight.Swap(0))
 		})
 	}
+}
+
+func TestIndependentRPCsPreferOverloadedNode(t *testing.T) {
+	ctx := t.Context()
+	var requests []string
+	b := newRPCBalancer(t, grpc.WithUnaryInterceptor(func(
+		_ context.Context, _ string, _, _ any, cc *grpc.ClientConn,
+		_ grpc.UnaryInvoker, _ ...grpc.CallOption,
+	) error {
+		node := path.Base(cc.Target())
+		requests = append(requests, node)
+		if node == "node1:2135" {
+			return status.Error(codes.Unavailable, "down")
+		}
+		if len(requests) <= 3 {
+			return status.Error(codes.ResourceExhausted, "busy")
+		}
+
+		return nil
+	}))
+	rpc := func(ctx context.Context) error { return b.Invoke(ctx, "/test", nil, nil) }
+	require.True(t, xerrors.IsTransportError(rpc(userBalancers.WithNodeID(ctx, 1)), codes.Unavailable))
+	require.True(t, xerrors.IsTransportError(rpc(ctx), codes.ResourceExhausted))
+
+	require.True(t, xerrors.IsTransportError(rpc(ctx), codes.ResourceExhausted))
+	for range 9 {
+		require.NoError(t, rpc(ctx))
+	}
+	require.NotContains(t, requests[2:], "node1:2135")
 }
 
 func TestOverloadedNodeBeforeFailedNode(t *testing.T) {
@@ -114,15 +147,14 @@ func TestOverloadedNodeBeforeFailedNode(t *testing.T) {
 		local, remote := b.connections().All()[0], b.connections().All()[1]
 		b.penalize(local, overloadPenalty)
 		require.Same(t, remote, b.connections().Next(), "a healthy fallback takes priority over overload")
-		b.pessimizeOnError(t.Context(), local, status.Error(codes.Unavailable, "unavailable"))
-		b.pessimizeOnError(t.Context(), remote, status.Error(codes.ResourceExhausted, "overloaded"))
+		b.penalize(local, failurePenalty)
+		b.penalize(remote, overloadPenalty)
 
 		for range 2 {
-			require.Same(t, remote, b.connections().Next(), "keep using the overloaded node until it fails again")
+			require.Same(t, remote, b.connections().Next())
 		}
 		b.penalize(remote, overloadPenalty)
-		require.Same(t, local, b.connections().Next(), "retry the failed node before its penalty expires")
-		if limit != 1 {
+		for range 2 {
 			require.Same(t, remote, b.connections().Next())
 		}
 		expirePenalties(b, local)
@@ -146,23 +178,59 @@ func TestFailedNodesRotateAcrossConnectionLimit(t *testing.T) {
 }
 
 func TestMixedPenaltiesRotateAcrossConnectionLimit(t *testing.T) {
+	ctx := t.Context()
+	var target string
 	p := userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 2)
-	b := newTestBalancer(t, config.New(config.WithBalancer(p)))
+	b := newTestBalancer(t, config.New(config.WithBalancer(p), config.WithGrpcOptions(grpc.WithUnaryInterceptor(func(
+		_ context.Context, _ string, _, _ any, cc *grpc.ClientConn,
+		_ grpc.UnaryInvoker, _ ...grpc.CallOption,
+	) error {
+		target = path.Base(cc.Target())
+		switch target {
+		case "a:2135":
+			return status.Error(codes.ResourceExhausted, "overloaded")
+		case "b:2135":
+			return status.Error(codes.Unavailable, "unavailable")
+		case "d:2135":
+			return nil
+		default:
+			t.Fatalf("unexpected target %s", target)
+
+			return nil
+		}
+	}))))
 	b.shuffle = noShuffle
-	require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), activeSetEndpoints(1, 2, 3, 4), ""))
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{
+		endpoint.New("a:2135", endpoint.WithID(1)),
+		endpoint.New("b:2135", endpoint.WithID(2)),
+		endpoint.New("c:2135", endpoint.WithID(3)),
+		endpoint.New("d:2135", endpoint.WithID(4)),
+	}, ""))
 	b.penalize(b.connections().connByNodeID[2], failurePenalty)
 	for _, id := range []uint32{1, 3, 4} {
 		b.penalize(b.connections().connByNodeID[id], overloadPenalty)
 	}
 	require.Equal(t, []uint32{1, 3}, activeNodeIDs(b))
-	for _, id := range []uint32{1, 2, 3, 4, 1} {
-		cc := b.connections().Next()
-		require.Equal(t, id, cc.NodeID())
-		b.penalize(cc, failurePenalty)
-		require.Len(t, b.connections().active, 2)
-	}
-	b.penalize(b.connections().connByNodeID[1], shutdownPenalty)
-	require.Equal(t, []uint32{2, 3}, activeNodeIDs(b), "a late failure must not advance the active set")
+	b.penalize(b.connections().connByNodeID[3], shutdownPenalty)
+	require.ElementsMatch(t, []uint32{1, 4}, activeNodeIDs(b))
+	b.connections().connByNodeID[4].InFlight.Add(1)
+
+	expected := []string{"a:2135", "b:2135", "d:2135"}
+	attempt := 0
+	require.NoError(t, retry.Retry(ctx, func(attemptCtx context.Context) error {
+		cc, err := b.nextConn(ctx)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, cc.NodeID(), "ordinary traffic still prefers the overloaded node")
+		require.ElementsMatch(t, []uint32{1, 4}, activeNodeIDs(b))
+		require.Less(t, attempt, len(expected))
+		err = b.Invoke(attemptCtx, "/test", nil, nil)
+		require.Equal(t, expected[attempt], target)
+		attempt++
+
+		return err
+	}, retry.WithIdempotent(true), retry.WithFastBackoff(zeroPenaltyBackoff{}),
+		retry.WithSlowBackoff(zeroPenaltyBackoff{})))
+	require.Equal(t, len(expected), attempt)
 }
 
 func TestShutdownNodeStaysOutOfRotation(t *testing.T) {
@@ -175,12 +243,36 @@ func TestShutdownNodeStaysOutOfRotation(t *testing.T) {
 		first, second := b.connections().All()[0], b.connections().All()[1]
 		b.penalize(first, shutdownPenalty)
 		for range 2 {
-			b.pessimizeOnError(t.Context(), second, status.Error(codes.ResourceExhausted, "overloaded"))
+			err := b.pessimizeOnError(t.Context(), second, status.Error(codes.ResourceExhausted, "overloaded"))
+			require.Error(t, err)
+			require.Nil(t, b.connections().retryAfter(err))
 			require.Same(t, second, b.connections().Next())
 		}
 		b.penalize(second, failurePenalty)
 		require.Same(t, second, b.connections().Next())
 	}
+}
+
+func TestRetryAfterDiscovery(t *testing.T) {
+	ctx := t.Context()
+	b := newTestBalancer(t, config.New())
+	nodes := activeSetEndpoints(1, 2)
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, nodes, ""))
+	first := b.connections().connByNodeID[1]
+	err := b.pessimizeOnError(ctx, first, status.Error(codes.ResourceExhausted, "busy"))
+	require.Error(t, err)
+	require.Nil(t, b.connections().retryAfter(err), "healthy endpoints take priority")
+
+	b.penalize(b.connections().connByNodeID[2], failurePenalty)
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, nodes, ""))
+	s := b.connections()
+	require.Nil(t, s.retryAfter(retry.RetryableError(context.DeadlineExceeded)))
+	require.Same(t, s.connByNodeID[2], s.retryAfter(fmt.Errorf("wrapped: %w", err)))
+
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, nodes[1:], ""))
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, nodes, ""))
+	b.penalize(b.connections().connByNodeID[1], overloadPenalty)
+	require.Nil(t, b.connections().retryAfter(err), "a rejoined endpoint has a new penalty")
 }
 
 func TestShutdownDuringRoundRobin(t *testing.T) {
@@ -220,23 +312,30 @@ func TestRPCRecoversWithOpenStreamAndConnectionLimit(t *testing.T) {
 	const overloaded, unavailable = Ydb.StatusIds_OVERLOADED, Ydb.StatusIds_UNAVAILABLE
 	for _, test := range []struct {
 		name       string
+		limit      int
 		streamNode int
 		first      Ydb.StatusIds_StatusCode
 		second     Ydb.StatusIds_StatusCode
 	}{
-		{"unavailable/first node", 0, 0, 0},
-		{"unavailable/second node", 1, 0, 0},
-		{"overloaded/first node", 0, overloaded, overloaded},
-		{"overloaded/second node", 1, overloaded, overloaded},
-		{"first node overloaded", 1, overloaded, unavailable},
-		{"second node overloaded", 0, unavailable, overloaded},
+		{"unavailable/first node", 0, 0, 0, 0},
+		{"unavailable/first node", 1, 0, 0, 0},
+		{"unavailable/second node", 0, 1, 0, 0},
+		{"unavailable/second node", 1, 1, 0, 0},
+		{"overloaded/first node", 0, 0, overloaded, overloaded},
+		{"overloaded/first node", 1, 0, overloaded, overloaded},
+		{"overloaded/second node", 0, 1, overloaded, overloaded},
+		{"overloaded/second node", 1, 1, overloaded, overloaded},
+		{"first node overloaded", 0, 1, overloaded, unavailable},
+		{"first node overloaded", 1, 1, overloaded, unavailable},
+		{"second node overloaded", 0, 0, unavailable, overloaded},
+		{"second node overloaded", 1, 0, unavailable, overloaded},
 	} {
-		t.Run(test.name, func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s/limit=%d", test.name, test.limit), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			var recovered, target string
 			b := newTestBalancer(t, config.New(
-				config.WithBalancer(userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 1)),
+				config.WithBalancer(userBalancers.WithMaxConnections(userBalancers.RandomChoice(), test.limit)),
 				config.WithGrpcOptions(grpc.WithTransportCredentials(insecure.NewCredentials()),
 					grpc.WithUnaryInterceptor(func(
 						_ context.Context, _ string, _, reply any, cc *grpc.ClientConn,
@@ -270,7 +369,7 @@ func TestRPCRecoversWithOpenStreamAndConnectionLimit(t *testing.T) {
 			require.NoError(t, err)
 
 			client := Ydb_Query_V1.NewQueryServiceClient(b)
-			rpc := func() error {
+			rpc := func(ctx context.Context) error {
 				_, err := client.CreateSession(PenalizeOnSessionCreate(ctx), &Ydb_Query.CreateSessionRequest{})
 
 				return err
@@ -282,19 +381,31 @@ func TestRPCRecoversWithOpenStreamAndConnectionLimit(t *testing.T) {
 
 				return xerrors.IsTransportError(err, codes.Unavailable)
 			}
-			for _, ep := range endpoints {
-				require.True(t, isFailure(rpc()))
-				require.Equal(t, ep.Address(), target)
+			order := []int{0, 1}
+			if test.limit == 0 && test.streamNode == 0 {
+				order = []int{1, 0}
+			}
+			for _, i := range order {
+				require.True(t, isFailure(rpc(ctx)))
+				require.Equal(t, endpoints[i].Address(), target)
 			}
 
-			recovered = endpoints[test.streamNode].Address()
-			requireRPCRecovery(t, rpc, isFailure)
-			require.NoError(t, rpc())
+			for _, node := range []int{test.streamNode, 1 - test.streamNode} {
+				recovered = endpoints[node].Address()
+				attempts := 0
+				require.NoError(t, retry.Retry(ctx, func(attemptCtx context.Context) error {
+					attempts++
+					require.LessOrEqual(t, attempts, 2)
+					err := rpc(attemptCtx)
+					if err != nil {
+						require.True(t, isFailure(err), "%v", err)
+					}
 
-			recovered = endpoints[1-test.streamNode].Address()
-			require.True(t, isFailure(rpc()))
-			requireRPCRecovery(t, rpc, isFailure)
-			require.NoError(t, rpc())
+					return err
+				}, retry.WithIdempotent(true), retry.WithFastBackoff(zeroPenaltyBackoff{}),
+					retry.WithSlowBackoff(zeroPenaltyBackoff{})))
+				require.Equal(t, recovered, target)
+			}
 		})
 	}
 }
@@ -366,3 +477,7 @@ func requireRPCRecovery(t *testing.T, rpc func() error, isFailure func(error) bo
 	}
 	require.NoError(t, err, "RPC did not reach recovered node within two attempts")
 }
+
+type zeroPenaltyBackoff struct{}
+
+func (zeroPenaltyBackoff) Delay(int) time.Duration { return 0 }

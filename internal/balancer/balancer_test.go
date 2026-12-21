@@ -1171,6 +1171,18 @@ func TestPessimizationOnOverloaded(t *testing.T) {
 					pinned, err = b.nextConn(endpoint.WithNodeID(t.Context(), id, endpoint.WithFallback(false)))
 					require.NoError(t, err)
 					require.Same(t, cc, pinned)
+					for _, mark := range []func(context.Context) context.Context{PenalizeOnSessionCreate, PenalizeOnImplicitQuery} {
+						strict := mark(endpoint.WithNodeID(t.Context(), id, endpoint.WithFallback(false)))
+						selected, err := b.nextConn(strict)
+						require.NoError(t, err)
+						require.Same(t, cc, selected)
+						if id == 1 {
+							soft := mark(userBalancers.WithNodeID(t.Context(), id))
+							selected, err = b.nextConn(soft)
+							require.NoError(t, err)
+							require.EqualValues(t, 2, selected.NodeID())
+						}
+					}
 				}
 				selected, err := b.nextConn(t.Context())
 				require.NoError(t, err)

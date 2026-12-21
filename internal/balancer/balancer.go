@@ -47,21 +47,15 @@ var (
 type streamWrapper struct {
 	grpc.ClientStream
 
-	onErr func(error)
+	onErr func(error) error
 }
 
 func (s *streamWrapper) SendMsg(m any) error {
-	err := s.ClientStream.SendMsg(m)
-	s.onErr(err)
-
-	return err
+	return s.onErr(s.ClientStream.SendMsg(m))
 }
 
 func (s *streamWrapper) RecvMsg(m any) error {
-	err := s.ClientStream.RecvMsg(m)
-	s.onErr(err)
-
-	return err
+	return s.onErr(s.ClientStream.RecvMsg(m))
 }
 
 type Balancer struct {
@@ -443,7 +437,7 @@ func (b *Balancer) NewStream(
 		}
 		stream = &streamWrapper{
 			ClientStream: inner,
-			onErr:        func(err error) { b.pessimizeOnError(ctx, cc, err) },
+			onErr:        func(err error) error { return b.pessimizeOnError(ctx, cc, err) },
 		}
 
 		return nil
@@ -454,13 +448,18 @@ func (b *Balancer) NewStream(
 	return stream, nil
 }
 
-func (b *Balancer) pessimizeOnError(ctx context.Context, cc *balancerConn, err error) {
+func (b *Balancer) pessimizeOnError(ctx context.Context, cc *balancerConn, err error) error {
 	if err == nil || xerrors.Is(err, io.EOF) {
-		return
+		return err
 	}
 	if kind := penaltyForError(ctx, err, b.driverConfig.ExcludeGRPCCodesForPessimization()...); kind != noPenalty {
 		b.penalize(cc, kind)
+		if conn.UseWrapping(ctx) {
+			return &penalizedError{error: err, penalty: cc.penalty}
+		}
 	}
+
+	return err
 }
 
 func (b *Balancer) wrapCall(ctx context.Context, f func(ctx context.Context, cc *balancerConn) error) error {
@@ -476,7 +475,7 @@ func (b *Balancer) wrapCall(ctx context.Context, f func(ctx context.Context, cc 
 			b.penalize(cc, failurePenalty)
 		}
 	}), cc)
-	b.pessimizeOnError(ctx, cc, err)
+	err = b.pessimizeOnError(ctx, cc, err)
 	if err == nil || !conn.UseWrapping(ctx) {
 		return err
 	}
@@ -531,7 +530,7 @@ func (b *Balancer) selectConnection(ctx context.Context) (*balancerConn, error) 
 	if nodeID, ok := endpoint.ContextNodeID(ctx); ok {
 		connection := state.connByNodeID[nodeID]
 		fallback := endpoint.ContextFallback(ctx)
-		if connection != nil && (!fallback || connection.penaltyAt(time.Now()) < failurePenalty) {
+		if connection != nil && (!fallback || connection.acceptsPin(ctx)) {
 			return connection, nil
 		}
 		if !fallback {
@@ -543,6 +542,11 @@ func (b *Balancer) selectConnection(ctx context.Context) (*balancerConn, error) 
 			state = b.refresh(state, time.Now(), nil)
 		}
 		b.mu.Unlock()
+	}
+	if !state.expires.IsZero() {
+		if next := state.retryAfter(xcontext.PreviousError(ctx)); next != nil {
+			return next, nil
+		}
 	}
 	c := state.Next()
 	if c == nil {
@@ -573,11 +577,12 @@ func (b *Balancer) penalize(cc *balancerConn, kind penaltyKind) {
 		return
 	}
 	now := time.Now()
+	previous := current.penaltyAt(now)
 	current.penalize(kind, now)
 	if !slices.Contains(s.active, current) {
 		return
 	}
-	if s.roundRobin != nil && kind != shutdownPenalty && s.fullRotation(now) {
+	if kind <= previous && s.fullRotation(previous, now) {
 		return
 	}
 	b.refresh(s, now, current)

@@ -23,13 +23,13 @@ func (b *Balancer) orderEndpoints(s *connectionsState) {
 	})
 }
 
-func (s *connectionsState) fullRotation(now time.Time) bool {
+func (s *connectionsState) fullRotation(kind penaltyKind, now time.Time) bool {
 	if len(s.active) == len(s.eligible) {
 		return true
 	}
 	available := 0
 	for _, cc := range s.eligible {
-		if cc.penaltyAt(now) != shutdownPenalty {
+		if cc.penaltyAt(now) == kind {
 			available++
 		}
 	}
@@ -71,23 +71,25 @@ func (b *Balancer) selectActive(s *connectionsState, now time.Time, failed *bala
 		return
 	}
 
-	// After another failure, rotate through both overloaded and failed nodes.
-	// Use shutting-down nodes only if all eligible nodes are shutting down.
 	start := 0
-	if s.roundRobin != nil && failed != nil {
+	if failed != nil {
 		start = slices.Index(s.eligible, failed) + 1
-		best = max(best, failurePenalty)
 	}
 	s.active = make([]*balancerConn, 0, limit)
-	s.roundRobin = new(atomic.Uint64)
 	for i := range s.eligible {
 		cc := s.eligible[(start+i)%len(s.eligible)]
-		if cc.penaltyAt(now) <= best {
+		if cc.penaltyAt(now) == best {
 			s.active = append(s.active, cc)
 			if len(s.active) == limit {
 				break
 			}
 		}
+	}
+	if best == overloadPenalty {
+		s.roundRobin = nil
+		s.candidates = s.active
+	} else {
+		s.roundRobin = new(atomic.Uint64)
 	}
 }
 
