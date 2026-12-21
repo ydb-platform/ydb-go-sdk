@@ -33,6 +33,13 @@ There are many ways to contribute to the YDB Go SDK project, regardless of your 
 - Comment on the issue to let others know you're working on it
 - Submit a Pull Request with your solution
 
+For each user-facing change, add a Markdown file in `changelog.d/` using the issue or PR number,
+such as `123.feature.md` or `123.bugfix.md`. For another entry of the same type, use `123.bugfix.1.md`.
+If you don't have a number yet, `towncrier create +.bugfix.md` or `towncrier create +.feature.md` generates a unique filename.
+Write the entry in English in the past tense, without a heading or bullet, for example
+`Fixed a panic when closing a topic reader.` The release workflow updates `CHANGELOG.md`.
+Internal-only changes can use the `no changelog` label.
+
 ### 👀 Review Pull Requests
 - Help review [open pull requests](https://github.com/ydb-platform/ydb-go-sdk/pulls)
 - Test proposed changes locally
