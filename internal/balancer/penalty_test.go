@@ -331,9 +331,19 @@ func TestRPCRecoversWithOpenStreamAndConnectionLimit(t *testing.T) {
 				require.True(t, isFailure(rpc()))
 				require.Equal(t, endpoints[1].Address(), target)
 			}
+			node := b.connections().All()[test.streamNode]
+			before := node.penalty.Load()
 			require.NoError(t, rpc())
 			require.Equal(t, recovered, target)
+			require.Equal(t, before.kind, node.penaltyAt(time.Now()))
+			require.Equal(t, before.until, node.penalty.Load().until)
+
+			recovered = ""
+			require.True(t, isFailure(rpc()))
+			recovered = node.Address()
+			require.Equal(t, recovered, target)
 			require.NoError(t, rpc())
+			require.Equal(t, recovered, target)
 
 			recovered = endpoints[1-test.streamNode].Address()
 			require.True(t, isFailure(rpc()))
@@ -341,6 +351,49 @@ func TestRPCRecoversWithOpenStreamAndConnectionLimit(t *testing.T) {
 			require.NoError(t, rpc())
 		})
 	}
+}
+
+func TestPenaltyStreakWithConnectionLimit(t *testing.T) {
+	ctx := t.Context()
+	var duringRPC func()
+	b := newTestBalancer(t, config.New(
+		config.WithBalancer(userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 1)),
+		config.WithGrpcOptions(grpc.WithUnaryInterceptor(func(
+			context.Context, string, any, any, *grpc.ClientConn, grpc.UnaryInvoker, ...grpc.CallOption,
+		) error {
+			if duringRPC != nil {
+				duringRPC()
+			}
+
+			return nil
+		})),
+	))
+	b.shuffle = noShuffle
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, activeSetEndpoints(1, 2), ""))
+	first, second := b.connections().All()[0], b.connections().All()[1]
+	b.penalize(first, overloadPenalty)
+	b.penalize(second, overloadPenalty)
+	require.NoError(t, b.Invoke(userBalancers.WithNodeID(ctx, 2), "/session", nil, nil))
+	b.penalize(second, overloadPenalty)
+	require.Same(t, first, b.connections().Next(), "a pinned success must not hide persistent overload")
+
+	b.penalize(second, failurePenalty)
+	b.penalize(first, failurePenalty)
+	require.Same(t, second, b.connections().Next())
+	until := second.penalty.Load().until
+	require.NoError(t, b.Invoke(ctx, "/test", nil, nil))
+	b.penalize(second, overloadPenalty)
+	require.Same(t, second, b.connections().Next())
+	require.Equal(t, failurePenalty, second.penaltyAt(time.Now()))
+	require.Equal(t, until, second.penalty.Load().until)
+
+	duringRPC = func() { b.penalize(second, overloadPenalty) }
+	require.NoError(t, b.Invoke(ctx, "/test", nil, nil))
+	require.Same(t, first, b.connections().Next())
+	b.penalize(first, failurePenalty)
+	require.Same(t, second, b.connections().Next())
+	b.penalize(second, failurePenalty)
+	require.Same(t, first, b.connections().Next(), "a late success must not interrupt a newer failure streak")
 }
 
 func TestRPCRecoversAfterConcurrentFailuresWithConnectionLimit(t *testing.T) {

@@ -31,7 +31,7 @@ func (b *Balancer) selectActive(s *connectionsState, now time.Time, start int) {
 	best := shutdownPenalty
 	for _, cc := range s.eligible {
 		p := cc.penalty.Load()
-		if p == nil || !now.Before(p.until) {
+		if !p.active(now) {
 			best = noPenalty
 
 			continue

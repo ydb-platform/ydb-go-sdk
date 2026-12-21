@@ -80,7 +80,7 @@ type Balancer struct {
 	connectionsState atomic.Pointer[connectionsState]
 	shuffle          func(int, func(int, int))
 
-	// mu serializes discovery, penalty updates and shutdown.
+	// mu serializes discovery, penalty assignment and shutdown.
 	mu sync.Mutex
 }
 
@@ -420,7 +420,18 @@ func (b *Balancer) Invoke(
 	return b.wrapCall(ctx, func(ctx context.Context, cc *balancerConn) error {
 		defer cc.InFlight.Add(-1)
 
-		return cc.Invoke(ctx, method, args, reply, opts...)
+		p := cc.penalty.Load()
+		err := cc.Invoke(ctx, method, args, reply, opts...)
+		if err != nil || p == nil || p.succeeded || p.kind == shutdownPenalty {
+			return err
+		}
+		if _, pinned := endpoint.ContextNodeID(ctx); !pinned && b.policy.MaxConnections() > 0 {
+			next := *p
+			next.succeeded = true
+			cc.penalty.CompareAndSwap(p, &next)
+		}
+
+		return nil
 	})
 }
 
@@ -573,16 +584,15 @@ func (b *Balancer) penalize(cc *balancerConn, kind penaltyKind) {
 		return
 	}
 	now := time.Now()
-	previous := current.penaltyAt(now)
-	current.penalize(kind, now)
+	previous := current.penalize(kind, now)
 	if !slices.Contains(s.active, current) {
 		return
 	}
-	if kind <= previous && (b.policy.MaxConnections() == 0 || len(s.active) == len(s.eligible)) {
+	if kind <= previous.kind && (b.policy.MaxConnections() == 0 || len(s.active) == len(s.eligible)) {
 		return
 	}
 	start := slices.Index(s.eligible, current)
-	if previous != noPenalty {
+	if previous.kind != noPenalty && !previous.succeeded {
 		start++
 	}
 	b.refresh(s, now, start)

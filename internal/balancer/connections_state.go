@@ -21,8 +21,13 @@ const (
 )
 
 type penalty struct {
-	kind  penaltyKind
-	until time.Time
+	kind      penaltyKind
+	succeeded bool
+	until     time.Time
+}
+
+func (p *penalty) active(now time.Time) bool {
+	return p != nil && now.Before(p.until)
 }
 
 type balancerConn struct {
@@ -43,19 +48,22 @@ func newBalancerConn(cc *conn.Conn, priority policy.EndpointPriority, previous *
 	return c
 }
 
-func (c *balancerConn) penalize(kind penaltyKind, now time.Time) {
-	if c.penaltyAt(now) > kind {
-		return
-	}
+func (c *balancerConn) penalize(kind penaltyKind, now time.Time) penalty {
 	p := penalty{kind: kind, until: now.Add(5 * time.Second)}
-	if kind == shutdownPenalty {
+	if old := c.penalty.Load(); old.active(now) && old.kind > kind {
+		p.kind, p.until = old.kind, old.until
+	} else if kind == shutdownPenalty {
 		p.until = now.Add(time.Minute)
 	}
-	c.penalty.Store(&p)
+	if previous := c.penalty.Swap(&p); previous.active(now) {
+		return *previous
+	}
+
+	return penalty{}
 }
 
 func (c *balancerConn) penaltyAt(now time.Time) penaltyKind {
-	if p := c.penalty.Load(); p != nil && now.Before(p.until) {
+	if p := c.penalty.Load(); p.active(now) {
 		return p.kind
 	}
 
