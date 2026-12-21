@@ -572,24 +572,19 @@ func (b *Balancer) penalize(cc *balancerConn, kind penaltyKind) {
 		return
 	}
 	now := time.Now()
-	renewingOverload := kind == overloadPenalty && current.penaltyAt(now) == overloadPenalty
-	current.penalize(kind, now)
-	if renewingOverload || (len(s.candidates) == 0 && len(s.active) == len(s.eligible)) {
-		return
-	}
-	if !slices.Contains(s.active, current) {
-		return
-	}
-	if len(s.candidates) > 0 {
-		b.refresh(s, now)
-	} else {
-		// All nodes have failed. Move past the failed node, keeping the connection limit.
-		next := *s
-		start := (slices.Index(s.eligible, current) + 1) % len(s.eligible)
-		next.active = s.eligible[start:min(start+len(s.active), len(s.eligible))]
-		if len(next.active) < len(s.active) {
-			next.active = slices.Concat(next.active, s.eligible[:len(s.active)-len(next.active)])
+	if current.penalize(kind, now) {
+		if slices.Contains(s.active, current) || slices.Contains(s.candidates, current) {
+			b.refresh(s, now)
 		}
-		b.connectionsState.Store(&next)
+
+		return
 	}
+	if s.roundRobin == nil || len(s.active) == len(s.candidates) || !slices.Contains(s.active, current) {
+		return
+	}
+
+	next := *s
+	start := (slices.Index(s.candidates, current) + 1) % len(s.candidates)
+	next.selectFallback(start, len(s.active))
+	b.connectionsState.Store(&next)
 }

@@ -326,8 +326,6 @@ func TestConnectionsStatePessimizeAndLastResort(t *testing.T) {
 	second := electorConnection(t, "second", 2, false)
 	s := makeConnectionsState([]*balancerConn{first, second})
 
-	s.intN = func(int) int { return 0 }
-
 	now := time.Now()
 	first.penalize(shutdownPenalty, now)
 	(&Balancer{}).selectActive(s, now)
@@ -336,14 +334,14 @@ func TestConnectionsStatePessimizeAndLastResort(t *testing.T) {
 
 	second.penalize(failurePenalty, now.Add(time.Second))
 	(&Balancer{}).selectActive(s, now)
-	require.Empty(t, s.candidates)
 	require.Len(t, s.active, 2)
-	selected = s.Next()
-	require.Same(t, first, selected)
 	first.InFlight.Store(1)
 	require.Same(t, first, s.Next())
-	first.penalize(failurePenalty, now.Add(2*time.Second))
-	(&Balancer{}).selectActive(s, now)
+	require.Same(t, second, s.Next())
+	require.Same(t, first, s.Next())
+
+	(&Balancer{}).selectActive(s, now.Add(time.Minute))
+	require.Same(t, second, s.Next())
 	require.Same(t, second, s.Next())
 }
 
@@ -403,10 +401,8 @@ func TestConnectionsStatePenalizedPriorityDoesNotCollideWithHealthyMaxPriority(t
 	now := time.Now()
 	healthy.penalize(failurePenalty, now.Add(time.Second))
 	(&Balancer{}).selectActive(s, now)
-	require.Empty(t, s.candidates)
 	require.Len(t, s.active, 2)
-	selected = s.Next()
-	require.Same(t, penalized, selected)
+	require.ElementsMatch(t, []*balancerConn{healthy, penalized}, []*balancerConn{s.Next(), s.Next()})
 }
 
 func TestConnectionsStateChoosesLessBusyConnection(t *testing.T) {

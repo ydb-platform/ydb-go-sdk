@@ -1662,9 +1662,10 @@ func TestUserBalancerConfigurations(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			balancer := userConfiguredBalancer(test.option, test.connections, test.selfLocation)
-			candidates := balancer.connections().candidates
-			if len(candidates) == 0 {
-				candidates = balancer.connections().active
+			state := balancer.connections()
+			candidates := state.candidates
+			if state.roundRobin != nil {
+				candidates = state.active
 			}
 			ids := make([]uint32, len(candidates))
 			for i, candidate := range candidates {

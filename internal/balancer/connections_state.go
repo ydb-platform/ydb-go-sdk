@@ -20,8 +20,8 @@ const (
 )
 
 type penalty struct {
-	kind        penaltyKind
-	last, until time.Time
+	kind  penaltyKind
+	until time.Time
 }
 
 type balancerConn struct {
@@ -42,15 +42,19 @@ func newBalancerConn(cc *conn.Conn, priority policy.EndpointPriority, previous *
 	return c
 }
 
-func (c *balancerConn) penalize(kind penaltyKind, now time.Time) {
-	p := penalty{kind: kind, last: now, until: now.Add(5 * time.Second)}
+// penalize reports whether the penalty kind changed.
+func (c *balancerConn) penalize(kind penaltyKind, now time.Time) bool {
+	previous := c.penaltyAt(now)
+	if previous > kind {
+		return false
+	}
+	p := penalty{kind: kind, until: now.Add(5 * time.Second)}
 	if kind == shutdownPenalty {
 		p.until = now.Add(time.Minute)
 	}
-	if old := c.penalty.Load(); old != nil && old.kind > kind && now.Before(old.until) {
-		p.kind, p.until = old.kind, old.until
-	}
 	c.penalty.Store(&p)
+
+	return previous != kind
 }
 
 func (c *balancerConn) penaltyAt(now time.Time) penaltyKind {
@@ -68,7 +72,8 @@ type connectionsState struct {
 	intN         func(int) int
 	eligible     []*balancerConn
 	active       []*balancerConn
-	candidates   []*balancerConn
+	candidates   []*balancerConn // Best healthy priority, or the full fallback group before applying the limit.
+	roundRobin   *atomic.Uint64
 	expires      time.Time
 }
 
@@ -117,10 +122,10 @@ func (s *connectionsState) byKey(key endpoint.Key) *balancerConn {
 }
 
 func (s *connectionsState) Next() *balancerConn {
-	candidates := s.candidates
-	if len(candidates) == 0 {
-		candidates = s.active
+	if s.roundRobin != nil {
+		return s.active[(s.roundRobin.Add(1)-1)%uint64(len(s.active))]
 	}
+	candidates := s.candidates
 	switch len(candidates) {
 	case 0:
 		return nil
@@ -133,12 +138,7 @@ func (s *connectionsState) Next() *balancerConn {
 		second++
 	}
 	a, b := candidates[first], candidates[second]
-	if len(s.candidates) == 0 {
-		// When every node failed, a long-lived stream must not prevent a retry.
-		if b.penalty.Load().last.Before(a.penalty.Load().last) {
-			return b
-		}
-	} else if b.InFlight.Load() < a.InFlight.Load() {
+	if b.InFlight.Load() < a.InFlight.Load() {
 		return b
 	}
 

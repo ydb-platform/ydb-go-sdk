@@ -3,6 +3,7 @@ package balancer
 import (
 	"cmp"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
@@ -44,28 +45,20 @@ func (b *Balancer) selectActive(s *connectionsState, now time.Time) {
 	s.active = make([]*balancerConn, 0, limit)
 	s.expires = time.Time{}
 	s.candidates = nil
-	best := overloadPenalty
+	s.roundRobin = nil
 	for _, cc := range s.eligible {
-		kind := noPenalty
 		if p := cc.penalty.Load(); p != nil && now.Before(p.until) {
-			kind = p.kind
 			if s.expires.IsZero() || p.until.Before(s.expires) {
 				s.expires = p.until
 			}
-		}
-		// The first healthy node displaces all overloaded candidates, even across locations.
-		if kind < best {
-			best = kind
-			s.active = s.active[:0]
-		}
-		if kind != best || len(s.active) == limit {
+
 			continue
 		}
 		s.active = append(s.active, cc)
 		if cc.priority.Priority == s.active[0].priority.Priority {
 			s.candidates = s.active
 		}
-		if best == noPenalty && len(s.active) == limit {
+		if len(s.active) == limit {
 			// A recovered peer need not displace a healthy node of the same priority.
 			if cc.priority.Priority == s.eligible[0].priority.Priority {
 				s.expires = time.Time{}
@@ -74,7 +67,27 @@ func (b *Balancer) selectActive(s *connectionsState, now time.Time) {
 			break
 		}
 	}
-	if len(s.active) == 0 {
-		s.active = s.eligible[:limit]
+	if len(s.active) > 0 || len(s.eligible) == 0 {
+		return
 	}
+
+	// With no healthy nodes, try all locations allowed by the policy.
+	s.candidates = s.active
+	for _, cc := range s.eligible {
+		if cc.penaltyAt(now) == overloadPenalty {
+			s.candidates = append(s.candidates, cc)
+		}
+	}
+	if len(s.candidates) == 0 {
+		s.candidates = s.eligible
+	}
+	s.selectFallback(0, min(limit, len(s.candidates)))
+}
+
+func (s *connectionsState) selectFallback(start, limit int) {
+	s.active = s.candidates[start:min(start+limit, len(s.candidates))]
+	if len(s.active) < limit {
+		s.active = slices.Concat(s.active, s.candidates[:limit-len(s.active)])
+	}
+	s.roundRobin = new(atomic.Uint64)
 }
