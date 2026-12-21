@@ -18,16 +18,18 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - name: Check new changelog fragments
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           changes=$(git diff --name-status --no-renames HEAD^1 HEAD -- CHANGELOG.md changelog.d)
           if [[ -z "$changes" ]]; then
-            echo "Add a new changelog.d/<number>.feature.md or changelog.d/<number>.bugfix.md file. See CONTRIBUTING.md."
+            echo "Add a new changelog.d/$PR_NUMBER.feature.md or changelog.d/$PR_NUMBER.bugfix.md file. See CONTRIBUTING.md."
             exit 1
           fi
-          fragment='^changelog\.d/([1-9][0-9]*|\+[0-9a-f]+)\.(feature|bugfix)(\.[1-9][0-9]*)?\.md$'
+          fragment="^changelog\.d/($PR_NUMBER|\+[0-9a-f]+)\.(feature|bugfix)(\.[1-9][0-9]*)?\.md$"
           while IFS=$'\t' read -r status path; do
             if [[ "$status" != A || ! "$path" =~ $fragment ]]; then
-              echo "Unexpected change to $path. Only new changelog fragments are allowed. See CONTRIBUTING.md."
+              echo "Unexpected change to $path. Add a new fragment for PR #$PR_NUMBER, such as changelog.d/$PR_NUMBER.bugfix.md. See CONTRIBUTING.md."
               exit 1
             fi
             if [[ -L "$path" || ! -f "$path" ]] || ! grep -q '[^[:space:]]' "$path" ||

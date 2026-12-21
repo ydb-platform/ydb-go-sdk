@@ -12,7 +12,7 @@ Internal refactoring, agent docs, or non-observable changes: add PR label **`no 
 ## Format
 
 1. **Past tense verbs**: Added, Fixed, Changed, Removed, Deprecated.
-2. Use the issue or PR number, e.g. `123.feature.md` or `123.bugfix.md`. For another entry of the same type use `123.bugfix.1.md`. Without a number, run `towncrier create +.feature.md` or `towncrier create +.bugfix.md`.
+2. Use the current PR number, e.g. `123.feature.md` or `123.bugfix.md`. For another entry of the same type use `123.bugfix.1.md`. Without a number, run `towncrier create +.feature.md` or `towncrier create +.bugfix.md`.
 3. **No heading, bullet or version number** — these are added at release (`.github/workflows/publish.yml`).
 
 **Do not** edit `CHANGELOG.md` directly — it contains released versions only.
