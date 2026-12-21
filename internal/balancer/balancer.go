@@ -47,15 +47,21 @@ var (
 type streamWrapper struct {
 	grpc.ClientStream
 
-	onErr func(error) error
+	onErr func(error)
 }
 
 func (s *streamWrapper) SendMsg(m any) error {
-	return s.onErr(s.ClientStream.SendMsg(m))
+	err := s.ClientStream.SendMsg(m)
+	s.onErr(err)
+
+	return err
 }
 
 func (s *streamWrapper) RecvMsg(m any) error {
-	return s.onErr(s.ClientStream.RecvMsg(m))
+	err := s.ClientStream.RecvMsg(m)
+	s.onErr(err)
+
+	return err
 }
 
 type Balancer struct {
@@ -437,7 +443,7 @@ func (b *Balancer) NewStream(
 		}
 		stream = &streamWrapper{
 			ClientStream: inner,
-			onErr:        func(err error) error { return b.pessimizeOnError(ctx, cc, err) },
+			onErr:        func(err error) { b.pessimizeOnError(ctx, cc, err) },
 		}
 
 		return nil
@@ -448,18 +454,13 @@ func (b *Balancer) NewStream(
 	return stream, nil
 }
 
-func (b *Balancer) pessimizeOnError(ctx context.Context, cc *balancerConn, err error) error {
+func (b *Balancer) pessimizeOnError(ctx context.Context, cc *balancerConn, err error) {
 	if err == nil || xerrors.Is(err, io.EOF) {
-		return err
+		return
 	}
 	if kind := penaltyForError(ctx, err, b.driverConfig.ExcludeGRPCCodesForPessimization()...); kind != noPenalty {
 		b.penalize(cc, kind)
-		if conn.UseWrapping(ctx) {
-			return &penalizedError{error: err, penalty: cc.penalty}
-		}
 	}
-
-	return err
 }
 
 func (b *Balancer) wrapCall(ctx context.Context, f func(ctx context.Context, cc *balancerConn) error) error {
@@ -475,7 +476,7 @@ func (b *Balancer) wrapCall(ctx context.Context, f func(ctx context.Context, cc 
 			b.penalize(cc, failurePenalty)
 		}
 	}), cc)
-	err = b.pessimizeOnError(ctx, cc, err)
+	b.pessimizeOnError(ctx, cc, err)
 	if err == nil || !conn.UseWrapping(ctx) {
 		return err
 	}
@@ -543,11 +544,6 @@ func (b *Balancer) selectConnection(ctx context.Context) (*balancerConn, error) 
 		}
 		b.mu.Unlock()
 	}
-	if !state.expires.IsZero() {
-		if next := state.retryAfter(xcontext.PreviousError(ctx)); next != nil {
-			return next, nil
-		}
-	}
 	c := state.Next()
 	if c == nil {
 		return nil, xerrors.WithStackTrace(ErrNoEndpoints)
@@ -582,7 +578,7 @@ func (b *Balancer) penalize(cc *balancerConn, kind penaltyKind) {
 	if !slices.Contains(s.active, current) {
 		return
 	}
-	if kind <= previous && s.fullRotation(previous, now) {
+	if kind <= previous && (b.policy.MaxConnections() == 0 || len(s.active) == len(s.eligible)) {
 		return
 	}
 	b.refresh(s, now, current)

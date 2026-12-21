@@ -349,7 +349,7 @@ func RetryWithResult[T any](ctx context.Context, //nolint:revive,funlen
 			onAttemptDone := gtrace.RetryOnRetryAttempt(options.trace, &attemptCtx,
 				options.call, options.label, options.idempotent, attempts, nextBackoff,
 			)
-			v, err := opWithRecover(xcontext.WithPreviousError(attemptCtx, lastErr), options, op)
+			v, err := opWithRecover(attemptCtx, options, op)
 			onAttemptDone(err)
 			ctx = attemptCtx
 

@@ -2,9 +2,7 @@ package balancer
 
 import (
 	"context"
-	"errors"
 	"math/rand/v2"
-	"slices"
 	"sync/atomic"
 	"time"
 
@@ -71,14 +69,6 @@ func (c *balancerConn) acceptsPin(ctx context.Context) bool {
 		ctx.Value(ctxSessionCreate{}) == nil && ctx.Value(ctxImplicitQuery{}) == nil)
 }
 
-type penalizedError struct {
-	error
-
-	penalty *atomic.Pointer[penalty]
-}
-
-func (e *penalizedError) Unwrap() error { return e.error }
-
 type connectionsState struct {
 	discovered   []*balancerConn
 	connByKey    map[endpoint.Key]*balancerConn
@@ -87,7 +77,6 @@ type connectionsState struct {
 	eligible     []*balancerConn
 	active       []*balancerConn
 	candidates   []*balancerConn
-	roundRobin   *atomic.Uint64
 	expires      time.Time
 }
 
@@ -138,36 +127,7 @@ func (s *connectionsState) byKey(key endpoint.Key) *balancerConn {
 	return s.connByKey[key]
 }
 
-// Only a retry can probe a worse tier while overloaded nodes still answer.
-func (s *connectionsState) retryAfter(err error) *balancerConn {
-	if err == nil || len(s.active) == 0 {
-		return nil
-	}
-	now := time.Now()
-	var previous *penalizedError
-	if s.active[0].penaltyAt(now) == noPenalty || !errors.As(err, &previous) {
-		return nil
-	}
-	i := slices.IndexFunc(s.eligible, func(cc *balancerConn) bool {
-		return cc.penalty == previous.penalty
-	})
-	if i < 0 {
-		return nil
-	}
-	for offset := 1; offset < len(s.eligible); offset++ {
-		next := s.eligible[(i+offset)%len(s.eligible)]
-		if next.penaltyAt(now) != shutdownPenalty {
-			return next
-		}
-	}
-
-	return nil
-}
-
 func (s *connectionsState) Next() *balancerConn {
-	if s.roundRobin != nil {
-		return s.active[(s.roundRobin.Add(1)-1)%uint64(len(s.active))]
-	}
 	candidates := s.candidates
 	switch len(candidates) {
 	case 0:

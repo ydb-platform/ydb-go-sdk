@@ -3,7 +3,6 @@ package balancer
 import (
 	"cmp"
 	"slices"
-	"sync/atomic"
 	"time"
 )
 
@@ -21,20 +20,6 @@ func (b *Balancer) orderEndpoints(s *connectionsState) {
 	slices.SortStableFunc(s.eligible, func(a, b *balancerConn) int {
 		return cmp.Compare(a.priority.Priority, b.priority.Priority)
 	})
-}
-
-func (s *connectionsState) fullRotation(kind penaltyKind, now time.Time) bool {
-	if len(s.active) == len(s.eligible) {
-		return true
-	}
-	available := 0
-	for _, cc := range s.eligible {
-		if cc.penaltyAt(now) == kind {
-			available++
-		}
-	}
-
-	return len(s.active) == available
 }
 
 func (b *Balancer) selectActive(s *connectionsState, now time.Time, failed *balancerConn) {
@@ -60,7 +45,6 @@ func (b *Balancer) selectActive(s *connectionsState, now time.Time, failed *bala
 	s.candidates = nil
 	if best == noPenalty || limit == 0 {
 		s.active = s.healthyNodes(now, limit)
-		s.roundRobin = nil
 		for i, cc := range s.active {
 			if cc.priority.Priority != s.active[0].priority.Priority {
 				break
@@ -85,12 +69,7 @@ func (b *Balancer) selectActive(s *connectionsState, now time.Time, failed *bala
 			}
 		}
 	}
-	if best == overloadPenalty {
-		s.roundRobin = nil
-		s.candidates = s.active
-	} else {
-		s.roundRobin = new(atomic.Uint64)
-	}
+	s.candidates = s.active
 }
 
 // Keep healthy active nodes before filling vacancies at the same priority.

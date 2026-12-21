@@ -401,7 +401,7 @@ func TestConnectionsStatePenalizedPriorityDoesNotCollideWithHealthyMaxPriority(t
 	healthy.penalize(failurePenalty, now.Add(time.Second))
 	(&Balancer{}).selectActive(s, now, nil)
 	require.Len(t, s.active, 2)
-	require.ElementsMatch(t, []*balancerConn{healthy, penalized}, []*balancerConn{s.Next(), s.Next()})
+	require.ElementsMatch(t, []*balancerConn{healthy, penalized}, s.candidates)
 }
 
 func TestConnectionsStateChoosesLessBusyConnection(t *testing.T) {
