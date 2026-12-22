@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql/driver"
 
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/params"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/stack"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xcontext"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
@@ -170,11 +171,23 @@ func (c *Conn) PrepareContext(ctx context.Context, sql string) (_ driver.Stmt, f
 	}
 
 	return &Stmt{
-		conn:      c,
-		processor: c.cc,
-		ctx:       ctx,
-		sql:       sql,
+		conn: c,
+		ctx:  ctx,
+		sql:  sql,
 	}, nil
+}
+
+// sql.Stmt caches a driver.Stmt for each connection and reuses it both inside and outside of transactions,
+// so the executor must be chosen on each execution and not when the statement is prepared.
+func (c *Conn) executor() interface {
+	Exec(ctx context.Context, sql string, params *params.Params) (driver.Result, error)
+	Query(ctx context.Context, sql string, params *params.Params) (common.Rows, error)
+} {
+	if c.currentTx != nil {
+		return c.currentTx.tx
+	}
+
+	return c.cc
 }
 
 func (c *Conn) QueryContext(ctx context.Context, sql string, args []driver.NamedValue) (
@@ -202,16 +215,7 @@ func (c *Conn) QueryContext(ctx context.Context, sql string, args []driver.Named
 		return newRows(ctx, rowByAstPlan(ast, plan)), nil
 	}
 
-	if c.currentTx != nil {
-		rows, err := c.currentTx.tx.Query(ctx, sql, params)
-		if err != nil {
-			return nil, xerrors.WithStackTrace(badconn.Map(err))
-		}
-
-		return newRows(ctx, rows), nil
-	}
-
-	result, err := c.cc.Query(ctx, sql, params)
+	result, err := c.executor().Query(ctx, sql, params)
 	if err != nil {
 		return nil, xerrors.WithStackTrace(badconn.Map(err))
 	}
@@ -235,16 +239,7 @@ func (c *Conn) ExecContext(ctx context.Context, sql string, args []driver.NamedV
 		return nil, xerrors.WithStackTrace(err)
 	}
 
-	if c.currentTx != nil {
-		result, err := c.currentTx.tx.Exec(ctx, sql, params)
-		if err != nil {
-			return nil, xerrors.WithStackTrace(badconn.Map(err))
-		}
-
-		return result, nil
-	}
-
-	result, err := c.cc.Exec(ctx, sql, params)
+	result, err := c.executor().Exec(ctx, sql, params)
 	if err != nil {
 		return nil, xerrors.WithStackTrace(badconn.Map(err))
 	}
