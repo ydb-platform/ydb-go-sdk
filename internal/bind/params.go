@@ -140,7 +140,7 @@ func callValuerValue(valuer driver.Valuer) (driver.Value, error) {
 		return toValue(reflect.Zero(rv.Type().Elem()).Interface())
 	}
 
-	return nil, nil
+	return nil, nil //nolint:nilnil
 }
 
 var reflectBaseTypes = map[reflect.Kind]reflect.Type{
