@@ -172,7 +172,7 @@ func (q *messageQueue) AcksReceived(acks []rawtopicwriter.WriteAck) error {
 		if q.OnAckReceived != nil {
 			q.OnAckReceived(ackReceivedCounter)
 		}
-		if q.tracer != nil && ackReceivedCounter > 0 {
+		if ackReceivedCounter > 0 && q.tracer != nil {
 			gtrace.TopicOnWriterWrittenMessages(q.tracer, q.writer, ackReceivedCounter)
 		}
 		for _, duration := range ackDurations {

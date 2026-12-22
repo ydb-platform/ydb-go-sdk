@@ -69,6 +69,7 @@ var (
 type WriterReconnectorConfig struct {
 	WritersCommonConfig
 
+	WriterName                   string
 	MaxMessageSize               int
 	MaxQueueLen                  int
 	Common                       config.Common
@@ -126,7 +127,7 @@ func (cfg *WriterReconnectorConfig) probeWriterPartition(ctx context.Context) (i
 	}()
 
 	req := rawtopicwriter.InitRequest{
-		Path:             cfg.Topic,
+		Path:             cfg.topic,
 		ProducerID:       cfg.producerID,
 		WriteSessionMeta: cfg.writerMeta,
 		Partitioning:     cfg.partitioning,
@@ -255,9 +256,10 @@ func newWriterReconnectorStopped(
 
 	res.queue.OnAckReceived = res.onAckReceived
 	res.queue.AckCallback = res.cfg.OnAckReceivedCallback
-	if !cfg.MultiMode {
-		// A multiwriter reports acknowledgements of its partition writers itself.
-		res.queue.tracer, res.queue.writer, res.queue.clock = cfg.Tracer, cfg.TopicWriterInfo, cfg.clock
+	if !cfg.MultiMode && !cfg.directWriteEnabled {
+		res.queue.tracer = cfg.Tracer
+		res.queue.writer = trace.TopicWriterInfo{Topic: cfg.topic, WriterName: cfg.WriterName}
+		res.queue.clock = cfg.clock
 	}
 
 	for codec, encoder := range cfg.AdditionalEncoders {
@@ -298,7 +300,7 @@ func (w *WriterReconnector) fillFields(messages []messageWithDataContent, preser
 }
 
 func (w *WriterReconnector) start() {
-	name := fmt.Sprintf("writer %q", w.cfg.Topic)
+	name := fmt.Sprintf("writer %q", w.cfg.topic)
 	w.background.Start(name+", connectionLoop", w.connectionLoop)
 }
 
@@ -332,7 +334,7 @@ func (w *WriterReconnector) validateWriteMessages(messages []PublicMessage) erro
 }
 
 // acquireQueueSpaceForWrite reserves capacity in the internal message queue for weight messages and returns
-// how long it waited when the tracer reports admissions.
+// how long it waited when the queue tracer reports admissions.
 // On success the caller must release the same weight with w.semaphore.Release (typically in defer).
 func (w *WriterReconnector) acquireQueueSpaceForWrite(ctx context.Context, weight int64) (time.Duration, error) {
 	if w.cfg.ErrOnQueueFull {
@@ -345,7 +347,7 @@ func (w *WriterReconnector) acquireQueueSpaceForWrite(ctx context.Context, weigh
 		return 0, nil
 	}
 
-	measured := !w.cfg.MultiMode && w.cfg.Tracer.OnWriterAcceptedMessages != nil
+	measured := w.queue.tracer != nil && w.queue.tracer.OnWriterAcceptedMessages != nil
 	if measured && w.semaphore.TryAcquire(weight) {
 		return 0, nil
 	}
@@ -390,18 +392,14 @@ func (w *WriterReconnector) writePrepared(
 		w.semaphore.Release(semaphoreWeight)
 	}()
 
-	// Partition writers of a multiwriter send the timings of the multiwriter's messages.
-	var timings []topicwritercommon.MessageTiming
-	if !w.cfg.MultiMode {
-		timings = w.cfg.NewMessageTimings(messageCount)
-	}
+	timings := w.queue.newMessageTimings(messageCount, w.cfg.forceCodec)
 	if err := w.waitFirstInitResponse(ctx); err != nil {
 		return err
 	}
 
 	messages, err := prepareMessages()
 	if err != nil {
-		w.cfg.FinishProcessing(timings, err)
+		w.queue.finishProcessing(w.cfg.forceCodec, timings, err)
 
 		return err
 	}
@@ -420,23 +418,19 @@ func (w *WriterReconnector) writeCommon(
 	timings []topicwritercommon.MessageTiming,
 	bufferWait time.Duration,
 ) (resErr error) {
-	err := w.checkMessages(messages)
+	uncompressedSize, err := w.checkMessages(messages)
 	var waiter MessageQueueAckWaiter
 	if err == nil {
 		waiter, err = w.addMessageToInternalQueueWithLock(messages, semaphoreWeight, preserveAssignedFields)
 	}
 	if err != nil || w.cfg.forceCodec != rawtopiccommon.CodecUNSPECIFIED {
-		w.cfg.FinishProcessing(timings, err)
+		w.queue.finishProcessing(w.cfg.forceCodec, timings, err)
 	}
 	if err != nil {
 		return err
 	}
-	if !w.cfg.MultiMode && w.cfg.Tracer.OnWriterAcceptedMessages != nil {
-		bytes := 0
-		for i := range messages {
-			bytes += messages[i].BufUncompressedSize
-		}
-		gtrace.TopicOnWriterAcceptedMessages(w.cfg.Tracer, w.cfg.TopicWriterInfo, len(messages), bytes, bufferWait)
+	if w.queue.tracer != nil {
+		gtrace.TopicOnWriterAcceptedMessages(w.queue.tracer, w.queue.writer, len(messages), uncompressedSize, bufferWait)
 	}
 	defer func() {
 		if resErr != nil {
@@ -481,15 +475,17 @@ func (w *WriterReconnector) addMessageToInternalQueueWithLock(
 	return waiter, err
 }
 
-func (w *WriterReconnector) checkMessages(messages []messageWithDataContent) error {
+func (w *WriterReconnector) checkMessages(messages []messageWithDataContent) (int64, error) {
+	var uncompressedSize int64
 	for i := range messages {
 		size := messages[i].BufUncompressedSize
 		if size > w.cfg.MaxMessageSize {
-			return xerrors.WithStackTrace(fmt.Errorf("message size bytes %v: %w", size, errLargeMessage))
+			return 0, xerrors.WithStackTrace(fmt.Errorf("message size bytes %v: %w", size, errLargeMessage))
 		}
+		uncompressedSize += int64(size)
 	}
 
-	return nil
+	return uncompressedSize, nil
 }
 
 func (w *WriterReconnector) createMessagesWithContent(messages []PublicMessage) ([]messageWithDataContent, error) {
@@ -507,7 +503,7 @@ func (w *WriterReconnector) createMessagesWithContent(messages []PublicMessage) 
 	onCompressDone := gtrace.TopicOnWriterCompressMessages(
 		w.cfg.Tracer,
 		&logCtx,
-		w.cfg.TopicWriterInfo,
+		w.queue.writer,
 		w.writerInstanceID,
 		sessionID,
 		w.cfg.forceCodec.ToInt32(),
@@ -622,7 +618,7 @@ func (w *WriterReconnector) connectionLoop(ctx context.Context) {
 			w.cfg.Tracer,
 			&logCtx,
 			w.writerInstanceID,
-			w.cfg.Topic,
+			w.cfg.topic,
 			w.cfg.producerID,
 			attempt,
 		)
@@ -664,9 +660,7 @@ func (w *WriterReconnector) handleReconnectRetry(
 			delayTimer.Stop() // no really need, stop for common style only
 			// pass
 		}
-		w.onSessionError(ctx, true, reconnectReason)
 	} else {
-		w.onSessionError(ctx, false, reconnectReason)
 		_ = w.close(ctx, fmt.Errorf("%w, was retried (%v)", stopRetryReason, retryDuration))
 
 		return true
@@ -675,21 +669,13 @@ func (w *WriterReconnector) handleReconnectRetry(
 	return false
 }
 
-// A local cancellation is a failure only when it triggers a replacement connection.
-func (w *WriterReconnector) onSessionError(ctx context.Context, retry bool, err error) {
-	if w.cfg.Tracer.OnWriterSessionError == nil || ctx.Err() != nil || (!retry && topic.IsLocalSessionCancellation(err)) {
-		return
-	}
-	gtrace.TopicOnWriterSessionError(w.cfg.Tracer, w.cfg.TopicWriterInfo, retry, err)
-}
-
 // lookupPartitionLocation looks up which node currently hosts the given partition.
 func (w *WriterReconnector) lookupPartitionLocation(
 	ctx context.Context,
 	partitionID int64,
 ) (rawtopic.PartitionLocation, error) {
 	res, err := w.cfg.rawTopicClient.DescribeTopic(ctx, rawtopic.DescribeTopicRequest{
-		Path:            w.cfg.Topic,
+		Path:            w.cfg.topic,
 		IncludeLocation: true,
 	})
 	if err != nil {
@@ -702,7 +688,7 @@ func (w *WriterReconnector) lookupPartitionLocation(
 	if !ok {
 		return rawtopic.PartitionLocation{}, xerrors.WithStackTrace(fmt.Errorf(
 			"%w: topic=%q partition_id=%d",
-			errDirectWritePartitionNotFound, w.cfg.Topic, partitionID,
+			errDirectWritePartitionNotFound, w.cfg.topic, partitionID,
 		))
 	}
 

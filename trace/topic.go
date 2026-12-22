@@ -130,8 +130,6 @@ type (
 		OnWriterInitStream func(TopicWriterInitStreamStartInfo) func(TopicWriterInitStreamDoneInfo)
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnWriterClose func(TopicWriterCloseStartInfo) func(TopicWriterCloseDoneInfo)
-		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
-		OnWriterSessionError func(TopicWriterSessionErrorInfo)
 
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnWriterBeforeCommitTransaction func(
@@ -157,12 +155,23 @@ type (
 		OnWriterReceiveGRPCMessage func(TopicWriterReceiveGRPCMessageInfo)
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnWriterReadUnknownGrpcMessage func(TopicOnWriterReadUnknownGrpcMessageInfo)
+		// OnWriterAcceptedMessages reports queue admission for single writers using the topic proxy.
+		//
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnWriterAcceptedMessages func(TopicWriterAcceptedMessagesInfo)
+		// OnWriterWrittenMessages runs synchronously when a single writer using the proxy matches acknowledgements,
+		// including transactional acknowledgements. A waiting Write, Flush, or Close can return before the hook completes.
+		// To request shutdown, signal the writer's owner and return.
+		//
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnWriterWrittenMessages func(TopicWriterWrittenMessagesInfo)
+		// OnWriterMessageProcessed reports the preparation time of each message of a single writer using the topic proxy.
+		//
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnWriterMessageProcessed func(TopicWriterMessageProcessedInfo)
+		// OnWriterMessageAcknowledged runs synchronously after OnWriterWrittenMessages for each acknowledged message
+		// that a single writer using the topic proxy has sent.
+		//
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnWriterMessageAcknowledged func(TopicWriterMessageAcknowledgedInfo)
 
@@ -367,7 +376,8 @@ type (
 		Error  error
 	}
 
-	// TopicWriterInfo identifies a writer or a multiwriter, including its partition writers.
+	// TopicWriterInfo identifies a single writer using the topic proxy, including transactional writers.
+	// Direct writers and multiwriters do not emit these events.
 	//
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicWriterInfo struct {
@@ -375,18 +385,18 @@ type (
 		WriterName string
 	}
 
-	// TopicWriterAcceptedMessagesInfo reports messages a logical writer accepted into its queue.
+	// TopicWriterAcceptedMessagesInfo reports messages a writer accepted into its queue in single-writer mode.
 	//
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicWriterAcceptedMessagesInfo struct {
 		Writer        TopicWriterInfo
 		MessagesCount int
-		BytesSize     int
+		BytesSize     int64
 		// BufferWait is how long the write waited for queue capacity. It is zero when the write did not wait.
 		BufferWait time.Duration
 	}
 
-	// TopicWriterWrittenMessagesInfo reports queued messages of a logical writer acknowledged by the server.
+	// TopicWriterWrittenMessagesInfo reports queued messages acknowledged by the server in single-writer mode.
 	//
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicWriterWrittenMessagesInfo struct {
@@ -394,8 +404,8 @@ type (
 		MessagesCount int
 	}
 
-	// TopicWriterMessageProcessedInfo reports how long a logical writer prepared one message for a compressing codec,
-	// from reserving queue capacity until the message was admitted with a fixed codec or put into its first request.
+	// TopicWriterMessageProcessedInfo reports how long a writer prepared one message for a compressing codec, from
+	// reserving queue capacity until the message was admitted with a fixed codec or put into its first request.
 	//
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicWriterMessageProcessedInfo struct {
@@ -405,22 +415,13 @@ type (
 		Error    error
 	}
 
-	// TopicWriterMessageAcknowledgedInfo reports the time from the first send of one message until the logical writer
-	// handled its acknowledgement.
+	// TopicWriterMessageAcknowledgedInfo reports the time from the first send of one message until the writer handled
+	// its acknowledgement.
 	//
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicWriterMessageAcknowledgedInfo struct {
 		Writer   TopicWriterInfo
 		Duration time.Duration
-	}
-
-	// TopicWriterSessionErrorInfo reports a session failure and whether the writer retries or stops.
-	//
-	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
-	TopicWriterSessionErrorInfo struct {
-		Writer TopicWriterInfo
-		Retry  bool
-		Error  error
 	}
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
@@ -672,7 +673,8 @@ type (
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicWriterCompressMessagesStartInfo struct {
-		Context          *context.Context
+		Context *context.Context
+		// Writer is zero for direct writers and multiwriters.
 		Writer           TopicWriterInfo
 		WriterInstanceID string
 		SessionID        string

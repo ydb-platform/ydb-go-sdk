@@ -136,7 +136,7 @@ func (w *SingleStreamWriter) initStream() (err error) {
 		w.cfg.Tracer,
 		&logCtx,
 		w.cfg.reconnectorInstanceID,
-		w.cfg.Topic,
+		w.cfg.topic,
 		w.cfg.producerID,
 	)
 	defer func() {
@@ -169,7 +169,7 @@ func (w *SingleStreamWriter) initStream() (err error) {
 		w.allowedCodecs,
 		w.cfg.compressorCount,
 		w.cfg.Tracer,
-		w.cfg.TopicWriterInfo,
+		w.cfg.queue.writer,
 		w.cfg.reconnectorInstanceID,
 		w.SessionID,
 	)
@@ -185,7 +185,7 @@ func (w *SingleStreamWriter) initStream() (err error) {
 
 func (w *SingleStreamWriter) createInitRequest() rawtopicwriter.InitRequest {
 	return rawtopicwriter.InitRequest{
-		Path:             w.cfg.Topic,
+		Path:             w.cfg.topic,
 		ProducerID:       w.cfg.producerID,
 		WriteSessionMeta: w.cfg.writerMeta,
 		Partitioning:     w.cfg.partitioning,
@@ -262,7 +262,7 @@ func (w *SingleStreamWriter) sendMessagesFromQueueToStreamLoop(ctx context.Conte
 			return
 		}
 
-		err = sendMessagesToStream(&w.cfg.WritersCommonConfig, w.cfg.stream, targetCodec, messages)
+		err = sendMessagesToStream(&w.cfg, targetCodec, messages)
 
 		logCtx := w.cfg.LogContext
 		onSentComplete := gtrace.TopicOnWriterSendMessages(
@@ -333,8 +333,7 @@ type RawTopicWriterStream interface {
 }
 
 func sendMessagesToStream(
-	cfg *WritersCommonConfig,
-	stream RawTopicWriterStream,
+	cfg *SingleStreamWriterConfig,
 	targetCodec rawtopiccommon.Codec,
 	messages []messageWithDataContent,
 ) error {
@@ -346,14 +345,14 @@ func sendMessagesToStream(
 	if err != nil {
 		return err
 	}
-	cfg.finishRequestProcessing(targetCodec, messages)
+	cfg.queue.finishRequestProcessing(targetCodec, messages)
 
 	var rest *rawtopicwriter.WriteRequest
 	for request != nil {
 		request, rest = cutRequestBytes(request, cfg.maxBytesPerMessage)
-		cfg.markSent(messages[:len(request.Messages)])
+		cfg.queue.markSent(messages[:len(request.Messages)])
 		messages = messages[len(request.Messages):]
-		err = stream.Send(request)
+		err = cfg.stream.Send(request)
 		if err != nil {
 			return xerrors.WithStackTrace(fmt.Errorf("ydb: failed send write request: %w", err))
 		}

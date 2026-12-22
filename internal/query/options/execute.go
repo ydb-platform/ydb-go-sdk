@@ -120,6 +120,10 @@ func WithCommitTimestamp(callback func(*querytimestamp.VirtualTimestamp)) Execut
 }
 
 func (t txCommitOption) applyExecuteOption(s *executeSettings) {
+	if s.txControl == nil {
+		// query without tx control is executed in implicit transaction, nothing to commit
+		return
+	}
 	s.txControl = tx.WithCommit(s.txControl)
 }
 

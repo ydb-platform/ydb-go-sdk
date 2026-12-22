@@ -83,7 +83,11 @@ func newOrchestrator(
 	}
 
 	o.buf = newInflightBuffer(ctx, o.mu, writerCfg, func() error { return o.getResultErr() })
-	o.ackReceiver = newAckReceiver(o.onAckReceived)
+	o.ackReceiver = newAckReceiver(func(partitionID, seqNo int64) {
+		o.mu.WithLock(func() {
+			o.onAckReceivedNeedLock(partitionID, seqNo)
+		})
+	})
 	o.partitionSplitReceiver = newPartitionSplitReceiver(
 		o.onPartitionSplit,
 		o.stopWithError,
@@ -145,7 +149,7 @@ func (o *orchestrator) sleepOrDone(delay time.Duration) error {
 func (o *orchestrator) init() (err error) {
 	defer close(o.initDone)
 
-	describeResult, err := o.topicDescriber(o.ctx, o.writerCfg.Topic)
+	describeResult, err := o.topicDescriber(o.ctx, o.writerCfg.Topic())
 	if err != nil {
 		o.stopWithError(err)
 
@@ -201,14 +205,10 @@ func (o *orchestrator) choosePartition(msg message) (partitionID int64, err erro
 }
 
 func (o *orchestrator) pushMessage(ctx context.Context, msg message) (err error) {
-	var timings []topicwritercommon.MessageTiming
 	acquired := false
 	defer func() {
 		if err != nil && acquired {
 			o.buf.releaseMessage()
-			if ctx.Err() == nil && o.ctx.Err() == nil {
-				o.writerCfg.FinishProcessing(timings, err)
-			}
 		}
 	}()
 
@@ -221,9 +221,7 @@ func (o *orchestrator) pushMessage(ctx context.Context, msg message) (err error)
 		return topicwriterinternal.ErrNonZeroSeqNo
 	}
 
-	var bufferWait time.Duration
-	bufferWait, timings, err = o.acquireMessage(ctx, &msg)
-	if err != nil {
+	if err := o.buf.acquireMessage(ctx); err != nil {
 		return err
 	}
 	acquired = true
@@ -259,41 +257,8 @@ func (o *orchestrator) pushMessage(ctx context.Context, msg message) (err error)
 		return err
 	}
 	acquired = false
-	if tracer := o.writerCfg.Tracer; tracer != nil {
-		gtrace.TopicOnWriterAcceptedMessages(tracer, o.writerCfg.TopicWriterInfo, 1, msg.BufUncompressedSize, bufferWait)
-	}
 
 	return nil
-}
-
-// acquireMessage reserves buffer capacity and starts the timing of msg. It measures the wait for capacity only
-// when the tracer reports admissions.
-func (o *orchestrator) acquireMessage(
-	ctx context.Context,
-	msg *message,
-) (time.Duration, []topicwritercommon.MessageTiming, error) {
-	tracer := o.writerCfg.Tracer
-	if tracer == nil {
-		return 0, nil, o.buf.acquireMessage(ctx)
-	}
-	var (
-		bufferWait time.Duration
-		err        error
-	)
-	if tracer.OnWriterAcceptedMessages != nil {
-		bufferWait, err = o.buf.acquireMessageWait(ctx, o.writerCfg)
-	} else {
-		err = o.buf.acquireMessage(ctx)
-	}
-	if err != nil {
-		return 0, nil, err
-	}
-	timings := o.writerCfg.NewMessageTimings(1)
-	if timings != nil {
-		msg.Timing = &timings[0]
-	}
-
-	return bufferWait, timings, nil
 }
 
 func (o *orchestrator) assignSeqNoNeedLock(msg *message, autoSetSeqNo bool) (notReady bool, err error) {
@@ -443,7 +408,7 @@ func (o *orchestrator) saveMessageContent(msg *message) error {
 	onCompressDone := gtrace.TopicOnWriterCompressMessages(
 		tracer,
 		&logCtx,
-		o.writerCfg.TopicWriterInfo,
+		trace.TopicWriterInfo{},
 		o.multiWriterCfg.ProducerIDPrefix,
 		"",
 		rawtopiccommon.CodecRaw.ToInt32(),
@@ -474,48 +439,7 @@ func (o *orchestrator) saveMessageContent(msg *message) error {
 	return nil
 }
 
-func (o *orchestrator) onAckReceived(partitionID, seqNo int64) {
-	var confirmed acks
-	o.mu.WithLock(func() {
-		o.onAckReceivedNeedLock(partitionID, seqNo, &confirmed)
-	})
-	o.onWritten(confirmed)
-}
-
-// acks collects the acknowledgements confirmed under o.mu, so they are reported after it is released.
-type acks struct {
-	count     int
-	now       time.Time
-	durations []time.Duration
-}
-
-func (o *orchestrator) confirmNeedLock(confirmed *acks, timing *topicwritercommon.MessageTiming) {
-	confirmed.count++
-	if timing == nil || o.writerCfg.Tracer.OnWriterMessageAcknowledged == nil {
-		return
-	}
-	if confirmed.now.IsZero() {
-		confirmed.now = o.writerCfg.Now()
-	}
-	if duration, ok := timing.AckDuration(confirmed.now); ok {
-		confirmed.durations = append(confirmed.durations, duration)
-	}
-}
-
-func (o *orchestrator) onWritten(confirmed acks) {
-	tracer := o.writerCfg.Tracer
-	if tracer == nil {
-		return
-	}
-	if confirmed.count > 0 {
-		gtrace.TopicOnWriterWrittenMessages(tracer, o.writerCfg.TopicWriterInfo, confirmed.count)
-	}
-	for _, duration := range confirmed.durations {
-		gtrace.TopicOnWriterMessageAcknowledged(tracer, o.writerCfg.TopicWriterInfo, duration)
-	}
-}
-
-func (o *orchestrator) onAckReceivedNeedLock(partitionID, seqNo int64, confirmed *acks) {
+func (o *orchestrator) onAckReceivedNeedLock(partitionID, seqNo int64) {
 	indexChain, ok := o.buf.inFlightMessagesIndex[partitionID]
 	if !ok {
 		return
@@ -531,7 +455,6 @@ func (o *orchestrator) onAckReceivedNeedLock(partitionID, seqNo int64, confirmed
 	}
 
 	message.Value.Value.ackReceived = true
-	o.confirmNeedLock(confirmed, message.Value.Value.Timing)
 
 	indexChain.Remove(message)
 	if indexChain.Len() == 0 {
@@ -611,10 +534,10 @@ func (o *orchestrator) reserveSeqNoNeedLock(partitionID, seqNo int64) error {
 func (o *orchestrator) scheduleResendMessages(
 	partitionID,
 	maxSeqNo int64,
-) (confirmed acks, err error) {
+) (err error) {
 	inFlightIndexChain, ok := o.buf.inFlightMessagesIndex[partitionID]
 	if !ok {
-		return confirmed, nil
+		return nil
 	}
 
 	var (
@@ -634,13 +557,13 @@ func (o *orchestrator) scheduleResendMessages(
 				continue
 			}
 
-			o.onAckReceivedNeedLock(partitionID, msg.SeqNo, &confirmed)
+			o.onAckReceivedNeedLock(partitionID, msg.SeqNo)
 
 			continue
 		}
 
 		if err := o.rechoosePartition(&msg); err != nil {
-			return confirmed, err
+			return err
 		}
 
 		iter.Value.Value.PartitionID = msg.PartitionID
@@ -676,7 +599,7 @@ func (o *orchestrator) scheduleResendMessages(
 		o.sender.wakeup()
 	}
 
-	return confirmed, nil
+	return nil
 }
 
 func (o *orchestrator) describeTopicWithRetries(splitPartitionID int64) (topictypes.TopicDescription, error) {
@@ -686,7 +609,7 @@ func (o *orchestrator) describeTopicWithRetries(splitPartitionID int64) (topicty
 	)
 
 	for range maxRetries {
-		describeResult, err := o.topicDescriber(o.ctx, o.writerCfg.Topic)
+		describeResult, err := o.topicDescriber(o.ctx, o.writerCfg.Topic())
 		if err == nil {
 			var needRetry bool
 			for _, partition := range describeResult.Partitions {
@@ -755,7 +678,6 @@ func (o *orchestrator) onPartitionSplit(partitionID int64) (resultErr error) {
 		return err
 	}
 	o.currentSeqNo.advance(lastSeqNo)
-	var confirmed acks
 	o.mu.WithLock(func() {
 		partition := o.partitions[partitionID]
 		if partition == nil {
@@ -764,7 +686,7 @@ func (o *orchestrator) onPartitionSplit(partitionID int64) (resultErr error) {
 			return
 		}
 
-		confirmed, err = o.scheduleResendMessages(partitionID, lastSeqNo)
+		err = o.scheduleResendMessages(partitionID, lastSeqNo)
 		if err != nil {
 			resultErr = err
 
@@ -779,7 +701,6 @@ func (o *orchestrator) onPartitionSplit(partitionID int64) (resultErr error) {
 			childPartition.seqNoReady = nil
 		}
 	})
-	o.onWritten(confirmed)
 
 	return resultErr
 }

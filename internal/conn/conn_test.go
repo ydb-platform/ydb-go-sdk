@@ -32,6 +32,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/mock"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
+	"github.com/ydb-platform/ydb-go-sdk/v3/retry"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
@@ -464,6 +465,19 @@ func TestConnWrappedRPCErrors(t *testing.T) {
 			retryable: true,
 		},
 		{
+			name:   "MessageTooLargeToSend",
+			rpcErr: grpcStatus.Error(grpcCodes.ResourceExhausted, "trying to send message larger than max (100 vs. 10)"),
+		},
+		{
+			name:   "MessageTooLarge",
+			rpcErr: grpcStatus.Error(grpcCodes.ResourceExhausted, "grpc: message too large (100 bytes)"),
+		},
+		{
+			name:      "ResourceExhausted",
+			rpcErr:    grpcStatus.Error(grpcCodes.ResourceExhausted, "resource exhausted"),
+			retryable: true,
+		},
+		{
 			name:   "UnavailableAfterSendAndCancellation",
 			rpcErr: grpcStatus.Error(grpcCodes.Unavailable, "transport failed"),
 			cancel: true,
@@ -499,6 +513,7 @@ func TestConnWrappedRPCErrors(t *testing.T) {
 			require.Nil(t, stream)
 			for _, err := range []error{unaryErr, streamErr} {
 				require.Equal(t, tt.retryable, xerrors.IsRetryableError(err))
+				require.Equal(t, tt.retryable, retry.Check(err).MustRetry(false))
 				if tt.contextErr != nil {
 					require.ErrorIs(t, err, tt.contextErr)
 					require.False(t, xerrors.IsTransportError(err))

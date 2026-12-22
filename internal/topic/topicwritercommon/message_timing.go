@@ -6,8 +6,7 @@ import (
 	"time"
 )
 
-// MessageTiming holds the timestamps of one logical message. Its queue entries, send attempts and the partition
-// writers of a multiwriter share it by pointer.
+// MessageTiming holds the timestamps of one message. Its queue entry and send attempts share it by pointer.
 type MessageTiming struct {
 	processingStart time.Time
 	processed       atomic.Bool

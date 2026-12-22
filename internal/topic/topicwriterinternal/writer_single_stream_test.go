@@ -8,7 +8,6 @@ import (
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicwriter"
 	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
-	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
 func TestWriterImpl_CreateInitMessage(t *testing.T) {
@@ -17,7 +16,7 @@ func TestWriterImpl_CreateInitMessage(t *testing.T) {
 		cfg := SingleStreamWriterConfig{
 			WritersCommonConfig: WritersCommonConfig{
 				producerID:      "producer",
-				TopicWriterInfo: trace.TopicWriterInfo{Topic: "topic"},
+				topic:           "topic",
 				writerMeta:      map[string]string{"key": "val"},
 				partitioning:    rawtopicwriter.NewPartitioningPartitionID(5),
 				compressorCount: 1,
@@ -26,7 +25,7 @@ func TestWriterImpl_CreateInitMessage(t *testing.T) {
 		}
 		w := newSingleStreamWriterStopped(ctx, cfg)
 		expected := rawtopicwriter.InitRequest{
-			Path:             w.cfg.Topic,
+			Path:             w.cfg.topic,
 			ProducerID:       w.cfg.producerID,
 			WriteSessionMeta: w.cfg.writerMeta,
 			Partitioning:     w.cfg.partitioning,
