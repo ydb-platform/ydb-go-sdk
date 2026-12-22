@@ -270,21 +270,6 @@ func WithDisableServerBalancer() ConnectorOption {
 	return xsql.WithDisableServerBalancer()
 }
 
-// WithDisableUnsafeExecRetry disables the silent repeat of ExecContext by database/sql
-// when the server might have already executed the query (for example, on the Unavailable transport error).
-//
-// With this option such errors are returned to the caller as is, not as driver.ErrBadConn.
-// To repeat an idempotent query, use retry.Do with retry.WithIdempotent(true).
-//
-// If you acquired a dedicated *sql.Conn from db.Conn, close it before requesting
-// another connection. After such an error, the connection returns sql.ErrConnDone
-// but still occupies a pool slot until Close is called.
-//
-// By default, database/sql can send the query up to three times.
-func WithDisableUnsafeExecRetry() ConnectorOption {
-	return xsql.WithDisableUnsafeExecRetry()
-}
-
 // WithPrefetchQueryResultParts enables prefetching of ExecuteQuery response parts
 // for all queries executed through database/sql over Query Service.
 //

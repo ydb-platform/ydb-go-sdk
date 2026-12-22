@@ -33,10 +33,9 @@ type (
 	traceRetryOption struct {
 		t *trace.Retry
 	}
-	disableServerBalancerOption  struct{}
-	disableUnsafeExecRetryOption struct{}
-	onCloseOption                func(*Connector)
-	retryBudgetOption            struct {
+	disableServerBalancerOption struct{}
+	onCloseOption               func(*Connector)
+	retryBudgetOption           struct {
 		budget budget.Budget
 	}
 
@@ -126,12 +125,6 @@ func (disableServerBalancerOption) Apply(c *Connector) error {
 	return nil
 }
 
-func (disableUnsafeExecRetryOption) Apply(c *Connector) error {
-	c.disableUnsafeExecRetry = true
-
-	return nil
-}
-
 func (opt processorOptionsOption) Apply(c *Connector) error {
 	c.QueryOpts = append(c.QueryOpts, opt.queryOpts...)
 	c.TableOpts = append(c.TableOpts, opt.tableOpts...)
@@ -149,10 +142,6 @@ func WithTrace(
 
 func WithDisableServerBalancer() Option {
 	return disableServerBalancerOption{}
-}
-
-func WithDisableUnsafeExecRetry() Option {
-	return disableUnsafeExecRetryOption{}
 }
 
 func WithOnClose(onClose func(*Connector)) Option {

@@ -18,14 +18,14 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
-// errYdbErrors lists representative YDB errors that should always be mapped to
-// driver.ErrBadConn when they escape the xsql proxy layer.
+// errYdbErrors lists representative errors that invalidate a session.
 var errYdbErrors = []error{
 	xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_BAD_SESSION)),
 	xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_SESSION_BUSY)),
 	xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_SESSION_EXPIRED)),
 	xerrors.Transport(grpcStatus.Error(grpcCodes.Unavailable, "unavailable")),
 	xerrors.Transport(grpcStatus.Error(grpcCodes.Internal, "internal")),
+	xerrors.Transport(grpcStatus.Error(grpcCodes.Aborted, "aborted")),
 	context.DeadlineExceeded,
 	context.Canceled,
 }
@@ -102,9 +102,7 @@ func newErrConn(err error) *Conn {
 	}
 }
 
-// TestConnProxy_BadConnMapping verifies that each Conn method wraps YDB errors
-// with badconn.Map so that errors.Is(err, driver.ErrBadConn) is true for
-// session-invalidating errors.
+// TestConnProxy_BadConnMapping verifies which errors each Conn method maps to driver.ErrBadConn.
 func TestConnProxy_BadConnMapping(t *testing.T) {
 	for _, ydbErr := range errYdbErrors {
 		wantBadConn := xerrors.MustDeleteTableOrQuerySession(ydbErr)
@@ -136,7 +134,7 @@ func TestConnProxy_BadConnMapping(t *testing.T) {
 			t.Run("ExecContext_NoTx", func(t *testing.T) {
 				conn := newErrConn(ydbErr)
 				_, err := conn.ExecContext(context.Background(), "SELECT 1", []driver.NamedValue{})
-				require.Equal(t, wantBadConn, xerrors.Is(err, driver.ErrBadConn))
+				require.Equal(t, wantExecBadConn(ydbErr), xerrors.Is(err, driver.ErrBadConn))
 			})
 
 			t.Run("QueryContext_WithTx", func(t *testing.T) {
@@ -150,7 +148,7 @@ func TestConnProxy_BadConnMapping(t *testing.T) {
 				conn := newErrConn(ydbErr)
 				conn.currentTx = &Tx{tx: &mockErrTx{err: ydbErr}}
 				_, err := conn.ExecContext(context.Background(), "SELECT 1", []driver.NamedValue{})
-				require.Equal(t, wantBadConn, xerrors.Is(err, driver.ErrBadConn))
+				require.Equal(t, wantExecBadConn(ydbErr), xerrors.Is(err, driver.ErrBadConn))
 			})
 		})
 	}
@@ -208,8 +206,7 @@ func TestTxProxy_BadConnMapping(t *testing.T) {
 	}
 }
 
-// TestStmtProxy_BadConnMapping verifies that each Stmt method wraps YDB errors
-// with badconn.Map.
+// TestStmtProxy_BadConnMapping verifies which errors each Stmt method maps to driver.ErrBadConn.
 func TestStmtProxy_BadConnMapping(t *testing.T) {
 	for _, ydbErr := range errYdbErrors {
 		wantBadConn := xerrors.MustDeleteTableOrQuerySession(ydbErr)
@@ -229,7 +226,7 @@ func TestStmtProxy_BadConnMapping(t *testing.T) {
 
 			t.Run("ExecContext", func(t *testing.T) {
 				_, err := newStmt().ExecContext(context.Background(), []driver.NamedValue{})
-				require.Equal(t, wantBadConn, xerrors.Is(err, driver.ErrBadConn))
+				require.Equal(t, wantExecBadConn(ydbErr), xerrors.Is(err, driver.ErrBadConn))
 			})
 		})
 	}
@@ -287,4 +284,9 @@ func TestRows_IOEOFPreserved(t *testing.T) {
 	rows = newRows(t.Context(), &mockErrRows{err: io.EOF})
 	err = rows.(interface{ NextResultSet() error }).NextResultSet()
 	require.Equal(t, io.EOF, err)
+}
+
+func wantExecBadConn(err error) bool {
+	return xerrors.IsOperationError(err, Ydb.StatusIds_BAD_SESSION, Ydb.StatusIds_SESSION_BUSY) ||
+		xerrors.IsTransportError(err, grpcCodes.Aborted)
 }

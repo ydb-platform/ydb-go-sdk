@@ -270,7 +270,7 @@ func (c *Conn) ExecContext(ctx context.Context, sql string, args []driver.NamedV
 
 func (c *Conn) mapExecError(err error) error {
 	mapped := badconn.Map(err)
-	if !c.connector.disableUnsafeExecRetry || !xerrors.Is(mapped, driver.ErrBadConn) {
+	if !xerrors.Is(mapped, driver.ErrBadConn) {
 		return mapped
 	}
 

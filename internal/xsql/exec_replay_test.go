@@ -116,7 +116,7 @@ func TestExecIsSentOnceWhenServerMightHaveExecutedIt(t *testing.T) {
 			for _, tt := range execs {
 				t.Run(engine.name+"/"+execErr.Error()+"/"+tt.name, func(t *testing.T) {
 					server := &execReplayServer{execErrs: []error{execErr}}
-					db := openExecReplayDB(t, server, engine.queryService, WithDisableUnsafeExecRetry())
+					db := openExecReplayDB(t, server, engine.queryService)
 
 					err := tt.exec(t.Context(), db)
 					require.ErrorIs(t, err, execErr)
@@ -134,28 +134,13 @@ func TestExecIsSentOnceWhenServerMightHaveExecutedIt(t *testing.T) {
 	}
 }
 
-func TestExecIsRepeatedByDefaultWhenServerMightHaveExecutedIt(t *testing.T) {
-	execErr := xerrors.Transport(grpcStatus.Error(grpcCodes.Unavailable, ""))
-
-	for _, engine := range execReplayEngines {
-		t.Run(engine.name, func(t *testing.T) {
-			server := &execReplayServer{execErrs: []error{execErr, execErr}}
-			db := openExecReplayDB(t, server, engine.queryService)
-
-			_, err := db.ExecContext(t.Context(), execReplayQuery)
-			require.NoError(t, err)
-			require.Equal(t, []string{"session-1", "session-2", "session-3"}, server.execSessions)
-		})
-	}
-}
-
 func TestTxStatementExecIsSentOnceWhenServerMightHaveExecutedIt(t *testing.T) {
 	execErr := xerrors.Transport(grpcStatus.Error(grpcCodes.Unavailable, ""))
 
 	for _, engine := range execReplayEngines {
 		t.Run(engine.name, func(t *testing.T) {
 			server := &execReplayServer{execErrs: []error{execErr}}
-			db := openExecReplayDB(t, server, engine.queryService, WithDisableUnsafeExecRetry())
+			db := openExecReplayDB(t, server, engine.queryService)
 
 			tx, err := db.BeginTx(t.Context(), nil)
 			require.NoError(t, err)
@@ -295,7 +280,7 @@ func TestConnIsDoneAfterExecThatServerMightHaveExecuted(t *testing.T) {
 		for _, tt := range calls {
 			t.Run(engine.name+"/"+tt.name, func(t *testing.T) {
 				server := &execReplayServer{execErrs: []error{context.DeadlineExceeded}}
-				db := openExecReplayDB(t, server, engine.queryService, WithDisableUnsafeExecRetry())
+				db := openExecReplayDB(t, server, engine.queryService)
 
 				err := retry.Do(t.Context(), db, func(ctx context.Context, cc *sql.Conn) error {
 					stmt, err := cc.PrepareContext(ctx, execReplayQuery)
@@ -324,7 +309,7 @@ func TestConnIsDoneAfterExecThatServerMightHaveExecuted(t *testing.T) {
 func TestTxRollbackDoesNotReuseSessionAfterUnsafeExecError(t *testing.T) {
 	execErr := xerrors.Transport(grpcStatus.Error(grpcCodes.Unavailable, ""))
 	server := &execReplayServer{execErrs: []error{execErr}}
-	db := openExecReplayDB(t, server, false, WithDisableUnsafeExecRetry())
+	db := openExecReplayDB(t, server, false)
 
 	err := retry.Do(t.Context(), db, func(ctx context.Context, cc *sql.Conn) error {
 		tx, err := cc.BeginTx(ctx, nil)
@@ -359,7 +344,7 @@ func TestFakeTxRollbackDoesNotMakeExecErrorRetryable(t *testing.T) {
 			t.Run(engine.name+"/"+execErr.Error(), func(t *testing.T) {
 				server := &execReplayServer{execErrs: []error{execErr}}
 				db := openExecReplayDB(
-					t, server, engine.queryService, WithDisableUnsafeExecRetry(),
+					t, server, engine.queryService,
 					WithFakeTx(xtable.DataQueryMode), WithQueryOptions(xquery.WithFakeTx()),
 				)
 
@@ -394,7 +379,7 @@ func TestExecIsReplayedOnRetryableError(t *testing.T) {
 		for _, execErr := range errs {
 			t.Run(engine.name+"/"+execErr.Error(), func(t *testing.T) {
 				server := &execReplayServer{execErrs: []error{execErr}}
-				db := openExecReplayDB(t, server, engine.queryService, WithDisableUnsafeExecRetry())
+				db := openExecReplayDB(t, server, engine.queryService)
 
 				_, err := db.ExecContext(t.Context(), execReplayQuery)
 				require.NoError(t, err)
@@ -416,7 +401,7 @@ func TestRetryDoReplaysExecOnlyWhenIdempotent(t *testing.T) {
 		t.Run(engine.name, func(t *testing.T) {
 			t.Run("idempotent", func(t *testing.T) {
 				server := &execReplayServer{execErrs: []error{execErr}}
-				db := openExecReplayDB(t, server, engine.queryService, WithDisableUnsafeExecRetry())
+				db := openExecReplayDB(t, server, engine.queryService)
 
 				require.NoError(t, retry.Do(t.Context(), db, exec, retry.WithIdempotent(true)))
 				require.Equal(t, []string{"session-1", "session-2"}, server.execSessions)
@@ -424,7 +409,7 @@ func TestRetryDoReplaysExecOnlyWhenIdempotent(t *testing.T) {
 
 			t.Run("non-idempotent", func(t *testing.T) {
 				server := &execReplayServer{execErrs: []error{execErr}}
-				db := openExecReplayDB(t, server, engine.queryService, WithDisableUnsafeExecRetry())
+				db := openExecReplayDB(t, server, engine.queryService)
 
 				require.ErrorIs(t, retry.Do(t.Context(), db, exec, retry.WithIdempotent(false)), execErr)
 				require.Equal(t, []string{"session-1"}, server.execSessions)
