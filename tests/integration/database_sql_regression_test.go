@@ -27,6 +27,42 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/types"
 )
 
+func TestDatabaseSQLAutoDeclareNullableArguments(t *testing.T) {
+	for _, queryService := range []bool{true, false} {
+		t.Run(fmt.Sprintf("QueryService=%v", queryService), func(t *testing.T) {
+			scope := newScope(t)
+			db := scope.SQLDriver(
+				ydb.WithAutoDeclare(),
+				ydb.WithQueryService(queryService),
+			)
+
+			var nullByte *sql.NullByte
+			forward := []*sql.NullString{{String: "valid", Valid: true}, nil}
+			reverse := []*sql.NullString{nil, {String: "valid", Valid: true}}
+			row := db.QueryRowContext(scope.Ctx, `
+				SELECT
+					$null_byte IS NULL,
+					ListLength(ListFilter($forward, ($item) -> { RETURN $item IS NULL; })),
+					ListLength(ListFilter($reverse, ($item) -> { RETURN $item IS NULL; }))
+			`,
+				sql.Named("null_byte", nullByte),
+				sql.Named("forward", forward),
+				sql.Named("reverse", reverse),
+			)
+
+			var (
+				nullByteIsNull bool
+				forwardNulls   uint64
+				reverseNulls   uint64
+			)
+			scope.Require.NoError(row.Scan(&nullByteIsNull, &forwardNulls, &reverseNulls))
+			scope.Require.True(nullByteIsNull)
+			scope.Require.Equal(uint64(1), forwardNulls)
+			scope.Require.Equal(uint64(1), reverseNulls)
+		})
+	}
+}
+
 func TestRegressionCloud109307(t *testing.T) {
 	var (
 		ctx   = xtest.Context(t)

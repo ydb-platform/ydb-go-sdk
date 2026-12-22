@@ -27,6 +27,8 @@ var (
 	errMultipleQueryParameters = errors.New("only one query arg *table.QueryParameters allowed")
 )
 
+const sqlPackagePath = "database/sql"
+
 var (
 	uuidType    = reflect.TypeFor[uuid.UUID]()
 	uuidPtrType = reflect.TypeFor[*uuid.UUID]()
@@ -105,9 +107,14 @@ func asSQLNullGeneric(v any) (value.Value, bool) {
 		return nil, false
 	}
 
+	inner := vField.Interface()
 	valid := validField.Bool()
 	if !valid {
-		nullType, err := toType(vField.Interface())
+		if inner == nil {
+			return value.LiteralNullValue(), true
+		}
+
+		nullType, err := toType(inner)
 		if err != nil {
 			return value.NullValue(types.Text), true
 		}
@@ -115,7 +122,7 @@ func asSQLNullGeneric(v any) (value.Value, bool) {
 		return value.NullValue(nullType), true
 	}
 
-	return asSQLNullValue(vField.Interface())
+	return asSQLNullValue(inner)
 }
 
 func asSQLNullValue(v any) (value.Value, bool) {
@@ -127,20 +134,36 @@ func asSQLNullValue(v any) (value.Value, bool) {
 	return value.OptionalValue(val), true
 }
 
-// callValuerValue returns NULL for a nil pointer to a type with the Value method declared on the value receiver,
-// the same way as database/sql does. Calling Value on such a pointer panics.
-func callValuerValue(valuer driver.Valuer) (driver.Value, error) {
-	rv := reflect.ValueOf(valuer)
-	if rv.Kind() != reflect.Pointer || !rv.IsNil() || !rv.Type().Elem().Implements(valuerType) {
-		return valuer.Value()
+func sqlNullPointerValue(p reflect.Value) (value.Value, error) {
+	v := p.Elem()
+	if !v.IsValid() {
+		v = reflect.Zero(p.Type().Elem())
 	}
 
-	if rv.Type().Elem().PkgPath() == "database/sql" {
-		// zero sql.Null* is NULL of a known type
-		return toValue(reflect.Zero(rv.Type().Elem()).Interface())
+	x := v.Interface()
+	if b, ok := x.(sql.NullByte); ok {
+		return wrapWithNulls(b.Valid, value.Uint8Value(b.Byte), types.Uint8), nil
+	}
+	if val, ok := asSQLNull(x); ok {
+		return val, nil
 	}
 
-	return nil, nil //nolint:nilnil
+	return nil, xerrors.WithStackTrace(fmt.Errorf("%s: %w", p.Type(), errUnsupportedType))
+}
+
+func hasNilSQLNull(list reflect.Value) bool {
+	t := list.Type().Elem()
+	if t.Kind() != reflect.Pointer || t.Elem().PkgPath() != sqlPackagePath || !t.Elem().Implements(valuerType) {
+		return false
+	}
+
+	for i := range list.Len() {
+		if list.Index(i).IsNil() {
+			return true
+		}
+	}
+
+	return false
 }
 
 var reflectBaseTypes = map[reflect.Kind]reflect.Type{
@@ -314,7 +337,16 @@ func toValue(v any) (_ value.Value, err error) {
 	}
 
 	if valuer, ok := v.(driver.Valuer); ok {
-		v, err = callValuerValue(valuer)
+		rv := reflect.ValueOf(valuer)
+		if rv.Kind() == reflect.Pointer && rv.IsNil() && rv.Type().Elem().Implements(valuerType) {
+			if rv.Type().Elem().PkgPath() == sqlPackagePath {
+				return sqlNullPointerValue(rv)
+			}
+
+			return value.VoidValue(), nil
+		}
+
+		v, err = valuer.Value()
 		if err != nil {
 			return nil, xerrors.WithStackTrace(fmt.Errorf("driver.Valuer error: %w", err))
 		}
@@ -438,15 +470,26 @@ func toValue(v any) (_ value.Value, err error) {
 				return value.BytesValue(v.Bytes()), nil
 			}
 			list := make([]value.Value, v.Len())
+			nullable := hasNilSQLNull(v)
 
 			for i := range list {
-				list[i], err = toValue(v.Index(i).Interface())
+				if nullable {
+					list[i], err = sqlNullPointerValue(v.Index(i))
+				} else {
+					list[i], err = toValue(v.Index(i).Interface())
+				}
 				if err != nil {
 					return nil, xerrors.WithStackTrace(
 						fmt.Errorf("cannot parse item #%d of slice %T: %w",
 							i, x, err,
 						),
 					)
+				}
+				if nullable && i > 0 && !types.Equal(list[0].Type(), list[i].Type()) {
+					return nil, xerrors.WithStackTrace(fmt.Errorf(
+						"inconsistent item types %s and %s in %T: %w",
+						list[0].Type(), list[i].Type(), x, errUnsupportedType,
+					))
 				}
 			}
 

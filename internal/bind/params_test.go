@@ -693,6 +693,11 @@ func TestToValue(t *testing.T) {
 			err:  errUnsupportedType,
 		},
 		{
+			name: "untyped nil and typed list item",
+			src:  []*sql.Null[any]{nil, {V: "a", Valid: true}},
+			err:  errUnsupportedType,
+		},
+		{
 			name: xtest.CurrentFileLine(),
 			src:  [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
 			dst:  nil,
@@ -1163,6 +1168,25 @@ func TestToValueNilValuer(t *testing.T) {
 			dst:  value.TextValue("nil"),
 		},
 		{
+			name: "non-nil NullByte",
+			src:  &sql.NullByte{Byte: 42, Valid: true},
+			dst:  value.Int64Value(42),
+		},
+		{
+			name: "list without nil pointers",
+			src:  []*sql.NullString{{String: "a", Valid: true}},
+			dst:  value.ListValue(value.TextValue("a")),
+		},
+		{
+			name: "list with nil pointer",
+			src:  []*sql.NullByte{{Byte: 42, Valid: true}, nil, {}},
+			dst: value.ListValue(
+				value.OptionalValue(value.Uint8Value(42)),
+				value.NullValue(types.Uint8),
+				value.NullValue(types.Uint8),
+			),
+		},
+		{
 			name: "struct field",
 			src: struct {
 				A *sql.NullString `sql:"a"`
@@ -1622,6 +1646,16 @@ func TestSQLNullTypes(t *testing.T) {
 			name:     "NullBool nil pointer",
 			src:      (*sql.NullBool)(nil),
 			expected: value.NullValue(types.Bool),
+		},
+		{
+			name:     "NullByte nil pointer",
+			src:      (*sql.NullByte)(nil),
+			expected: value.NullValue(types.Uint8),
+		},
+		{
+			name:     "sql.Null[any] nil pointer",
+			src:      (*sql.Null[any])(nil),
+			expected: value.LiteralNullValue(),
 		},
 		{
 			name:     "NullInt64 nil pointer",
