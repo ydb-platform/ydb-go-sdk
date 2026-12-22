@@ -288,6 +288,11 @@ func toType(v any) (_ types.Type, err error) { //nolint:funlen,gocyclo
 
 //nolint:gocyclo,funlen
 func toValue(v any) (_ value.Value, err error) {
+	// Try custom converters first
+	if customValue, ok := convertWithCustomConverters(v); ok {
+		return customValue, nil
+	}
+
 	if x, ok := asUUID(v); ok {
 		return x, nil
 	}
@@ -301,6 +306,11 @@ func toValue(v any) (_ value.Value, err error) {
 		if err != nil {
 			return nil, xerrors.WithStackTrace(fmt.Errorf("driver.Valuer error: %w", err))
 		}
+	}
+
+	// Try custom converters again after valuer conversion
+	if customValue, ok := convertWithCustomConverters(v); ok {
+		return customValue, nil
 	}
 
 	if x, ok := asUUID(v); ok {
@@ -509,11 +519,24 @@ func supportNewTypeLink(x any) string {
 
 func toYdbParam(name string, value any) (*params.Parameter, error) {
 	if nv, has := value.(driver.NamedValue); has {
-		n, v := nv.Name, nv.Value
-		if n != "" {
-			name = n
+		if nv.Name != "" {
+			name = nv.Name
 		}
-		value = v
+
+		if name == "" {
+			return nil, xerrors.WithStackTrace(errUnnamedParam)
+		}
+
+		if name[0] != '$' {
+			name = "$" + name
+		}
+
+		// Try custom named value converters first
+		if customValue, ok := convertNamedValueWithCustomConverters(nv); ok {
+			return params.Named(name, customValue), nil
+		}
+
+		value = nv.Value
 	}
 
 	if nv, ok := value.(params.NamedValue); ok {
@@ -524,9 +547,11 @@ func toYdbParam(name string, value any) (*params.Parameter, error) {
 	if err != nil {
 		return nil, xerrors.WithStackTrace(err)
 	}
+
 	if name == "" {
 		return nil, xerrors.WithStackTrace(errUnnamedParam)
 	}
+
 	if name[0] != '$' {
 		name = "$" + name
 	}
