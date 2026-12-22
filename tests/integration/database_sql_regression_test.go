@@ -41,22 +41,23 @@ func TestDatabaseSQLAutoDeclareNullableArguments(t *testing.T) {
 			reverse := []*sql.NullString{nil, {String: "valid", Valid: true}}
 			row := db.QueryRowContext(scope.Ctx, `
 				SELECT
-					$null_byte IS NULL,
+					$null_byte IS NULL AND $custom IS NULL,
 					ListLength(ListFilter($forward, ($item) -> { RETURN $item IS NULL; })),
 					ListLength(ListFilter($reverse, ($item) -> { RETURN $item IS NULL; }))
 			`,
 				sql.Named("null_byte", nullByte),
+				sql.Named("custom", (*nilValuer)(nil)),
 				sql.Named("forward", forward),
 				sql.Named("reverse", reverse),
 			)
 
 			var (
-				nullByteIsNull bool
-				forwardNulls   uint64
-				reverseNulls   uint64
+				bothNull     bool
+				forwardNulls uint64
+				reverseNulls uint64
 			)
-			scope.Require.NoError(row.Scan(&nullByteIsNull, &forwardNulls, &reverseNulls))
-			scope.Require.True(nullByteIsNull)
+			scope.Require.NoError(row.Scan(&bothNull, &forwardNulls, &reverseNulls))
+			scope.Require.True(bothNull)
 			scope.Require.Equal(uint64(1), forwardNulls)
 			scope.Require.Equal(uint64(1), reverseNulls)
 		})
@@ -478,4 +479,10 @@ type testValuer struct {
 
 func (v *testValuer) Value() (driver.Value, error) {
 	return v.value, nil
+}
+
+type nilValuer string
+
+func (v nilValuer) Value() (driver.Value, error) {
+	return string(v), nil
 }
