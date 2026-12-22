@@ -1,3 +1,9 @@
+## v3.159.11
+
+### Bug fixes
+
+* Fixed `database/sql` over the Query Service sending requests of a session to an arbitrary node instead of the session node
+
 ## v3.159.10
 * Fixed `traceparent` header of gRPC requests to carry the actual sampled flag of the span: spans of tracing adapters implementing `IsSampled() bool` are propagated with trace flags `00` when not sampled
 
