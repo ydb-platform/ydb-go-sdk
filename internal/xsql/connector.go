@@ -42,10 +42,11 @@ type (
 
 		processor Engine
 
-		TableOpts             []xtable.Option
-		QueryOpts             []xquery.Option
-		disableServerBalancer bool
-		onClose               []func(*Connector)
+		TableOpts              []xtable.Option
+		QueryOpts              []xquery.Option
+		disableServerBalancer  bool
+		disableUnsafeExecRetry bool
+		onClose                []func(*Connector)
 
 		clock                clockwork.Clock
 		done                 chan struct{}

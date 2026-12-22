@@ -18,26 +18,16 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
-// errYdbErrors lists representative YDB errors that should be mapped to
-// driver.ErrBadConn when they escape the xsql proxy layer. The exception is an
-// exec that database/sql repeats: see wantExecBadConn.
+// errYdbErrors lists representative YDB errors that should always be mapped to
+// driver.ErrBadConn when they escape the xsql proxy layer.
 var errYdbErrors = []error{
 	xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_BAD_SESSION)),
 	xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_SESSION_BUSY)),
 	xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_SESSION_EXPIRED)),
 	xerrors.Transport(grpcStatus.Error(grpcCodes.Unavailable, "unavailable")),
 	xerrors.Transport(grpcStatus.Error(grpcCodes.Internal, "internal")),
-	xerrors.Transport(grpcStatus.Error(grpcCodes.Aborted, "aborted")),
 	context.DeadlineExceeded,
 	context.Canceled,
-}
-
-// wantExecBadConn reports whether an exec failed with err is mapped to
-// driver.ErrBadConn: only errors from errYdbErrors that the retry package
-// repeats for non-idempotent operations are.
-func wantExecBadConn(err error) bool {
-	return xerrors.IsOperationError(err, Ydb.StatusIds_BAD_SESSION, Ydb.StatusIds_SESSION_BUSY) ||
-		xerrors.IsTransportError(err, grpcCodes.Aborted)
 }
 
 // mockErrConn is a mock common.Conn that returns a configurable error on every
@@ -163,7 +153,7 @@ func TestConnProxy_BadConnMapping(t *testing.T) {
 			t.Run("ExecContext_NoTx", func(t *testing.T) {
 				conn := newErrConn(ydbErr)
 				_, err := conn.ExecContext(context.Background(), "SELECT 1", []driver.NamedValue{})
-				require.Equal(t, wantExecBadConn(ydbErr), xerrors.Is(err, driver.ErrBadConn))
+				require.Equal(t, wantBadConn, xerrors.Is(err, driver.ErrBadConn))
 			})
 
 			t.Run("QueryContext_WithTx", func(t *testing.T) {
@@ -264,7 +254,7 @@ func TestStmtProxy_BadConnMapping(t *testing.T) {
 
 			t.Run("ExecContext", func(t *testing.T) {
 				_, err := newStmt().ExecContext(context.Background(), []driver.NamedValue{})
-				require.Equal(t, wantExecBadConn(ydbErr), xerrors.Is(err, driver.ErrBadConn))
+				require.Equal(t, wantBadConn, xerrors.Is(err, driver.ErrBadConn))
 			})
 		})
 	}
