@@ -153,8 +153,7 @@ func TestWriterCounterEventsSkipDirectAndMultiWriters(t *testing.T) {
 func TestWriterCloseReturnsWhileAcknowledgementMetricIsRecording(t *testing.T) {
 	recording, release := make(empty.Chan), make(empty.Chan)
 	var written atomic.Int64
-	ctx, cancel := context.WithCancel(xtest.Context(t))
-	defer cancel()
+	ctx := xtest.Context(t)
 	finishMetric := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(finishMetric)
 	w := newTestWriterStopped(WithTrace(&trace.Topic{
@@ -170,11 +169,9 @@ func TestWriterCloseReturnsWhileAcknowledgementMetricIsRecording(t *testing.T) {
 	go func() { acked <- w.queue.AcksReceived([]rawtopicwriter.WriteAck{{SeqNo: 1}}) }()
 	xtest.WaitChannelClosed(t, recording)
 
-	go func() {
-		<-w.queue.closedChan
-		cancel()
-	}()
-	require.NoError(t, w.Close(ctx))
+	closed := make(chan error, 1)
+	go func() { closed <- w.Close(ctx) }()
+	require.NoError(t, waitQueueResult(t, closed))
 	finishMetric()
 	require.NoError(t, waitQueueResult(t, acked))
 	require.Equal(t, int64(1), written.Load())

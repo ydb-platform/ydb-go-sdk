@@ -167,6 +167,9 @@ func TestTopicWriterCountersUseDriverLabels(t *testing.T) {
 			for range messages {
 				require.NoError(t, write(ctx, topicwriter.Message{Data: strings.NewReader(payload)}))
 			}
+			if !tc.transactional {
+				require.GreaterOrEqual(t, server.firstMessageAttempts.Load(), int64(2), "first message should be resent")
+			}
 			if tc.mode != nil {
 				require.NoError(t, finish(ctx))
 				requireNoTopicWriterCounters(t, registry)
@@ -391,6 +394,7 @@ func checkWriterCounters(t *testing.T, cfg topicTestConfig, tr *trace.Topic, des
 	named := trace.TopicWriterInfo{Topic: "orders", WriterName: "billing"}
 	unnamed := trace.TopicWriterInfo{Topic: "/db/./orders/"}
 	explicitDefault := trace.TopicWriterInfo{Topic: "/db/orders", WriterName: "default"}
+	payments := trace.TopicWriterInfo{Topic: "payments"}
 	for _, n := range []int{0, -1} {
 		gtrace.TopicOnWriterAcceptedMessages(tr, named, n, int64(n))
 		gtrace.TopicOnWriterWrittenMessages(tr, named, n)
@@ -402,6 +406,8 @@ func checkWriterCounters(t *testing.T, cfg topicTestConfig, tr *trace.Topic, des
 	gtrace.TopicOnWriterAcceptedMessages(tr, explicitDefault, 3, 30)
 	gtrace.TopicOnWriterWrittenMessages(tr, unnamed, 1)
 	gtrace.TopicOnWriterWrittenMessages(tr, explicitDefault, 2)
+	gtrace.TopicOnWriterAcceptedMessages(tr, payments, 7, 70)
+	gtrace.TopicOnWriterWrittenMessages(tr, payments, 6)
 
 	writerLabelNames := []string{"endpoint", "database", "topic", nameLabel}
 	namedLabels := map[string]string{
@@ -410,17 +416,21 @@ func checkWriterCounters(t *testing.T, cfg topicTestConfig, tr *trace.Topic, des
 	unnamedLabels := map[string]string{
 		"endpoint": "node:2135", "database": "/db", "topic": "/db/orders", nameLabel: "default",
 	}
+	paymentsLabels := topicLabels(unnamedLabels, "topic", "/db/payments")
 	requireTopicCounter(t, cfg, sending, messageUnit, writerLabelNames,
 		&topicTestCounter{labels: namedLabels, adds: []int64{5}},
 		&topicTestCounter{labels: unnamedLabels, adds: []int64{1, 2, 3}},
+		&topicTestCounter{labels: paymentsLabels, adds: []int64{7}},
 	)
 	requireTopicCounter(t, cfg, bytes, byteUnit, writerLabelNames,
 		&topicTestCounter{labels: namedLabels, adds: []int64{500}},
 		&topicTestCounter{labels: unnamedLabels, adds: []int64{20, 30}},
+		&topicTestCounter{labels: paymentsLabels, adds: []int64{70}},
 	)
 	requireTopicCounter(t, cfg, written, messageUnit, writerLabelNames,
 		&topicTestCounter{labels: namedLabels, adds: []int64{4}},
 		&topicTestCounter{labels: unnamedLabels, adds: []int64{1, 2}},
+		&topicTestCounter{labels: paymentsLabels, adds: []int64{6}},
 	)
 }
 
@@ -897,8 +907,8 @@ func (t *topicTestTransaction) Rollback(context.Context) error {
 type topicWriterTestServer struct {
 	Ydb_Topic_V1.UnimplementedTopicServiceServer
 
-	failedWrite atomic.Bool
-	transaction *topicTestTransaction
+	firstMessageAttempts atomic.Int64
+	transaction          *topicTestTransaction
 }
 
 func (s *topicWriterTestServer) DescribeTopic(
@@ -931,9 +941,6 @@ func (s *topicWriterTestServer) StreamWrite(stream Ydb_Topic_V1.TopicService_Str
 			WriteStatistics: &Ydb_Topic.StreamWriteMessage_WriteResponse_WriteStatistics{},
 		}
 		request := msg.GetWriteRequest()
-		if s.transaction == nil && len(request.GetMessages()) > 0 && s.failedWrite.CompareAndSwap(false, true) {
-			return stream.Send(&Ydb_Topic.StreamWriteMessage_FromServer{Status: Ydb.StatusIds_UNAVAILABLE})
-		}
 		if transaction := s.transaction; transaction != nil &&
 			(request.GetTx().GetId() != transaction.ID() || request.GetTx().GetSession() != transaction.SessionID()) {
 			return grpcStatus.Error(grpcCodes.InvalidArgument, "expected write in the test transaction")
@@ -946,6 +953,9 @@ func (s *topicWriterTestServer) StreamWrite(stream Ydb_Topic_V1.TopicService_Str
 					WrittenInTx: &Ydb_Topic.StreamWriteMessage_WriteResponse_WriteAck_WrittenInTx{},
 				}
 			case message.GetSeqNo() == 1:
+				if s.firstMessageAttempts.Add(1) == 1 {
+					return stream.Send(&Ydb_Topic.StreamWriteMessage_FromServer{Status: Ydb.StatusIds_UNAVAILABLE})
+				}
 				ack.MessageWriteStatus = &Ydb_Topic.StreamWriteMessage_WriteResponse_WriteAck_Skipped_{
 					Skipped: &Ydb_Topic.StreamWriteMessage_WriteResponse_WriteAck_Skipped{
 						Reason: Ydb_Topic.StreamWriteMessage_WriteResponse_WriteAck_Skipped_REASON_ALREADY_WRITTEN,
