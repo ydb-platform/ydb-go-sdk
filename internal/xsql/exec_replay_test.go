@@ -250,6 +250,26 @@ func TestConnIsDoneAfterExecThatServerMightHaveExecuted(t *testing.T) {
 			},
 		},
 		{
+			name: "get tables",
+			call: func(ctx context.Context, cc *sql.Conn, _ *sql.Stmt) error {
+				return cc.Raw(func(driverConn any) error {
+					_, err := driverConn.(*Conn).GetTables(ctx, "counters", false, true)
+
+					return err
+				})
+			},
+		},
+		{
+			name: "table exists",
+			call: func(ctx context.Context, cc *sql.Conn, _ *sql.Stmt) error {
+				return cc.Raw(func(driverConn any) error {
+					_, err := driverConn.(*Conn).IsTableExists(ctx, "counters")
+
+					return err
+				})
+			},
+		},
+		{
 			name: "statement exec",
 			call: func(ctx context.Context, _ *sql.Conn, stmt *sql.Stmt) error {
 				_, err := stmt.ExecContext(ctx)
