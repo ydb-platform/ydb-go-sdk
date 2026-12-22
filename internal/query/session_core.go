@@ -231,7 +231,7 @@ func Open(
 	return core, nil
 }
 
-func (core *sessionCore) attach(ctx context.Context) (finalErr error) {
+func (core *sessionCore) attach(ctx context.Context) (finalErr error) { //nolint:funlen
 	onDone := gtrace.QueryOnSessionAttach(core.Trace, &ctx,
 		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/query.(*sessionCore).attach"),
 		core,
