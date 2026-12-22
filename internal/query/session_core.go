@@ -254,10 +254,13 @@ func (core *sessionCore) attach(ctx, waitCtx context.Context) (finalErr error) {
 	}
 
 	attachStream, err := core.startAttach(attachCtx)
-	if stop != nil && !stop() && (err == nil || xerrors.IsContextError(err)) {
+	if stop != nil {
+		stop()
+	}
+	if waitErr := waitCtx.Err(); waitErr != nil && (err == nil || xerrors.IsContextError(err)) {
 		err = xerrors.TransportError(err)
 		if err == nil || xerrors.IsTransportError(err, grpcCodes.Canceled) {
-			err = waitCtx.Err()
+			err = waitErr
 		}
 	}
 	if err != nil {

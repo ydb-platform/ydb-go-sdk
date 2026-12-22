@@ -268,6 +268,24 @@ func TestCreateSessionAttachWaitContext(t *testing.T) {
 	}
 }
 
+func TestCreateSessionCanceledBeforeAttachCallback(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	waitCtx := delayedAfterFuncContext{Context: t.Context(), canceled: ctx}
+	s, attachCtx, err := createSessionWithAttach(waitCtx, t, func(context.Context) error {
+		cancel()
+
+		return nil
+	})
+	if s != nil {
+		_ = s.Close(t.Context())
+	}
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, s)
+	require.ErrorIs(t, attachCtx.Err(), context.Canceled)
+}
+
 func TestCreateSessionAttachWaitContextRace(t *testing.T) {
 	xtest.TestManyTimes(t, func(t testing.TB) {
 		ctx, cancel := context.WithCancel(t.Context())
@@ -663,6 +681,19 @@ func TestSessionCoreSessionShutdownHintClosesSession(t *testing.T) {
 		)
 		require.Equal(t, StatusClosed.String(), core.Status())
 	})
+}
+
+//nolint:containedctx // The test separates closing Done from running AfterFunc callbacks.
+type delayedAfterFuncContext struct {
+	context.Context
+
+	canceled context.Context
+}
+
+func (c delayedAfterFuncContext) Done() <-chan struct{} { return c.canceled.Done() }
+func (c delayedAfterFuncContext) Err() error            { return c.canceled.Err() }
+func (c delayedAfterFuncContext) AfterFunc(f func()) func() bool {
+	return context.AfterFunc(c.Context, f)
 }
 
 func newSessionConn(ctrl *gomock.Controller) *mock.MockClientConnInterface {
