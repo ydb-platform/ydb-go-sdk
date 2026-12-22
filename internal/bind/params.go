@@ -30,6 +30,7 @@ var (
 var (
 	uuidType    = reflect.TypeFor[uuid.UUID]()
 	uuidPtrType = reflect.TypeFor[*uuid.UUID]()
+	valuerType  = reflect.TypeFor[driver.Valuer]()
 )
 
 func asUUID(v any) (value.Value, bool) {
@@ -124,6 +125,22 @@ func asSQLNullValue(v any) (value.Value, bool) {
 	}
 
 	return value.OptionalValue(val), true
+}
+
+// callValuerValue returns NULL for a nil pointer to a type with the Value method declared on the value receiver,
+// the same way as database/sql does. Calling Value on such a pointer panics.
+func callValuerValue(valuer driver.Valuer) (driver.Value, error) {
+	rv := reflect.ValueOf(valuer)
+	if rv.Kind() != reflect.Pointer || !rv.IsNil() || !rv.Type().Elem().Implements(valuerType) {
+		return valuer.Value()
+	}
+
+	if rv.Type().Elem().PkgPath() == "database/sql" {
+		// zero sql.Null* is NULL of a known type
+		return toValue(reflect.Zero(rv.Type().Elem()).Interface())
+	}
+
+	return nil, nil
 }
 
 var reflectBaseTypes = map[reflect.Kind]reflect.Type{
@@ -297,7 +314,7 @@ func toValue(v any) (_ value.Value, err error) {
 	}
 
 	if valuer, ok := v.(driver.Valuer); ok {
-		v, err = valuer.Value()
+		v, err = callValuerValue(valuer)
 		if err != nil {
 			return nil, xerrors.WithStackTrace(fmt.Errorf("driver.Valuer error: %w", err))
 		}

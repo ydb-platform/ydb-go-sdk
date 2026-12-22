@@ -45,6 +45,22 @@ func (v testValuer) Value() (driver.Value, error) {
 	return v.value, nil
 }
 
+// testEmbeddedValuer gets Value from the embedded pointer.
+type testEmbeddedValuer struct {
+	*sql.NullString
+}
+
+// testPointerValuer declares Value on the pointer receiver and handles nil by itself.
+type testPointerValuer struct{}
+
+func (v *testPointerValuer) Value() (driver.Value, error) {
+	if v == nil {
+		return "nil", nil
+	}
+
+	return "not nil", nil
+}
+
 // testJSONMarshaler is a struct with a private json.RawMessage field that
 // implements json.Marshaler and json.Unmarshaler without inheriting driver.Valuer.
 type testJSONMarshaler struct {
@@ -1120,6 +1136,48 @@ func TestYdbParam(t *testing.T) {
 	}
 }
 
+func TestToValueNilValuer(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		src  any
+		dst  value.Value
+	}{
+		{
+			name: "value receiver",
+			src:  (*testValuer)(nil),
+			dst:  value.VoidValue(),
+		},
+		{
+			name: "embedded valuer",
+			src:  (*testEmbeddedValuer)(nil),
+			dst:  value.VoidValue(),
+		},
+		{
+			name: "value receiver, not nil",
+			src:  &testValuer{value: "a"},
+			dst:  value.TextValue("a"),
+		},
+		{
+			name: "pointer receiver",
+			src:  (*testPointerValuer)(nil),
+			dst:  value.TextValue("nil"),
+		},
+		{
+			name: "struct field",
+			src: struct {
+				A *sql.NullString `sql:"a"`
+			}{},
+			dst: value.StructValue(value.StructValueField{Name: "a", V: value.NullValue(types.Text)}),
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dst, err := toValue(tt.src)
+			require.NoError(t, err)
+			require.Equal(t, tt.dst, dst)
+		})
+	}
+}
+
 func TestArgsToParams(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
@@ -1558,6 +1616,31 @@ func TestSQLNullTypes(t *testing.T) {
 		{
 			name:     "sql.Null[uuid.UUID] invalid",
 			src:      sql.Null[uuid.UUID]{V: uuid.UUID{}, Valid: false},
+			expected: value.NullValue(types.UUID),
+		},
+		{
+			name:     "NullBool nil pointer",
+			src:      (*sql.NullBool)(nil),
+			expected: value.NullValue(types.Bool),
+		},
+		{
+			name:     "NullInt64 nil pointer",
+			src:      (*sql.NullInt64)(nil),
+			expected: value.NullValue(types.Int64),
+		},
+		{
+			name:     "NullString nil pointer",
+			src:      (*sql.NullString)(nil),
+			expected: value.NullValue(types.Text),
+		},
+		{
+			name:     "NullTime nil pointer",
+			src:      (*sql.NullTime)(nil),
+			expected: value.NullValue(types.Timestamp),
+		},
+		{
+			name:     "sql.Null[uuid.UUID] nil pointer",
+			src:      (*sql.Null[uuid.UUID])(nil),
 			expected: value.NullValue(types.UUID),
 		},
 	}
