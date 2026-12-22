@@ -22,10 +22,13 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicmock"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicwritetest"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/tx"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topiclistener"
 	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topicoptions"
+	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topicwriter"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
@@ -104,6 +107,88 @@ func TestTopicPullReaderReturnsTerminalErrorWithoutCountingIt(t *testing.T) {
 	require.Empty(t, registry.series("ydb.topic.reader.session.errors"))
 }
 
+func TestTopicWriterCountersUseDriverLabels(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		transactional bool
+		mode          topicoptions.WriterOption
+	}{
+		{"single writer", false, nil},
+		{"direct writer", false, topicoptions.WithWriterDirectWrite(true)},
+		{"multiwriter", false, topicoptions.WithWriteToManyPartitions()},
+		{"transactional single writer", true, nil},
+		{"transactional direct writer", true, topicoptions.WithWriterDirectWrite(true)},
+		{"transactional multiwriter", true, topicoptions.WithWriteToManyPartitions()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			registry := newRecordingRegistry()
+			server := &topicWriterTestServer{}
+			if tc.transactional {
+				server.transaction = &topicTestTransaction{Identifier: tx.ID("test-transaction")}
+			}
+			dsn := topicmock.GrpcMockTopicConnString(fixenv.New(t), server)
+			db, err := ydb.Open(ctx, dsn, WithTraces(recordingConfig{
+				registry: registry, details: trace.TopicWriterStreamEvents,
+			}))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close(context.Background()) })
+
+			const messages = 3
+			const payload = "payload"
+			counted := make(chan struct{})
+			var matched atomic.Int64
+			opts := []topicoptions.WriterOption{
+				topicoptions.WithWriterName("billing"),
+				topicoptions.WithWriterWaitServerAck(true),
+				topicoptions.WithWriterTrace(trace.Topic{
+					OnWriterWrittenMessages: func(info trace.TopicWriterWrittenMessagesInfo) {
+						if matched.Add(int64(info.MessagesCount)) == messages {
+							close(counted)
+						}
+					},
+				}),
+			}
+			if tc.mode != nil {
+				opts = append(opts, tc.mode)
+			}
+			var write func(context.Context, ...topicwriter.Message) error
+			var finish func(context.Context) error
+			if tc.transactional {
+				w, err := db.Topic().StartTransactionalWriter(server.transaction, "orders", opts...)
+				require.NoError(t, err)
+				write, finish = w.Write, server.transaction.Rollback
+			} else {
+				w, err := db.Topic().StartWriter("orders", opts...)
+				require.NoError(t, err)
+				write, finish = w.Write, w.Close
+			}
+			t.Cleanup(func() { _ = finish(context.Background()) })
+			for range messages {
+				require.NoError(t, write(ctx, topicwriter.Message{Data: strings.NewReader(payload)}))
+			}
+			if !tc.transactional {
+				require.GreaterOrEqual(t, server.firstMessageAttempts.Load(), int64(2), "first message should be resent")
+			}
+			if tc.mode != nil {
+				require.NoError(t, finish(ctx))
+				requireNoTopicWriterCounters(t, registry)
+
+				return
+			}
+			xtest.WaitChannelClosed(t, counted)
+			labels := map[string]string{
+				"endpoint": db.Endpoint(), "database": db.Name(), "topic": "/local/orders", "writer_name": "billing",
+			}
+			require.Equal(t, float64(messages), registry.value("ydb.topic.writer.sending.messages", labels))
+			require.Equal(t, float64(messages*len(payload)), registry.value("ydb.topic.writer.sending.bytes", labels))
+			require.Equal(t, float64(messages), registry.value("ydb.topic.writer.written.messages", labels))
+			require.NoError(t, finish(ctx))
+			require.Equal(t, float64(messages), registry.value("ydb.topic.writer.written.messages", labels))
+		})
+	}
+}
+
 func TestWithTracesSelectsTopicDescriptorRegistry(t *testing.T) {
 	type rootConfig struct {
 		Config
@@ -114,11 +199,31 @@ func TestWithTracesSelectsTopicDescriptorRegistry(t *testing.T) {
 	const name, gaugeName = "ydb.topic.reader.session.errors", "ydb.topic.reader.partition_session.count"
 	details := trace.TopicListenerStreamEvents
 
+	t.Run("reader and writer prefer their own descriptor registries", func(t *testing.T) {
+		reader := topicTestDescriptors{newTopicTestConfig(&details)}
+		writer := topicTestDescriptors{newTopicTestConfig(&details)}
+		root := topicTestDescriptors{newTopicTestConfig(&details)}
+		scopes := topicTestScopes{Config: newTopicTestConfig(&details), reader: reader, writer: writer}
+		WithTraces(rootConfig{Config: scopes, RegistryWithDescriptors: root, RegistryWithGaugeDescriptors: root})
+
+		require.Empty(t, root.vectors)
+		require.Len(t, writer.vectors, 3)
+		require.Len(t, reader.vectors, 4)
+		require.Empty(t, root.gauges)
+		require.Equal(t, "{session}", reader.gauges[gaugeName].unit)
+		for name := range writer.vectors {
+			require.True(t, strings.HasPrefix(name, "ydb.topic.writer."), name)
+		}
+		for name := range reader.vectors {
+			require.True(t, strings.HasPrefix(name, "ydb.topic.reader."), name)
+		}
+	})
+
 	t.Run("root descriptors with legacy scopes", func(t *testing.T) {
 		root := topicTestDescriptors{newTopicTestConfig(&details)}
 		scoped := newTopicTestConfig(&details)
 		WithTraces(rootConfig{Config: scoped, RegistryWithDescriptors: root, RegistryWithGaugeDescriptors: root})
-		require.Len(t, root.vectors, 4)
+		require.Len(t, root.vectors, 7)
 		require.Contains(t, root.vectors, name)
 		require.Equal(t, "{error}", root.vectors[name].unit)
 		require.NotContains(t, scoped.gauges, "custom_ydb_ydb_topic_reader_partition_session_count")
@@ -126,15 +231,20 @@ func TestWithTracesSelectsTopicDescriptorRegistry(t *testing.T) {
 		require.Equal(t, "{session}", root.gauges[gaugeName].unit)
 	})
 
-	t.Run("scoped descriptors take precedence", func(t *testing.T) {
+	t.Run("only writer falls back to root descriptors", func(t *testing.T) {
 		root := topicTestDescriptors{newTopicTestConfig(&details)}
-		scoped := topicTestDescriptors{newTopicTestConfig(&details)}
-		WithTraces(rootConfig{Config: scoped, RegistryWithDescriptors: root, RegistryWithGaugeDescriptors: root})
-		require.Empty(t, root.vectors)
-		require.Contains(t, scoped.vectors, name)
-		require.Equal(t, "{error}", scoped.vectors[name].unit)
-		require.Empty(t, root.gauges)
-		require.Equal(t, "{session}", scoped.gauges[gaugeName].unit)
+		reader := topicTestDescriptors{newTopicTestConfig(&details)}
+		writer := newTopicTestConfig(&details)
+		scopes := topicTestScopes{Config: newTopicTestConfig(&details), reader: reader, writer: writer}
+		WithTraces(rootConfig{Config: scopes, RegistryWithDescriptors: root})
+
+		require.Empty(t, writer.vectors)
+		require.Len(t, root.vectors, 3)
+		require.Len(t, reader.vectors, 4)
+		require.Contains(t, reader.vectors, name)
+		const sending = "ydb.topic.writer.sending.messages"
+		require.Contains(t, root.vectors, sending)
+		require.Contains(t, root.vectors[sending].names, "writer.name")
 	})
 
 	t.Run("gauge descriptors need descriptor counters", func(t *testing.T) {
@@ -183,7 +293,7 @@ func TestTopicCounterRegistryContract(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			details := trace.DetailsAll
+			details := trace.TopicReaderMessageEvents | trace.TopicListenerStreamEvents
 			cfg := newTopicTestConfig(&details)
 			var registry Config = cfg
 			pull := map[string]string{
@@ -197,7 +307,11 @@ func TestTopicCounterRegistryContract(t *testing.T) {
 			} else {
 				listener["consumer"] = ""
 			}
-			emitTopicContractEvents(registry)
+			writerDetails := trace.TopicWriterStreamEvents
+			writer := newTopicTestConfig(&writerDetails)
+			scopes := topicTestScopes{Config: cfg, reader: registry, writer: writer.withDescriptors(!tc.descriptors)}
+			tr := topic(scopes, nil).bind(topicTestDriver("a/../db"))
+			emitTopicContractEvents(tr)
 			require.Len(t, cfg.vectors, 4)
 
 			messageLabelNames := []string{"endpoint", "database", "topic", "consumer", tc.readerNameLabel}
@@ -234,14 +348,32 @@ func TestTopicCounterRegistryContract(t *testing.T) {
 					{labels: listenerMessages, adds: []float64{1}},
 				},
 			}}, cfg.gauges)
+			checkWriterCounters(t, writer, &tr, !tc.descriptors)
+
+			t.Run("independent detail masks", func(t *testing.T) {
+				record := func() {
+					gtrace.TopicOnReaderReceivedMessages(&tr, trace.TopicReaderInfo{}, "orders", 1)
+					gtrace.TopicOnWriterWrittenMessages(&tr, trace.TopicWriterInfo{Topic: "orders"}, 1)
+				}
+				readerBefore, writerBefore := cfg.calls(), writer.calls()
+				details = 0
+				record()
+				require.Equal(t, readerBefore, cfg.calls())
+				writerAfter := writer.calls()
+				require.NotEqual(t, writerBefore, writerAfter)
+
+				details, writerDetails = trace.TopicReaderMessageEvents, 0
+				record()
+				require.NotEqual(t, readerBefore, cfg.calls())
+				require.Equal(t, writerAfter, writer.calls())
+			})
 		})
 	}
 }
 
 // emitTopicContractEvents reports volume for a named pull reader and for an unnamed listener.
 // Only the listener's terminal failure contributes to the session error counter.
-func emitTopicContractEvents(registry Config) {
-	tr := topic(registry, nil).bind(topicTestDriver("a/../db"))
+func emitTopicContractEvents(tr trace.Topic) {
 	pull := trace.TopicReaderInfo{Consumer: "workers", ReaderName: "orders"}
 	listener := trace.TopicReaderInfo{Listener: true}
 	for _, n := range []int{0, -1} {
@@ -282,8 +414,91 @@ func topicLabels(base map[string]string, pairs ...string) map[string]string {
 	return labels
 }
 
+func checkWriterCounters(t *testing.T, cfg topicTestConfig, tr *trace.Topic, descriptors bool) {
+	t.Helper()
+	nameLabel := "writer_name"
+	sending := "custom_ydb_topic_writer_sending_messages"
+	bytes := "custom_ydb_topic_writer_sending_bytes"
+	written := "custom_ydb_topic_writer_written_messages"
+	var messageUnit, byteUnit string
+	if descriptors {
+		nameLabel = "writer.name"
+		sending = "ydb.topic.writer.sending.messages"
+		bytes = "ydb.topic.writer.sending.bytes"
+		written = "ydb.topic.writer.written.messages"
+		messageUnit, byteUnit = "{message}", "By"
+	}
+	named := trace.TopicWriterInfo{Topic: "orders", WriterName: "billing"}
+	unnamed := trace.TopicWriterInfo{Topic: "/db/./orders/"}
+	explicitDefault := trace.TopicWriterInfo{Topic: "/db/orders", WriterName: "default"}
+	payments := trace.TopicWriterInfo{Topic: "payments"}
+	for _, n := range []int{0, -1} {
+		gtrace.TopicOnWriterAcceptedMessages(tr, named, n, int64(n))
+		gtrace.TopicOnWriterWrittenMessages(tr, named, n)
+	}
+	gtrace.TopicOnWriterAcceptedMessages(tr, named, 5, 500)
+	gtrace.TopicOnWriterWrittenMessages(tr, named, 4)
+	gtrace.TopicOnWriterAcceptedMessages(tr, unnamed, 1, 0)
+	gtrace.TopicOnWriterAcceptedMessages(tr, unnamed, 2, 20)
+	gtrace.TopicOnWriterAcceptedMessages(tr, explicitDefault, 3, 30)
+	gtrace.TopicOnWriterWrittenMessages(tr, unnamed, 1)
+	gtrace.TopicOnWriterWrittenMessages(tr, explicitDefault, 2)
+	gtrace.TopicOnWriterAcceptedMessages(tr, payments, 7, 70)
+	gtrace.TopicOnWriterWrittenMessages(tr, payments, 6)
+
+	writerLabelNames := []string{"endpoint", "database", "topic", nameLabel}
+	namedLabels := map[string]string{
+		"endpoint": "node:2135", "database": "/db", "topic": "/db/orders", nameLabel: "billing",
+	}
+	unnamedLabels := map[string]string{
+		"endpoint": "node:2135", "database": "/db", "topic": "/db/orders", nameLabel: "default",
+	}
+	paymentsLabels := topicLabels(unnamedLabels, "topic", "/db/payments")
+	requireTopicCounter(t, cfg, sending, messageUnit, writerLabelNames,
+		&topicTestCounter{labels: namedLabels, adds: []int64{5}},
+		&topicTestCounter{labels: unnamedLabels, adds: []int64{1, 2, 3}},
+		&topicTestCounter{labels: paymentsLabels, adds: []int64{7}},
+	)
+	requireTopicCounter(t, cfg, bytes, byteUnit, writerLabelNames,
+		&topicTestCounter{labels: namedLabels, adds: []int64{500}},
+		&topicTestCounter{labels: unnamedLabels, adds: []int64{20, 30}},
+		&topicTestCounter{labels: paymentsLabels, adds: []int64{70}},
+	)
+	requireTopicCounter(t, cfg, written, messageUnit, writerLabelNames,
+		&topicTestCounter{labels: namedLabels, adds: []int64{4}},
+		&topicTestCounter{labels: unnamedLabels, adds: []int64{1, 2}},
+		&topicTestCounter{labels: paymentsLabels, adds: []int64{6}},
+	)
+}
+
+func TestWriterAcceptedBatchUsesOneDetailMask(t *testing.T) {
+	var details atomicDetails
+	details.Store(uint64(trace.TopicWriterStreamEvents))
+	var messages, bytes topicTestCounter
+	vectors := topicCounterVectors{
+		writer: topicMetricScope{config: recordingConfig{details: &details}},
+		sending: topicTestCounterVec(func(map[string]string) Counter {
+			// Disable volume metrics while the first batch is being recorded.
+			details.Store(0)
+
+			return &messages
+		}),
+		sendingBytes: topicTestCounterVec(func(map[string]string) Counter { return &bytes }),
+	}
+	tr := vectors.bind(topicTestDriver("/db"))
+	writer := trace.TopicWriterInfo{Topic: "orders"}
+	gtrace.TopicOnWriterAcceptedMessages(&tr, writer, 1, 42)
+	gtrace.TopicOnWriterAcceptedMessages(&tr, writer, 2, 84)
+	require.Equal(t, []int64{1}, messages.adds)
+	require.Equal(t, []int64{42}, bytes.adds)
+}
+
 func TestTopicCounterDetails(t *testing.T) {
-	details := trace.DetailsAll
+	const (
+		readerPrefix = "custom_ydb_topic_reader_"
+		writerPrefix = "custom_ydb_topic_writer_"
+	)
+	var details trace.Details
 	cfg := newTopicTestConfig(&details)
 	tr := topic(cfg, nil).bind(topicTestDriver(""))
 
@@ -291,12 +506,15 @@ func TestTopicCounterDetails(t *testing.T) {
 		name                   string
 		details                trace.Details
 		pullMessages, listener bool
+		writerMessages         bool
 	}{
-		{"disabled", trace.TopicReaderCustomerEvents, false, false},
-		{"pull messages", trace.TopicReaderMessageEvents, true, false},
-		{"pull stream events", trace.TopicReaderStreamEvents, false, false},
-		{"listener", trace.TopicListenerStreamEvents, false, true},
-		{"all", trace.DetailsAll, true, true},
+		{"disabled", trace.TopicReaderCustomerEvents, false, false, false},
+		{"pull messages", trace.TopicReaderMessageEvents, true, false, false},
+		{"pull stream events", trace.TopicReaderStreamEvents, false, false, false},
+		{"listener", trace.TopicListenerStreamEvents, false, true, false},
+		{"writer messages", trace.TopicWriterStreamEvents, false, false, true},
+		{"writer lifecycle", trace.TopicWriterStreamLifeCycleEvents, false, false, false},
+		{"all", trace.DetailsAll, true, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			details = tc.details
@@ -313,11 +531,24 @@ func TestTopicCounterDetails(t *testing.T) {
 				gtrace.TopicOnReaderSessionError(&tr, reader, false, errors.New("failure"))
 				gtrace.TopicOnReaderPartitionSessionsChanged(&tr, reader, "/orders", 1)
 				after := cfg.calls()
-				for _, name := range []string{"received_messages", "delivered_messages", "received_bytes"} {
+				for _, name := range []string{
+					readerPrefix + "received_messages", readerPrefix + "delivered_messages", readerPrefix + "received_bytes",
+				} {
 					require.Equal(t, messages, after[name] > before[name], name)
 				}
-				require.Equal(t, listener && tc.listener, after["session_errors"] > before["session_errors"])
+				name := readerPrefix + "session_errors"
+				require.Equal(t, listener && tc.listener, after[name] > before[name], name)
 				require.Greater(t, after["partition_session_count"], before["partition_session_count"])
+			}
+			before := cfg.calls()
+			writer := trace.TopicWriterInfo{Topic: "/orders"}
+			gtrace.TopicOnWriterAcceptedMessages(&tr, writer, 1, 1)
+			gtrace.TopicOnWriterWrittenMessages(&tr, writer, 1)
+			after := cfg.calls()
+			for _, name := range []string{
+				writerPrefix + "sending_messages", writerPrefix + "sending_bytes", writerPrefix + "written_messages",
+			} {
+				require.Equal(t, tc.writerMessages, after[name] > before[name], name)
 			}
 		})
 	}
@@ -349,7 +580,7 @@ func TestTopicDriversShareVectorsAndBindSeparateLabels(t *testing.T) {
 	vectors := topic(cfg, nil)
 	first := vectors.bind(topicTestDriver("/first"))
 	second := vectors.bind(topicTestDriver("/second"))
-	require.Len(t, cfg.vectors, 4)
+	require.Len(t, cfg.vectors, 7)
 	for name, vec := range cfg.vectors {
 		require.Equal(t, 1, vec.registrations, name)
 	}
@@ -363,6 +594,27 @@ func TestTopicDriversShareVectorsAndBindSeparateLabels(t *testing.T) {
 		{labels: topicLabels(labels, "database", "/first"), adds: []int64{100, 50}},
 		{labels: topicLabels(labels, "database", "/second"), adds: []int64{250}},
 	}, v.counters)
+
+	writer := trace.TopicWriterInfo{Topic: "orders"}
+	gtrace.TopicOnWriterAcceptedMessages(&first, writer, 2, 20)
+	gtrace.TopicOnWriterAcceptedMessages(&second, writer, 3, 30)
+	gtrace.TopicOnWriterWrittenMessages(&first, writer, 1)
+	gtrace.TopicOnWriterWrittenMessages(&second, writer, 2)
+
+	writerLabels := map[string]string{"endpoint": "node:2135", "writer_name": "default"}
+	for _, tc := range []struct {
+		metric        string
+		first, second int64
+	}{
+		{"sending_messages", 2, 3},
+		{"sending_bytes", 20, 30},
+		{"written_messages", 1, 2},
+	} {
+		require.Equal(t, []*topicTestCounter{
+			{labels: topicLabels(writerLabels, "database", "/first", "topic", "/first/orders"), adds: []int64{tc.first}},
+			{labels: topicLabels(writerLabels, "database", "/second", "topic", "/second/orders"), adds: []int64{tc.second}},
+		}, cfg.vectors["custom_ydb_topic_writer_"+tc.metric].counters, tc.metric)
+	}
 }
 
 func TestTopicMessageCountersBindOncePerSeries(t *testing.T) {
@@ -384,6 +636,43 @@ func TestTopicMessageCountersBindOncePerSeries(t *testing.T) {
 		{labels: topicLabels(labels, "topic", "/a", "consumer", "workers"), adds: []int64{5}},
 		{labels: topicLabels(labels, "topic", "/a", "reader_name", "orders"), adds: []int64{6}},
 	}, v.counters)
+}
+
+func TestWriterCountersShareBindingsForEquivalentTopicPaths(t *testing.T) {
+	for _, tc := range []struct {
+		database string
+		topics   []string
+		label    string
+	}{
+		{"/db", []string{"orders", "/db/orders", "./orders", "../db/orders"}, "/db/orders"},
+		{"/db", []string{"../orders", "/orders"}, "/orders"},
+		{"/", []string{"orders", "/orders"}, "/orders"},
+		{"/db", []string{".", "/db", "/db/."}, "/db"},
+		{"/db", []string{""}, ""},
+		{"", []string{"orders", "./orders"}, "orders"},
+		{"", []string{"/orders", "//orders/"}, "/orders"},
+	} {
+		t.Run(tc.database+" "+tc.label, func(t *testing.T) {
+			details := trace.TopicWriterStreamEvents
+			cfg := newTopicTestConfig(&details)
+			tr := topic(cfg, nil).bind(topicTestDriver(tc.database))
+			for _, topic := range tc.topics {
+				for _, name := range []string{"", "default"} {
+					writer := trace.TopicWriterInfo{Topic: topic, WriterName: name}
+					gtrace.TopicOnWriterAcceptedMessages(&tr, writer, 1, 3)
+					gtrace.TopicOnWriterWrittenMessages(&tr, writer, 1)
+				}
+			}
+			for _, metric := range []string{"sending_messages", "sending_bytes", "written_messages"} {
+				vec := cfg.vectors["custom_ydb_topic_writer_"+metric]
+				require.Len(t, vec.counters, 1, metric)
+				counter := vec.counters[0]
+				require.Equal(t, tc.label, counter.labels[topicPathLabel], metric)
+				require.Equal(t, "default", counter.labels["writer_name"], metric)
+				require.Len(t, counter.adds, 2*len(tc.topics), metric)
+			}
+		})
+	}
 }
 
 func TestTopicCounterCacheKeepsBindingsWhenFull(t *testing.T) {
@@ -416,7 +705,7 @@ func TestTopicCounterAddCapabilities(t *testing.T) {
 	counters := map[string]Counter{"/inc": &incOnly, "/float": &batched}
 	bindings := map[string]int{}
 	vectors := topicCounterVectors{
-		detailer: trace.TopicReaderMessageEvents,
+		reader: topicMetricScope{config: recordingConfig{details: trace.TopicReaderMessageEvents}},
 		received: topicTestCounterVec(func(labels map[string]string) Counter {
 			topic := labels["topic"]
 			bindings[topic]++
@@ -471,6 +760,16 @@ func TestTopicSessionErrorLabels(t *testing.T) {
 	}
 }
 
+func requireNoTopicWriterCounters(t *testing.T, registry *recordingRegistry) {
+	t.Helper()
+	for _, metric := range []string{
+		"ydb.topic.writer.sending.messages", "ydb.topic.writer.sending.bytes",
+		"ydb.topic.writer.written.messages",
+	} {
+		require.Empty(t, registry.series(metric), metric)
+	}
+}
+
 type atomicDetails struct{ atomic.Uint64 }
 
 func (d *atomicDetails) Details() trace.Details { return trace.Details(d.Load()) }
@@ -502,7 +801,6 @@ func (c topicTestConfig) WithSystem(scope string) Config {
 func (c topicTestConfig) calls() map[string]int {
 	calls := make(map[string]int, len(c.vectors))
 	for name, v := range c.vectors {
-		name = strings.TrimPrefix(name, "custom_ydb_topic_reader_")
 		for _, counter := range v.counters {
 			calls[name] += len(counter.adds) + counter.incs
 		}
@@ -547,6 +845,35 @@ func (c topicTestConfig) vector(name, unit string, names []string) CounterVec {
 	c.vectors[name] = v
 
 	return v
+}
+
+type topicTestScopes struct {
+	Config
+
+	reader, writer Config
+}
+
+func (c topicTestScopes) WithSystem(name string) Config {
+	switch name {
+	case "reader":
+		return c.reader.WithSystem(name)
+	case "writer":
+		return c.writer.WithSystem(name)
+	default:
+		c.Config = c.Config.WithSystem(name)
+		c.reader = c.reader.WithSystem(name)
+		c.writer = c.writer.WithSystem(name)
+
+		return c
+	}
+}
+
+func (c topicTestConfig) withDescriptors(enabled bool) Config {
+	if enabled {
+		return topicTestDescriptors{c}
+	}
+
+	return c
 }
 
 type topicTestDescriptors struct{ topicTestConfig }
@@ -662,6 +989,107 @@ func (s *topicDeniedServer) StreamRead(stream Ydb_Topic_V1.TopicService_StreamRe
 	}
 
 	return grpcStatus.Error(grpcCodes.PermissionDenied, "access denied")
+}
+
+type topicTestTransaction struct {
+	tx.Identifier
+
+	onCompleted tx.OnTransactionCompletedFunc
+}
+
+func (*topicTestTransaction) UnLazy(context.Context) error                { return nil }
+func (*topicTestTransaction) SessionID() string                           { return "test-tx-session" }
+func (*topicTestTransaction) NodeID() uint32                              { return 0 }
+func (*topicTestTransaction) OnBeforeCommit(tx.OnTransactionBeforeCommit) {}
+
+func (t *topicTestTransaction) OnCompleted(callback tx.OnTransactionCompletedFunc) {
+	t.onCompleted = callback
+}
+
+func (t *topicTestTransaction) Rollback(context.Context) error {
+	if callback := t.onCompleted; callback != nil {
+		t.onCompleted = nil
+		callback(errors.New("transaction rolled back"))
+	}
+
+	return nil
+}
+
+// For ordinary writes the first session fails after storing message 1. Its retry receives a skipped ACK.
+type topicWriterTestServer struct {
+	Ydb_Topic_V1.UnimplementedTopicServiceServer
+
+	firstMessageAttempts atomic.Int64
+	transaction          *topicTestTransaction
+}
+
+func (s *topicWriterTestServer) DescribeTopic(
+	_ context.Context,
+	req *Ydb_Topic.DescribeTopicRequest,
+) (*Ydb_Topic.DescribeTopicResponse, error) {
+	return topicwritetest.DescribeTopicResponse(req.GetPath(), []*Ydb_Topic.DescribeTopicResult_PartitionInfo{
+		{PartitionId: 0, Active: true, PartitionLocation: &Ydb_Topic.PartitionLocation{NodeId: 1, Generation: 1}},
+	})
+}
+
+func (s *topicWriterTestServer) StreamWrite(stream Ydb_Topic_V1.TopicService_StreamWriteServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	if err := stream.Send(&Ydb_Topic.StreamWriteMessage_FromServer{
+		Status: Ydb.StatusIds_SUCCESS,
+		ServerMessage: &Ydb_Topic.StreamWriteMessage_FromServer_InitResponse{
+			InitResponse: &Ydb_Topic.StreamWriteMessage_InitResponse{SessionId: "test"},
+		},
+	}); err != nil {
+		return err
+	}
+	for {
+		msg, err := stream.Recv()
+		if err != nil {
+			return err
+		}
+		response := &Ydb_Topic.StreamWriteMessage_WriteResponse{
+			WriteStatistics: &Ydb_Topic.StreamWriteMessage_WriteResponse_WriteStatistics{},
+		}
+		request := msg.GetWriteRequest()
+		if transaction := s.transaction; transaction != nil &&
+			(request.GetTx().GetId() != transaction.ID() || request.GetTx().GetSession() != transaction.SessionID()) {
+			return grpcStatus.Error(grpcCodes.InvalidArgument, "expected write in the test transaction")
+		}
+		for _, message := range request.GetMessages() {
+			ack := &Ydb_Topic.StreamWriteMessage_WriteResponse_WriteAck{SeqNo: message.GetSeqNo()}
+			switch {
+			case s.transaction != nil:
+				ack.MessageWriteStatus = &Ydb_Topic.StreamWriteMessage_WriteResponse_WriteAck_WrittenInTx_{
+					WrittenInTx: &Ydb_Topic.StreamWriteMessage_WriteResponse_WriteAck_WrittenInTx{},
+				}
+			case message.GetSeqNo() == 1:
+				if s.firstMessageAttempts.Add(1) == 1 {
+					return stream.Send(&Ydb_Topic.StreamWriteMessage_FromServer{Status: Ydb.StatusIds_UNAVAILABLE})
+				}
+				ack.MessageWriteStatus = &Ydb_Topic.StreamWriteMessage_WriteResponse_WriteAck_Skipped_{
+					Skipped: &Ydb_Topic.StreamWriteMessage_WriteResponse_WriteAck_Skipped{
+						Reason: Ydb_Topic.StreamWriteMessage_WriteResponse_WriteAck_Skipped_REASON_ALREADY_WRITTEN,
+					},
+				}
+			default:
+				ack.MessageWriteStatus = &Ydb_Topic.StreamWriteMessage_WriteResponse_WriteAck_Written_{
+					Written: &Ydb_Topic.StreamWriteMessage_WriteResponse_WriteAck_Written{Offset: message.GetSeqNo()},
+				}
+			}
+			response.Acks = append(response.Acks, ack)
+		}
+		if len(response.GetAcks()) == 0 {
+			continue
+		}
+		if err := stream.Send(&Ydb_Topic.StreamWriteMessage_FromServer{
+			Status:        Ydb.StatusIds_SUCCESS,
+			ServerMessage: &Ydb_Topic.StreamWriteMessage_FromServer_WriteResponse{WriteResponse: response},
+		}); err != nil {
+			return err
+		}
+	}
 }
 
 func sendTopicTestInit(stream Ydb_Topic_V1.TopicService_StreamReadServer) error {

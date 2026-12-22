@@ -93,9 +93,7 @@ func (p *MultiWriter) Close(ctx context.Context) error {
 		return ErrAlreadyClosed
 	}
 
-	defer func() {
-		_ = p.orchestrator.writerPool.close(ctx)
-	}()
+	defer p.orchestrator.writerPool.close(ctx)
 
 	flushErr := p.orchestrator.flush(ctx)
 
