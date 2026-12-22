@@ -100,7 +100,7 @@ func run(ctx context.Context) (err error) {
 }
 
 func initialize(connectionString, topicPath string) (err error) {
-	// [BEGIN topic_init]
+	// [START topic_init]
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	db, err := ydb.Open(ctx, connectionString)
@@ -123,7 +123,7 @@ func initialize(connectionString, topicPath string) (err error) {
 }
 
 func create(ctx context.Context, db *ydb.Driver, topicPath string) error {
-	// [BEGIN topic_create]
+	// [START topic_create]
 	err := db.Topic().Create(ctx, topicPath,
 		// optional
 		topicoptions.CreateWithSupportedCodecs(topictypes.CodecRaw, topictypes.CodecGzip),
@@ -136,14 +136,14 @@ func create(ctx context.Context, db *ydb.Driver, topicPath string) error {
 }
 
 func drop(ctx context.Context, db *ydb.Driver, topicPath string) error {
-	// [BEGIN topic_drop]
+	// [START topic_drop]
 	err := db.Topic().Drop(ctx, topicPath)
 	// [END topic_drop]
 	return err
 }
 
 func manage(ctx context.Context, db *ydb.Driver, topicPath string) error {
-	// [BEGIN topic_alter]
+	// [START topic_alter]
 	err := db.Topic().Alter(ctx, topicPath,
 		topicoptions.AlterWithAddConsumers(topictypes.Consumer{
 			Name:            "new-consumer",
@@ -154,7 +154,7 @@ func manage(ctx context.Context, db *ydb.Driver, topicPath string) error {
 	if err != nil {
 		return err
 	}
-	// [BEGIN topic_describe]
+	// [START topic_describe]
 	descResult, err := db.Topic().Describe(ctx, topicPath)
 	if err != nil {
 		return err
@@ -165,7 +165,7 @@ func manage(ctx context.Context, db *ydb.Driver, topicPath string) error {
 }
 
 func write(ctx context.Context, db *ydb.Driver, topicPath string) (err error) {
-	// [BEGIN topic_start_writer]
+	// [START topic_start_writer]
 	producerAndGroupID := "group-id"
 	writer, err := db.Topic().StartWriter(topicPath,
 		topicoptions.WithWriterProducerID(producerAndGroupID),
@@ -176,7 +176,7 @@ func write(ctx context.Context, db *ydb.Driver, topicPath string) (err error) {
 	// [END topic_start_writer]
 	defer func() { err = errors.Join(err, writer.Close(context.Background())) }()
 	{
-		// [BEGIN topic_write]
+		// [START topic_write]
 		err := writer.Write(ctx,
 			topicwriter.Message{Data: strings.NewReader("1")},
 			topicwriter.Message{Data: bytes.NewReader([]byte{1, 2, 3})},
@@ -188,7 +188,7 @@ func write(ctx context.Context, db *ydb.Driver, topicPath string) (err error) {
 		// [END topic_write]
 	}
 	{
-		// [BEGIN topic_write_metadata]
+		// [START topic_write_metadata]
 		err := writer.Write(ctx, topicwriter.Message{
 			Data: strings.NewReader("message-data"),
 			Metadata: map[string][]byte{
@@ -206,7 +206,7 @@ func write(ctx context.Context, db *ydb.Driver, topicPath string) (err error) {
 }
 
 func writeAcknowledged(ctx context.Context, db *ydb.Driver, topicPath string) (err error) {
-	// [BEGIN topic_write_ack]
+	// [START topic_write_ack]
 	producerAndGroupID := "group-id"
 	writer, err := db.Topic().StartWriter(topicPath,
 		topicoptions.WithWriterProducerID(producerAndGroupID),
@@ -228,7 +228,7 @@ func writeAcknowledged(ctx context.Context, db *ydb.Driver, topicPath string) (e
 }
 
 func writeCompressed(ctx context.Context, db *ydb.Driver, topicPath string) (err error) {
-	// [BEGIN topic_codec]
+	// [START topic_codec]
 	producerAndGroupID := "group-id"
 	writer, err := db.Topic().StartWriter(topicPath,
 		topicoptions.WithWriterProducerID(producerAndGroupID),
@@ -259,7 +259,7 @@ func writeManyPartitions(ctx context.Context, db *ydb.Driver, topicPath string) 
 		return err
 	}
 	defer func() { err = errors.Join(err, db.Topic().Drop(context.Background(), topicPath)) }()
-	// [BEGIN topic_multiwriter]
+	// [START topic_multiwriter]
 	writer, err := db.Topic().StartWriter(topicPath,
 		topicoptions.WithWriteToManyPartitions(
 			topicoptions.WithProducerIDPrefix("orders-producer"),
@@ -303,7 +303,7 @@ func writeManyPartitions(ctx context.Context, db *ydb.Driver, topicPath string) 
 }
 
 func read(ctx context.Context, db *ydb.Driver, topicPath, consumer string) (err error) {
-	// [BEGIN topic_start_reader]
+	// [START topic_start_reader]
 	reader, err := db.Topic().StartReader(consumer, topicoptions.ReadTopic(topicPath))
 	if err != nil {
 		return err
@@ -331,7 +331,7 @@ func read(ctx context.Context, db *ydb.Driver, topicPath, consumer string) (err 
 	return activeProgress.verify()
 }
 
-// [BEGIN topic_read_one]
+// [START topic_read_one]
 func SimpleReadMessages(ctx context.Context, r *topicreader.Reader) error {
 	for {
 		mess, err := r.ReadMessage(ctx)
@@ -344,7 +344,7 @@ func SimpleReadMessages(ctx context.Context, r *topicreader.Reader) error {
 
 // [END topic_read_one]
 
-// [BEGIN topic_read_batch]
+// [START topic_read_batch]
 func SimpleReadBatches(ctx context.Context, r *topicreader.Reader) error {
 	for {
 		batch, err := r.ReadMessagesBatch(ctx)
@@ -357,7 +357,7 @@ func SimpleReadBatches(ctx context.Context, r *topicreader.Reader) error {
 
 // [END topic_read_batch]
 
-// [BEGIN topic_read_commit]
+// [START topic_read_commit]
 func SimpleReadMessagesWithCommit(ctx context.Context, r *topicreader.Reader) error {
 	for {
 		mess, err := r.ReadMessage(ctx)
@@ -373,7 +373,7 @@ func SimpleReadMessagesWithCommit(ctx context.Context, r *topicreader.Reader) er
 
 // [END topic_read_commit]
 
-// [BEGIN topic_read_batch_commit]
+// [START topic_read_batch_commit]
 func SimpleReadMessageBatch(ctx context.Context, r *topicreader.Reader) error {
 	for {
 		batch, err := r.ReadMessagesBatch(ctx)
@@ -413,7 +413,7 @@ func metadata(ctx context.Context, db *ydb.Driver, prefix string) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, reader.Close(context.Background())) }()
-	// [BEGIN topic_read_metadata]
+	// [START topic_read_metadata]
 	msg, err := reader.ReadMessage(ctx)
 	if err != nil {
 		return err
@@ -432,7 +432,7 @@ func readSelectors(ctx context.Context, db *ydb.Driver, topicPath string) (err e
 		return err
 	}
 	defer func() { err = errors.Join(err, db.Topic().Drop(context.Background(), another)) }()
-	// [BEGIN topic_reader_selectors]
+	// [START topic_reader_selectors]
 	reader, err := db.Topic().StartReader("selectors", topicoptions.ReadSelectors{
 		{
 			Path: topicPath,
@@ -457,7 +457,7 @@ func readSelectors(ctx context.Context, db *ydb.Driver, topicPath string) (err e
 }
 
 func readWithoutConsumer(ctx context.Context, db *ydb.Driver, topicPath string) (err error) {
-	// [BEGIN topic_no_consumer]
+	// [START topic_no_consumer]
 	reader, err := db.Topic().StartReader(
 		"",
 		topicoptions.ReadSelectors{{
@@ -493,7 +493,7 @@ func readOwnOffsets(ctx context.Context, db *ydb.Driver, topicPath string) (err 
 	}()
 	consumerName, topicName := "offset", topicPath
 	{
-		// [BEGIN topic_client_offset]
+		// [START topic_client_offset]
 		reader, err := db.Topic().StartReader(
 			consumerName,
 			topicoptions.ReadTopic(topicName),
@@ -520,7 +520,7 @@ func readOwnOffsets(ctx context.Context, db *ydb.Driver, topicPath string) (err 
 	return activeProgress.verify()
 }
 
-// [BEGIN topic_client_offset_storage]
+// [START topic_client_offset_storage]
 func ReadWithExplicitPartitionStartStopHandlerAndOwnReadProgressStorage(
 	ctx context.Context, db *ydb.Driver, topicPath, consumerName string,
 ) error {
@@ -645,7 +645,7 @@ func processStoppedBatch(db *ydb.Driver, sinkTable string, batch *topicreader.Ba
 			"DECLARE $data AS String; UPSERT INTO `%s` (id, data) VALUES (1u, $data)", sinkTable),
 			query.WithParameters(ydb.ParamsBuilder().Param("$data").Bytes(payload).Build()))
 	}
-	// [BEGIN topic_hard_stop]
+	// [START topic_hard_stop]
 	ctx := batch.Context() // batch.Context() will cancel if partition revoke by server or connection broke
 	if len(batch.Messages) == 0 {
 		return
@@ -673,7 +673,7 @@ func commitOutside(ctx context.Context, db *ydb.Driver, topicPath string) (err e
 		return err
 	}
 	partitionID, offset := message.PartitionID(), message.Offset+1
-	// [BEGIN topic_commit_outside_session]
+	// [START topic_commit_outside_session]
 	// Getting the read session identifier
 	sessionID := reader.ReadSessionID()
 	// or: sessionID := listener.ReadSessionID()
@@ -694,7 +694,7 @@ func commitOutside(ctx context.Context, db *ydb.Driver, topicPath string) (err e
 		return err
 	}
 	{
-		// [BEGIN topic_commit_outside]
+		// [START topic_commit_outside]
 		// Basic method — offset acknowledgment without an active read session
 		err := db.Topic().CommitOffset(
 			ctx,
@@ -716,7 +716,7 @@ func transactions(ctx context.Context, db *ydb.Driver, prefix string) (err error
 	}
 	defer func() { err = errors.Join(err, db.Topic().Drop(context.Background(), topicName)) }()
 	{
-		// [BEGIN topic_write_tx]
+		// [START topic_write_tx]
 		err := db.Query().DoTx(ctx, func(ctx context.Context, tx query.TxActor) error {
 			writer, err := db.Topic().StartTransactionalWriter(tx, topicName)
 			if err != nil {
@@ -769,7 +769,7 @@ func readTransactions(ctx context.Context, db *ydb.Driver, reader *topicreader.R
 			}
 		}
 	}()
-	// [BEGIN topic_read_tx]
+	// [START topic_read_tx]
 	for {
 		err := db.Query().DoTx(ctx, func(ctx context.Context, tx query.TxActor) error {
 			batch, err := reader.PopMessagesBatchTx(ctx, tx) // the batch will be committed upon the overall transaction commit
@@ -820,7 +820,7 @@ func softStop(ctx context.Context, db *ydb.Driver, prefix string) (err error) {
 
 //nolint:staticcheck // Keep the minimum batch size option illustrated by the topic reference.
 func readSoft(ctx context.Context, db *ydb.Driver, topicPath string) (err error) {
-	// [BEGIN topic_soft_stop]
+	// [START topic_soft_stop]
 	r, err := db.Topic().StartReader("my-consumer", topicoptions.ReadTopic(topicPath),
 		topicoptions.WithBatchReadMinCount(1000),
 	)
@@ -879,7 +879,7 @@ func autoscaling(ctx context.Context, db *ydb.Driver, prefix string) (err error)
 }
 
 func createAutoBasic(ctx context.Context, db *ydb.Driver, topicPath string) error {
-	// [BEGIN topic_autoscale_create_basic]
+	// [START topic_autoscale_create_basic]
 	err := db.Topic().Create(ctx,
 		topicPath,
 		topicoptions.CreateWithAutoPartitioningSettings(
@@ -893,7 +893,7 @@ func createAutoBasic(ctx context.Context, db *ydb.Driver, topicPath string) erro
 }
 
 func createAuto(ctx context.Context, db *ydb.Driver, topicPath string) error {
-	// [BEGIN topic_autoscale_create]
+	// [START topic_autoscale_create]
 	err := db.Topic().Create(ctx,
 		topicPath,
 		topicoptions.CreateWithAutoPartitioningSettings(
@@ -911,7 +911,7 @@ func createAuto(ctx context.Context, db *ydb.Driver, topicPath string) error {
 }
 
 func alterAutoBasic(ctx context.Context, db *ydb.Driver, topicPath string) error {
-	// [BEGIN topic_autoscale_alter_basic]
+	// [START topic_autoscale_alter_basic]
 	err := db.Topic().Alter(
 		ctx,
 		topicPath,
@@ -924,7 +924,7 @@ func alterAutoBasic(ctx context.Context, db *ydb.Driver, topicPath string) error
 }
 
 func alterAuto(ctx context.Context, db *ydb.Driver, topicPath string) error {
-	// [BEGIN topic_autoscale_alter]
+	// [START topic_autoscale_alter]
 	err := db.Topic().Alter(
 		ctx,
 		topicPath,
@@ -939,7 +939,7 @@ func alterAuto(ctx context.Context, db *ydb.Driver, topicPath string) error {
 }
 
 func readAutoFull(ctx context.Context, db *ydb.Driver, topicPath string) (err error) {
-	// [BEGIN topic_autoscale_reader_full]
+	// [START topic_autoscale_reader_full]
 	reader, err := db.Topic().StartReader(
 		"consumer",
 		topicoptions.ReadTopic(topicPath),
@@ -966,7 +966,7 @@ func readAutoFull(ctx context.Context, db *ydb.Driver, topicPath string) (err er
 }
 
 func readAutoCompat(ctx context.Context, db *ydb.Driver, topicPath string) (err error) {
-	// [BEGIN topic_autoscale_reader_compat]
+	// [START topic_autoscale_reader_compat]
 	reader, err := db.Topic().StartReader(
 		"consumer",
 		topicoptions.ReadTopic(topicPath),

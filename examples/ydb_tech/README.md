@@ -19,7 +19,7 @@ To add an example:
 
 1. Add a directory with executable source and a `run.sh` entry point.
 2. Register its project in the SDK build if the language requires it.
-3. Mark documentation regions with `[BEGIN name]` and `[END name]` comments.
+3. Mark documentation regions with `[START name]` and `[END name]` comments.
 4. Keep each region nonempty, unique within its file, and free of nested regions.
 
 No workflow changes are needed for a new example. The topic example is the first
