@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"reflect"
 	"runtime"
 	"sync/atomic"
 	"time"
@@ -93,6 +94,11 @@ type WriterReconnectorConfig struct {
 	directWriteEnabled bool
 
 	connectTimeout time.Duration
+
+	generatedProducerID bool
+	poolBaselineTracer  *trace.Topic
+	customConnect       bool
+	customLogContext    bool
 }
 
 func (cfg *WriterReconnectorConfig) validate() error {
@@ -177,6 +183,7 @@ func NewWriterReconnectorConfig(options ...PublicWriterOption) WriterReconnector
 		f(&cfg)
 	}
 
+	cfg.customLogContext = cfg.LogContext != nil
 	if cfg.LogContext == nil {
 		cfg.LogContext = context.Background()
 	}
@@ -190,9 +197,11 @@ func NewWriterReconnectorConfig(options ...PublicWriterOption) WriterReconnector
 	}
 
 	if cfg.producerID == "" {
+		cfg.generatedProducerID = true
 		WithProducerID(uuid.NewString())(&cfg)
 	}
 
+	cfg.customConnect = cfg.Connect != nil
 	if cfg.Connect == nil {
 		var connector ConnectFunc = func(ctx context.Context, tracer *trace.Topic) (
 			RawTopicWriterStream,
@@ -205,6 +214,78 @@ func NewWriterReconnectorConfig(options ...PublicWriterOption) WriterReconnector
 	}
 
 	return cfg
+}
+
+// CanPool reports whether a reconnector can safely retain this configuration
+// across transactional writers. The client records its tracer before user options.
+func (cfg WriterReconnectorConfig) CanPool() bool {
+	if cfg.MultiMode || cfg.MultiWriterConfig != nil || cfg.OnAckReceivedCallback != nil ||
+		cfg.RetrySettings.CheckError != nil {
+		return false
+	}
+
+	return cfg.canPoolCommon()
+}
+
+// CanPoolMulti reports whether the per-partition reconnector can be leased to
+// another multiwriter after its transaction completes.
+func (cfg WriterReconnectorConfig) CanPoolMulti() bool {
+	return cfg.MultiMode && cfg.MultiWriterConfig != nil && cfg.canPoolCommon()
+}
+
+func (cfg WriterReconnectorConfig) canPoolCommon() bool {
+	if cfg.customConnect || cfg.customLogContext || cfg.OnWriterInitResponseCallback != nil ||
+		len(cfg.AdditionalEncoders) != 0 || cfg.Common.PanicCallback() != nil ||
+		!reflect.ValueOf(cfg.Common.TraceRetry()).Elem().IsZero() {
+		return false
+	}
+	if cfg.poolBaselineTracer != nil {
+		return cfg.Tracer == cfg.poolBaselineTracer
+	}
+
+	return reflect.DeepEqual(cfg.Tracer, &trace.Topic{})
+}
+
+func (cfg WriterReconnectorConfig) poolCompatibleMulti(other WriterReconnectorConfig) bool {
+	if !cfg.CanPoolMulti() || !other.CanPoolMulti() {
+		return false
+	}
+	cfg.MultiWriterConfig, other.MultiWriterConfig = nil, nil
+	cfg.OnAckReceivedCallback, other.OnAckReceivedCallback = nil, nil
+	cfg.RetrySettings.CheckError, other.RetrySettings.CheckError = nil, nil
+	cfg.Connect, other.Connect = nil, nil
+	cfg.Tracer, other.Tracer = nil, nil
+	cfg.poolBaselineTracer, other.poolBaselineTracer = nil, nil
+	// Multiwriter always assigns a partition-specific producer ID after creating
+	// the base configuration. Compare that ID literally, even when the base
+	// configuration initially generated a different default producer ID.
+	cfg.generatedProducerID, other.generatedProducerID = false, false
+
+	return reflect.DeepEqual(cfg, other)
+}
+
+// PoolCompatible compares the effective writer configuration. Generated producer
+// IDs are ignored so default writers can reuse the identity of an idle session.
+func (cfg WriterReconnectorConfig) PoolCompatible(other WriterReconnectorConfig) bool {
+	if !cfg.CanPool() || !other.CanPool() {
+		return false
+	}
+	if cfg.generatedProducerID != other.generatedProducerID {
+		return false
+	}
+	if cfg.generatedProducerID {
+		cfg.producerID = ""
+		other.producerID = ""
+		if cfg.partitioning.Type == rawtopicwriter.PartitioningMessageGroupID {
+			cfg.partitioning.MessageGroupID = ""
+			other.partitioning.MessageGroupID = ""
+		}
+	}
+	cfg.Connect, other.Connect = nil, nil
+	cfg.Tracer, other.Tracer = nil, nil
+	cfg.poolBaselineTracer, other.poolBaselineTracer = nil, nil
+
+	return reflect.DeepEqual(cfg, other)
 }
 
 type WriterReconnector struct {

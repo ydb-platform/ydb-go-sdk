@@ -37,6 +37,7 @@ type Client struct {
 	cred                   credentials.Credentials
 	defaultOperationParams rawydb.OperationParams
 	rawClient              rawtopic.Client
+	reconnectorPool        *topicwriterinternal.ReconnectorPool
 }
 
 func New(
@@ -57,6 +58,7 @@ func New(
 		cred:                   cred,
 		defaultOperationParams: defaultOperationParams,
 		rawClient:              rawClient,
+		reconnectorPool:        topicwriterinternal.NewReconnectorPool(),
 	}
 }
 
@@ -76,8 +78,8 @@ func newTopicConfig(opts ...topicoptions.TopicOption) topic.Config {
 }
 
 // Close the client
-func (c *Client) Close(_ context.Context) error {
-	return nil
+func (c *Client) Close(ctx context.Context) error {
+	return c.reconnectorPool.Close(ctx)
 }
 
 // Alter topic options
@@ -435,25 +437,33 @@ func (c *Client) StartTransactionalWriter(
 	if ok && mwCfg != nil {
 		cfg.MultiMode = true
 
-		multiwriter, err := internalmultiwriter.NewMultiWriter(
+		multiWriterWithTx, err := internalmultiwriter.NewPooledTransactionalMultiWriter(
 			func(ctx context.Context, path string) (topictypes.TopicDescription, error) {
 				return c.Describe(ctx, path)
 			},
 			&cfg,
 			mwCfg,
+			internalTx,
+			c.cfg.Trace,
+			c.reconnectorPool,
 		)
 		if err != nil {
 			return nil, err
 		}
 
-		multiWriterWithTx := internalmultiwriter.NewTopicMultiWriterTransaction(
-			multiwriter,
-			internalTx,
-			c.cfg.Trace,
-		)
-
 		// internal multi-writer already implements the necessary interface for topicwriter.Writer.
 		return topicwriter.NewTxWriterWrapper(multiWriterWithTx), nil
+	}
+
+	if cfg.CanPool() {
+		writer, err := c.reconnectorPool.Get(cfg)
+		if err != nil {
+			return nil, err
+		}
+
+		txWriter := topicwriterinternal.NewPooledTopicWriterTransaction(writer, internalTx, cfg.Tracer, c.reconnectorPool)
+
+		return topicwriter.NewTxWriterInternal(txWriter), nil
 	}
 
 	writer, err := topicwriterinternal.NewWriterReconnector(cfg)
@@ -470,7 +480,7 @@ func (c *Client) createWriterConfig(
 	topicPath string,
 	opts []topicoptions.WriterOption,
 ) topicwriterinternal.WriterReconnectorConfig {
-	options := make([]topicwriterinternal.PublicWriterOption, 0, len(opts)+5)
+	options := make([]topicwriterinternal.PublicWriterOption, 0, len(opts)+6)
 	options = append(
 		options,
 		topicwriterinternal.WithRawClient(&c.rawClient),
@@ -478,6 +488,7 @@ func (c *Client) createWriterConfig(
 		topicwriterinternal.WithCommonConfig(c.cfg.Common),
 		topicwriterinternal.WithTrace(c.cfg.Trace),
 		topicwriterinternal.WithCredentials(c.cred),
+		topicwriterinternal.WithPoolBaseline(),
 	)
 
 	options = append(options, opts...)
