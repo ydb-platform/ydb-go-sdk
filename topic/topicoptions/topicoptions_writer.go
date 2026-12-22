@@ -16,6 +16,17 @@ import (
 // WriterOption options for a topic writer
 type WriterOption = topicwriterinternal.PublicWriterOption
 
+// WithWriterName sets the writer.name metric attribute in single-writer mode, including for transactional writers.
+// The name has no effect when direct writes or multiwriter mode are enabled.
+// An empty name defaults to "default". Use a small set of stable names because each name produces its own series.
+//
+// Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
+func WithWriterName(name string) WriterOption {
+	return func(cfg *topicwriterinternal.WriterReconnectorConfig) {
+		cfg.WriterName = name
+	}
+}
+
 // WriteSessionMetadata set key-value metadata for write session.
 // The metadata will allow for messages of the session in topic reader.
 type WriteSessionMetadata map[string]string
@@ -171,6 +182,9 @@ func WithWriterPartitionID(partitionID int64) WriterOption {
 // existing writer reconnect loop. Terminal errors (BAD_REQUEST, SCHEME_ERROR,
 // missing partition) stop the writer.
 //
+// Enabling direct writes disables the writer counters for ordinary and transactional writers.
+// [WithWriterName] has no effect in this mode.
+//
 // Direct write requires either [WithWriterPartitionID] or a producer ID
 // (including the auto-generated one when [WithProducerID] was not set).
 //
@@ -295,7 +309,8 @@ func WithWriterStartTimeout(timeout time.Duration) WriterOption {
 	return topicwriterinternal.WithStartTimeout(timeout)
 }
 
-// WithWriterTrace set tracer for the writer
+// WithWriterTrace installs synchronous trace hooks for the writer.
+// To request shutdown from a hook, signal the goroutine that owns the writer and return.
 func WithWriterTrace(t trace.Topic) WriterOption { //nolint:gocritic
 	return topicwriterinternal.WithTrace(&t)
 }
@@ -314,6 +329,8 @@ func WithWriterLogContext(ctx context.Context) WriterOption {
 }
 
 // WithWriteToManyPartitions sets configuration for writing to multiple partitions.
+// This option disables the writer counters for ordinary and transactional writers.
+// [WithWriterName] has no effect in this mode.
 //
 // Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
 func WithWriteToManyPartitions(opts ...MultiWriterOption) WriterOption {
