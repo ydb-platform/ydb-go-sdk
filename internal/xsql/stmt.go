@@ -22,6 +22,21 @@ var (
 	_ driver.StmtExecContext  = &Stmt{}
 )
 
+func (stmt *Stmt) checkConn() error {
+	if stmt.conn.broken {
+		return errBrokenConn
+	}
+	if !stmt.conn.cc.IsValid() {
+		return xerrors.Retryable(errNotReadyConn,
+			xerrors.Invalid(stmt),
+			xerrors.Invalid(stmt.conn),
+			xerrors.Invalid(stmt.conn.cc),
+		)
+	}
+
+	return nil
+}
+
 func (stmt *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (_ driver.Rows, finalErr error) {
 	onDone := gtrace.DatabaseSQLOnStmtQuery(stmt.conn.connector.Trace(), &ctx,
 		stack.FunctionID("database/sql.(*Stmt).QueryContext" /*stack.Package("database/sql")*/),
@@ -31,12 +46,8 @@ func (stmt *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (_
 		onDone(finalErr)
 	}()
 
-	if !stmt.conn.IsValid() {
-		return nil, xerrors.WithStackTrace(xerrors.Retryable(errNotReadyConn,
-			xerrors.Invalid(stmt),
-			xerrors.Invalid(stmt.conn),
-			xerrors.Invalid(stmt.conn.cc),
-		))
+	if err := stmt.checkConn(); err != nil {
+		return nil, xerrors.WithStackTrace(err)
 	}
 
 	sql, params, err := stmt.conn.toYdb(stmt.sql, args...)
@@ -61,12 +72,8 @@ func (stmt *Stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (_ 
 		onDone(finalErr)
 	}()
 
-	if !stmt.conn.IsValid() {
-		return nil, xerrors.WithStackTrace(xerrors.Retryable(errNotReadyConn,
-			xerrors.Invalid(stmt),
-			xerrors.Invalid(stmt.conn),
-			xerrors.Invalid(stmt.conn.cc),
-		))
+	if err := stmt.checkConn(); err != nil {
+		return nil, xerrors.WithStackTrace(err)
 	}
 
 	sql, params, err := stmt.conn.toYdb(stmt.sql, args...)

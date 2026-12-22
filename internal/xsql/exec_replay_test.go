@@ -25,6 +25,7 @@ import (
 	internalTable "github.com/ydb-platform/ydb-go-sdk/v3/internal/table"
 	tableConfig "github.com/ydb-platform/ydb-go-sdk/v3/internal/table/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xsql/xquery"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xsql/xtable"
 	"github.com/ydb-platform/ydb-go-sdk/v3/retry"
 	"github.com/ydb-platform/ydb-go-sdk/v3/scripting"
@@ -166,8 +167,20 @@ func TestTxStatementExecIsSentOnceWhenServerMightHaveExecutedIt(t *testing.T) {
 			require.ErrorIs(t, err, execErr)
 			require.Equal(t, []string{"session-1"}, server.execSessions)
 
+			_, err = stmt.ExecContext(t.Context())
+			require.ErrorIs(t, err, sql.ErrConnDone)
+			next, err := tx.PrepareContext(t.Context(), execReplayQuery)
+			if next != nil {
+				defer func() { _ = next.Close() }()
+			}
+			require.ErrorIs(t, err, sql.ErrConnDone)
+
 			_ = tx.Rollback()
 			require.Equal(t, []string{"session-1"}, server.rollbackSessions)
+
+			_, err = db.ExecContext(t.Context(), execReplayQuery)
+			require.NoError(t, err)
+			require.Equal(t, []string{"session-1", "session-2"}, server.execSessions)
 		})
 	}
 }
@@ -263,42 +276,78 @@ func TestConnIsDoneAfterExecThatServerMightHaveExecuted(t *testing.T) {
 
 					_, execErr := cc.ExecContext(ctx, execReplayQuery)
 
-					return errors.Join(execErr, tt.call(ctx, cc, stmt))
+					nextErr := tt.call(ctx, cc, stmt)
+					require.Equal(t, 1, db.Stats().InUse)
+
+					return errors.Join(execErr, nextErr)
 				}, retry.WithIdempotent(false))
 				require.ErrorIs(t, err, context.DeadlineExceeded)
 				require.ErrorIs(t, err, sql.ErrConnDone)
 				require.Equal(t, []string{"session-1"}, server.execSessions)
 				require.Empty(t, server.beginSessions)
+				require.Zero(t, db.Stats().InUse)
 			})
 		}
 	}
 }
 
+func TestTxRollbackDoesNotReuseSessionAfterUnsafeExecError(t *testing.T) {
+	execErr := xerrors.Transport(grpcStatus.Error(grpcCodes.Unavailable, ""))
+	server := &execReplayServer{execErrs: []error{execErr}}
+	db := openExecReplayDB(t, server, false, WithDisableUnsafeExecRetry())
+
+	err := retry.Do(t.Context(), db, func(ctx context.Context, cc *sql.Conn) error {
+		tx, err := cc.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		_, err = tx.ExecContext(ctx, execReplayQuery)
+
+		return err
+	}, retry.WithIdempotent(false))
+	require.ErrorIs(t, err, execErr)
+	require.NotErrorIs(t, err, driver.ErrBadConn)
+	require.Equal(t, []string{"session-1"}, server.beginSessions)
+	require.Equal(t, []string{"session-1"}, server.execSessions)
+	require.Equal(t, []string{"session-1"}, server.rollbackSessions)
+
+	_, err = db.ExecContext(t.Context(), execReplayQuery)
+	require.NoError(t, err)
+	require.Equal(t, []string{"session-1", "session-2"}, server.execSessions,
+		"the connection must not be reused after the error",
+	)
+}
+
 func TestFakeTxRollbackDoesNotMakeExecErrorRetryable(t *testing.T) {
-	for _, execErr := range []error{
-		context.DeadlineExceeded,
-		xerrors.Transport(grpcStatus.Error(grpcCodes.Unavailable, "")),
-	} {
-		t.Run(execErr.Error(), func(t *testing.T) {
-			server := &execReplayServer{execErrs: []error{execErr}}
-			db := openExecReplayDB(
-				t, server, false, WithDisableUnsafeExecRetry(), WithFakeTx(xtable.DataQueryMode),
-			)
+	for _, engine := range execReplayEngines {
+		for _, execErr := range []error{
+			context.DeadlineExceeded,
+			xerrors.Transport(grpcStatus.Error(grpcCodes.Unavailable, "")),
+		} {
+			t.Run(engine.name+"/"+execErr.Error(), func(t *testing.T) {
+				server := &execReplayServer{execErrs: []error{execErr}}
+				db := openExecReplayDB(
+					t, server, engine.queryService, WithDisableUnsafeExecRetry(),
+					WithFakeTx(xtable.DataQueryMode), WithQueryOptions(xquery.WithFakeTx()),
+				)
 
-			err := retry.Do(t.Context(), db, func(ctx context.Context, cc *sql.Conn) error {
-				tx, err := cc.BeginTx(ctx, nil)
-				if err != nil {
-					return err
-				}
-				if _, err = tx.ExecContext(ctx, execReplayQuery); err != nil {
-					return errors.Join(tx.Rollback(), err)
-				}
+				err := retry.Do(t.Context(), db, func(ctx context.Context, cc *sql.Conn) error {
+					tx, err := cc.BeginTx(ctx, nil)
+					if err != nil {
+						return err
+					}
+					if _, err = tx.ExecContext(ctx, execReplayQuery); err != nil {
+						return errors.Join(tx.Rollback(), err)
+					}
 
-				return tx.Commit()
-			}, retry.WithIdempotent(false))
-			require.ErrorIs(t, err, execErr)
-			require.Equal(t, []string{"session-1"}, server.execSessions)
-		})
+					return tx.Commit()
+				}, retry.WithIdempotent(false))
+				require.ErrorIs(t, err, execErr)
+				require.Equal(t, []string{"session-1"}, server.execSessions)
+			})
+		}
 	}
 }
 

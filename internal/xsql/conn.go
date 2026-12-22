@@ -268,17 +268,18 @@ func (c *Conn) ExecContext(ctx context.Context, sql string, args []driver.NamedV
 	return result, nil
 }
 
-// mapExecError maps an exec error with badconn.Map or, if unsafe retries are disabled, with badconn.MapExec.
-// In the latter case it marks the connection as broken when its session must be deleted:
-// database/sql does not know that if err is not driver.ErrBadConn.
 func (c *Conn) mapExecError(err error) error {
-	if !c.connector.disableUnsafeExecRetry {
-		return badconn.Map(err)
+	mapped := badconn.Map(err)
+	if !c.connector.disableUnsafeExecRetry || !xerrors.Is(mapped, driver.ErrBadConn) {
+		return mapped
 	}
 
-	if c.currentTx == nil && xerrors.MustDeleteTableOrQuerySession(err) {
-		c.broken = true
+	if _, errType, _ := xerrors.Check(err); errType == xerrors.TypeRetryable {
+		return mapped
 	}
 
-	return badconn.MapExec(err)
+	// Discard the session through IsValid without asking database/sql to replay the write.
+	c.broken = true
+
+	return err
 }
