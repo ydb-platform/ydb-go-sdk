@@ -89,23 +89,6 @@ func (m *mockErrTx) Query(
 	return nil, m.err
 }
 
-// mockErrProcessor is a processor (used in Stmt) that returns a configurable error.
-type mockErrProcessor struct {
-	err error
-}
-
-func (m *mockErrProcessor) Exec(
-	_ context.Context, _ string, _ *params.Params,
-) (driver.Result, error) {
-	return nil, m.err
-}
-
-func (m *mockErrProcessor) Query(
-	_ context.Context, _ string, _ *params.Params,
-) (common.Rows, error) {
-	return nil, m.err
-}
-
 func newErrConn(err error) *Conn {
 	return &Conn{
 		cc: &mockErrConn{err: err},
@@ -233,17 +216,9 @@ func TestStmtProxy_BadConnMapping(t *testing.T) {
 		t.Run(ydbErr.Error(), func(t *testing.T) {
 			newStmt := func() *Stmt {
 				return &Stmt{
-					conn: &Conn{
-						cc: &mockCommonConn{},
-						connector: &Connector{
-							trace:    &trace.DatabaseSQL{},
-							bindings: newMockBindings(),
-						},
-						ctx: context.Background(),
-					},
-					processor: &mockErrProcessor{err: ydbErr},
-					ctx:       context.Background(),
-					sql:       "SELECT 1",
+					conn: newErrConn(ydbErr),
+					ctx:  context.Background(),
+					sql:  "SELECT 1",
 				}
 			}
 

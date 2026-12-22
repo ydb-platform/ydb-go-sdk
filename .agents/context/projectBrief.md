@@ -25,7 +25,7 @@
 | Public API | Facade in root + service packages; implementations in `internal/` |
 | Retries | `Do`/`DoTx` loops with backoff; idempotent ops via `WithIdempotent()` |
 | Tests | Unit tests co-located; integration in `tests/integration/` with `//go:build integration` |
-| Changelog | User-facing PRs require `CHANGELOG.md` entry (or `no changelog` label) |
+| Changelog | User-facing PRs require a new fragment in `changelog.d/` (or `no changelog` label) |
 | Codegen | `trace/` changes require `go generate` — CI enforces clean diff |
 
 ## Success criteria for agent work

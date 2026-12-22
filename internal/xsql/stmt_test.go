@@ -55,14 +55,13 @@ func TestStmt_QueryContext(t *testing.T) {
 					bindings: newMockBindings(),
 				},
 			},
-			processor: &mockProcessor{},
-			ctx:       context.Background(),
-			sql:       "SELECT 1",
+			ctx: context.Background(),
+			sql: "SELECT 1",
 		}
 
 		rows, err := stmt.QueryContext(context.Background(), []driver.NamedValue{})
 		require.NoError(t, err)
-		require.Nil(t, rows) // mockProcessor returns nil
+		require.Nil(t, rows) // mockCommonConn returns nil
 	})
 
 	t.Run("InvalidConn", func(t *testing.T) {
@@ -73,9 +72,8 @@ func TestStmt_QueryContext(t *testing.T) {
 					trace: &trace.DatabaseSQL{},
 				},
 			},
-			processor: &mockProcessor{},
-			ctx:       context.Background(),
-			sql:       "SELECT 1",
+			ctx: context.Background(),
+			sql: "SELECT 1",
 		}
 
 		rows, err := stmt.QueryContext(context.Background(), []driver.NamedValue{})
@@ -94,14 +92,13 @@ func TestStmt_ExecContext(t *testing.T) {
 					bindings: newMockBindings(),
 				},
 			},
-			processor: &mockProcessor{},
-			ctx:       context.Background(),
-			sql:       "INSERT INTO test VALUES (1)",
+			ctx: context.Background(),
+			sql: "INSERT INTO test VALUES (1)",
 		}
 
 		result, err := stmt.ExecContext(context.Background(), []driver.NamedValue{})
 		require.NoError(t, err)
-		require.Nil(t, result) // mockProcessor returns nil
+		require.Nil(t, result) // mockCommonConn returns nil
 	})
 
 	t.Run("InvalidConn", func(t *testing.T) {
@@ -112,9 +109,8 @@ func TestStmt_ExecContext(t *testing.T) {
 					trace: &trace.DatabaseSQL{},
 				},
 			},
-			processor: &mockProcessor{},
-			ctx:       context.Background(),
-			sql:       "INSERT INTO test VALUES (1)",
+			ctx: context.Background(),
+			sql: "INSERT INTO test VALUES (1)",
 		}
 
 		result, err := stmt.ExecContext(context.Background(), []driver.NamedValue{})

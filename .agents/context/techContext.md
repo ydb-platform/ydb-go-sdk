@@ -52,7 +52,7 @@ Stress a single flaky integration test: add `-count=N -run 'TestName$'` to the `
 |----------|---------|--------------|
 | `lint.yml` | push/PR to `master`, `release-*` | `golangci-lint`, gofumpt/gci format check |
 | `tests.yml` | push/PR + hourly cron | unit: `go test -race ./...`; integration vs `ydbplatform/local-ydb:{24.4,latest,edge}` |
-| `changelog.yml` | PR | `CHANGELOG.md` required (skip: `no changelog`) |
+| `changelog.yml` | PR | New fragment in `changelog.d/` required (skip: `no changelog`) |
 | `check-codegen.yml` | PR | `go generate` trace/gstack diff |
 | `breaking.yml` | PR | `gorelease` (skip: `broken changes`) |
 | `examples.yml` | PR | examples vs local YDB (skip: `no examples`) |
@@ -68,13 +68,7 @@ The `SLO` label is added **manually by a developer**, only after all other revie
 
 ## Changelog (unreleased)
 
-User-facing PRs add bullets **at the very top** of `CHANGELOG.md` — **before** any `## vX.Y.Z` header. Do **not** edit an existing version section; `publish.yml` assigns the version at release.
-
-```markdown
-* Fixed …
-
-## v3.139.7
-```
+User-facing PRs add Markdown fragments in `changelog.d/`. Only `publish.yml` updates `CHANGELOG.md` at release.
 
 Details: [`.agents/rules/changelog.md`](../rules/changelog.md).
 

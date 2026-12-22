@@ -14,6 +14,10 @@ Please check the type of change your PR introduces:
 - [ ] Documentation content changes
 - [ ] Other (please describe):
 
+## Changelog
+
+- [ ] This PR includes a [changelog fragment](https://github.com/ydb-platform/ydb-go-sdk/blob/master/CONTRIBUTING.md#changelog) or has the `no changelog` label for internal-only changes.
+
 ## What is the current behavior?
 
 <!-- Please describe the current behavior that you are modifying, or link to a relevant issue. -->

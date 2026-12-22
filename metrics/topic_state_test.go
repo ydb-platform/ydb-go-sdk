@@ -64,8 +64,9 @@ func TestTopicReaderCommitMetricsCapabilities(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			v := topicCounterVectors{
-				detailer: trace.TopicReaderStreamEvents, acknowledged: tc.ack,
-				queued: topicTestCounterVec(func(map[string]string) Counter { return &incCounter }),
+				reader:       topicMetricScope{config: recordingConfig{details: trace.TopicReaderStreamEvents}},
+				acknowledged: tc.ack,
+				queued:       topicTestCounterVec(func(map[string]string) Counter { return &incCounter }),
 			}
 			tr := v.bind(topicTestDriver(""))
 			var track bool
@@ -81,7 +82,9 @@ func TestTopicReaderCommitMetricsCapabilities(t *testing.T) {
 	}
 	require.Equal(t, []float64{7}, floatCounter.adds)
 	require.Zero(t, incCounter.incs)
-	v := topicCounterVectors{detailer: trace.TopicReaderStreamEvents}
+	v := topicCounterVectors{
+		reader: topicMetricScope{config: recordingConfig{details: trace.TopicReaderStreamEvents}},
+	}
 	require.Nil(t, v.bind(topicTestDriver("")).OnReaderCommitMetrics)
 }
 
