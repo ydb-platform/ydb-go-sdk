@@ -36,4 +36,4 @@
 
 ## Changelog for agents
 
-User-facing API or behavior changes require a bullet at the **top** of `CHANGELOG.md` (past tense, no version number). Internal-only agent docs: label PR `no changelog`.
+See the [changelog rules](../rules/changelog.md).

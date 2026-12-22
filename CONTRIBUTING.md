@@ -9,6 +9,7 @@ Thank you!
   - [Table of contents](#table-of-contents)
   - [How You Can Help](#how-you-can-help)
     - [🔧 Work on Issues](#-work-on-issues)
+    - [Changelog](#changelog)
     - [👀 Review Pull Requests](#-review-pull-requests)
     - [📚 Add Examples](#-add-examples)
     - [📝 Improve Documentation](#-improve-documentation)
@@ -32,6 +33,8 @@ There are many ways to contribute to the YDB Go SDK project, regardless of your 
 - Look for issues labeled `good first issue` or `student project` or even `30min` if you're new to the project
 - Comment on the issue to let others know you're working on it
 - Submit a Pull Request with your solution
+
+### Changelog
 
 For each user-facing change, add a Markdown file in `changelog.d/` using the current PR number,
 such as `123.feature.md` or `123.bugfix.md`. For another entry of the same type, use `123.bugfix.1.md`.
