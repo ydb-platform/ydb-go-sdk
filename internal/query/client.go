@@ -785,7 +785,7 @@ func CreateSession(ctx context.Context, cc grpc.ClientConnInterface, cfg *config
 			defer cancelCreate()
 		}
 
-		s, err := createSession(createCtx, client,
+		s, err := createSession(createCtx, ctx, client,
 			withSQLConn(cc),
 			withProtoWireDecoding(cfg.ProtoWireDecoding()),
 			WithDeleteTimeout(cfg.SessionDeleteTimeout()),
@@ -854,7 +854,7 @@ func newWithQueryServiceClient(ctx context.Context,
 				ctx = meta.WithAllowFeatures(ctx, meta.HintSessionBalancer)
 			}
 
-			s, err := createSession(ctx, client,
+			s, err := createSession(ctx, context.Background(), client,
 				WithConn(cc),
 				withProtoWireDecoding(cfg.ProtoWireDecoding()),
 				WithDeleteTimeout(cfg.SessionDeleteTimeout()),
