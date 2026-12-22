@@ -50,6 +50,10 @@ func (c *Conn) normalizePath(tableName string) string {
 }
 
 func (c *Conn) tableDescription(ctx context.Context, tableName string) (d options.Description, _ error) {
+	if c.broken {
+		return d, xerrors.WithStackTrace(errBrokenConn)
+	}
+
 	d, err := retry.RetryWithResult(ctx,
 		func(ctx context.Context) (options.Description, error) {
 			d, err := internalTable.DescribeTable(

@@ -240,6 +240,16 @@ func TestConnIsDoneAfterExecThatServerMightHaveExecuted(t *testing.T) {
 			},
 		},
 		{
+			name: "get columns",
+			call: func(ctx context.Context, cc *sql.Conn, _ *sql.Stmt) error {
+				return cc.Raw(func(driverConn any) error {
+					_, err := driverConn.(*Conn).GetColumns(ctx, "counters")
+
+					return err
+				})
+			},
+		},
+		{
 			name: "statement exec",
 			call: func(ctx context.Context, _ *sql.Conn, stmt *sql.Stmt) error {
 				_, err := stmt.ExecContext(ctx)
