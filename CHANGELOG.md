@@ -1,3 +1,9 @@
+## v3.160.1
+
+### Bug fixes
+
+* Fixed `database/sql` requests over Query Service hanging past their context deadline or cancellation when the server did not respond to `AttachSession`. If the request ends before the first attach response, the new connection is not added to the pool
+
 ## v3.160.0
 
 ### Features
