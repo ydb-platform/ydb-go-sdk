@@ -45,6 +45,30 @@ func TestStmtPreparedBeforeTxIsExecutedInTx(t *testing.T) {
 	})
 }
 
+func TestStmtPreparedOnConnIsExecutedInConnTx(t *testing.T) {
+	forEachStmtCall(t, func(t *testing.T, db *sql.DB, server *txRecordingServer, call stmtCall) {
+		conn, err := db.Conn(t.Context())
+		require.NoError(t, err)
+		defer func() { require.NoError(t, conn.Close()) }()
+
+		stmt, err := conn.PrepareContext(t.Context(), "SELECT 1")
+		require.NoError(t, err)
+		defer func() { require.NoError(t, stmt.Close()) }()
+		require.NoError(t, call(t.Context(), stmt))
+
+		tx, err := conn.BeginTx(t.Context(), nil)
+		require.NoError(t, err)
+		callErr := call(t.Context(), stmt)
+		rollbackErr := tx.Rollback()
+		require.NoError(t, callErr)
+		require.NoError(t, rollbackErr)
+
+		require.NoError(t, call(t.Context(), stmt))
+
+		require.Equal(t, []string{"", "tx-1", ""}, server.executedIn)
+	})
+}
+
 func TestStmtPreparedInTxIsNotBoundToFinishedTx(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
