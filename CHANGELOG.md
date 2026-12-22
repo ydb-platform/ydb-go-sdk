@@ -1,3 +1,9 @@
+## v3.160.0
+
+### Features
+
+* Added counters for accepted messages, uncompressed payload bytes, and acknowledged messages for single topic writers using the proxy, including transactional writers. Direct writes and multiwriters omit these counters. See [METRICS.md](METRICS.md).
+
 ## v3.159.13
 
 ### Bug fixes
