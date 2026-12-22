@@ -1,3 +1,9 @@
+## v3.159.13
+
+### Bug fixes
+
+* Fixed a `fingerprint mismatch` linker error when building the topic writer tests
+
 ## v3.159.12
 
 ### Bug fixes
