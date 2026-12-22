@@ -73,6 +73,8 @@ var (
 type WriterReconnectorConfig struct {
 	WritersCommonConfig
 
+	DriverClosed func() bool
+
 	WriterName                   string
 	MaxMessageSize               int
 	MaxQueueLen                  int
@@ -128,7 +130,7 @@ func (cfg *WriterReconnectorConfig) validateDirectWrite() error {
 func (cfg *WriterReconnectorConfig) probeWriterPartition(ctx context.Context) (
 	int64, streamFailure, error,
 ) {
-	failure, opts := cfg.observeRPCError()
+	failure, opts := cfg.observeRPCError(rawtopicwriter.IsInitOrWriteRequest)
 	stream, err := cfg.rawTopicClient.StreamWrite(ctx, cfg.Tracer, opts...)
 	if err != nil {
 		return 0, failure, err
@@ -570,7 +572,7 @@ func (w *WriterReconnector) connectionLoop(ctx context.Context) {
 			return
 		}
 
-		failure.captureObservedError()
+		failure.captureObservedError(reconnectReason)
 		streamCtxCancel()
 		streamCtx, streamCtxCancel = createStreamContext()
 
@@ -606,7 +608,7 @@ func (w *WriterReconnector) connectionLoop(ctx context.Context) {
 		w.onWriterChange(writer)
 		onStreamError := onWriterStarted(reconnectReason)
 		if connectionEstablished {
-			reconnectReason = writer.WaitClose(ctx)
+			reconnectReason = failure.waitClose(ctx, writer)
 			startOfRetries = time.Now()
 		}
 		onStreamError(reconnectReason)
@@ -654,6 +656,10 @@ func (w *WriterReconnector) reportReconnectDecision(
 	if w.cfg.MultiMode || w.cfg.Tracer == nil || w.cfg.Tracer.OnWriterSessionError == nil || ctx.Err() != nil {
 		return
 	}
+	if w.cfg.DriverClosed != nil && w.cfg.DriverClosed() {
+		return
+	}
+
 	err = failure.sessionError(err)
 	if errors.Is(err, errConnTimeout) {
 		// The retry policy receives the writer's timeout. Expose its local deadline to session metrics.
@@ -710,25 +716,33 @@ type streamFailure struct {
 	observedError    conn.RPCError
 }
 
-func (failure *streamFailure) captureObservedError() {
+func (failure *streamFailure) waitClose(ctx context.Context, writer *SingleStreamWriter) error {
+	reason := writer.WaitClose(ctx)
+	if !reason.fromRPC {
+		*failure = streamFailure{}
+	}
+
+	return reason.err
+}
+
+func (failure *streamFailure) captureObservedError(err error) {
 	if failure.observation != nil {
-		failure.observedError = failure.observation.Snapshot()
+		failure.observedError = failure.observation.SnapshotFor(err)
 	}
 }
 
 func (failure streamFailure) sessionError(err error) error {
-	sendEOF := errors.Is(err, io.EOF)
-	initSendCanceled := failure.initSendTimedOut && (sendEOF || xerrors.IsTransportError(err, grpcCodes.Canceled))
+	eof := errors.Is(err, io.EOF)
+	transportEOF := eof && xerrors.IsTransportError(err)
+	initSendCanceled := failure.initSendTimedOut && (eof || xerrors.IsTransportError(err, grpcCodes.Canceled))
 	observed := failure.observedError.Err
 	local := observed != nil && xerrors.IsContextError(observed)
-	if observed != nil && !local && (sendEOF || initSendCanceled || topic.IsLocalSessionCancellation(err)) {
+	if observed != nil && !local && (transportEOF || initSendCanceled || topic.IsLocalSessionCancellation(err) ||
+		failure.observedError.MatchesTransportStatus(err)) {
 		return observed
 	}
-	if local && (sendEOF || topic.IsLocalSessionCancellation(err) || failure.observedError.MatchesTransportStatus(err)) {
-		if failure.connectTimedOut && !failure.initSendTimedOut && sendEOF {
-			// The init send saw EOF before the connect timer expired.
-			return err
-		}
+	if local && (transportEOF || topic.IsLocalSessionCancellation(err) ||
+		failure.observedError.MatchesTransportStatus(err)) {
 		if cause := failure.observedError.ContextCause; failure.connectTimedOut &&
 			cause != nil && !errors.Is(cause, errConnTimeout) {
 			return observed
@@ -738,24 +752,27 @@ func (failure streamFailure) sessionError(err error) error {
 	if !failure.connectTimedOut {
 		return err
 	}
-	sessionErr := err
-	if initSendCanceled {
-		// An init send can lose the local context error and return EOF or gRPC Canceled.
-		sessionErr = errors.Join(err, context.Canceled)
-	}
-	if topic.IsLocalSessionCancellation(sessionErr) {
+	// An init send can lose the local context error and return EOF or gRPC Canceled.
+	if initSendCanceled || topic.IsLocalSessionCancellation(err) {
 		return context.DeadlineExceeded
 	}
 
 	return err
 }
 
-func (cfg *WriterReconnectorConfig) observeRPCError() (streamFailure, []grpc.CallOption) {
+func (cfg *WriterReconnectorConfig) observeRPCError(observeSend func(any) bool) (streamFailure, []grpc.CallOption) {
 	if cfg.MultiMode || cfg.Tracer == nil || cfg.Tracer.OnWriterSessionError == nil {
 		return streamFailure{}, nil
 	}
 
-	observation := &conn.RPCErrorObservation{}
+	observation := &conn.RPCErrorObservation{
+		ObserveUnary: func(ctx context.Context, request any) bool {
+			return rawtopicwriter.DescribesTopicLocation(ctx, request, cfg.topic)
+		},
+		IsInit:      rawtopicwriter.IsInitRequest,
+		ObserveSend: observeSend,
+		MatchSend:   rawtopicwriter.MatchesWriterRequest,
+	}
 
 	return streamFailure{observation: observation}, []grpc.CallOption{observation}
 }
@@ -790,7 +807,7 @@ func (w *WriterReconnector) startWriteStream(
 			return nil, failure, err
 		}
 
-		failure, opts := w.cfg.observeRPCError()
+		failure, opts := w.cfg.observeRPCError(nil)
 		location, err := w.lookupPartitionLocation(connectCtx, partitionID, opts...)
 		if err != nil {
 			return nil, failure, err
@@ -808,7 +825,7 @@ func (w *WriterReconnector) startWriteStream(
 		)
 	}
 
-	failure, opts := w.cfg.observeRPCError()
+	failure, opts := w.cfg.observeRPCError(rawtopicwriter.IsInitOrWriteRequest)
 	stream, err := w.connectWithTimeout(connectCtx, opts...)
 	if err != nil {
 		return nil, failure, err

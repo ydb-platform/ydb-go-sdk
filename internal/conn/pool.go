@@ -111,7 +111,9 @@ func (c *Conn) getOrCreateChannel() (*grpc.ClientConn, error) {
 func (p *Pool) newChannel(e endpoint.Endpoint) (*grpc.ClientConn, error) {
 	options := slices.Concat(p.dialOptions, []grpc.DialOption{
 		grpc.WithStatsHandler(statsHandler{endpoint: e, trace: p.trace}),
-		grpc.WithChainStreamInterceptor(FallbackCodecStreamInterceptor, observeStreamingRPC),
+		grpc.WithChainStreamInterceptor(interceptPooledStream),
+		// Derived drivers can add writer tracing while sharing existing channels.
+		grpc.WithChainUnaryInterceptor(observeUnaryRPC),
 	})
 	if overrideHost := e.OverrideHost(); overrideHost != "" {
 		options = append(options, grpc.WithAuthority(overrideHost))

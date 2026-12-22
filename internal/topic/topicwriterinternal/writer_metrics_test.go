@@ -230,6 +230,22 @@ func TestWriterSessionErrorEvents(t *testing.T) {
 	})
 }
 
+func TestWriterSessionErrorsStopAtDriverShutdown(t *testing.T) {
+	var events []trace.TopicWriterSessionErrorInfo
+	closed := false
+	w := newTestWriterStopped(recordWriterSessionErrors(&events), func(cfg *WriterReconnectorConfig) {
+		cfg.DriverClosed = func() bool { return closed }
+	})
+	err := status.Error(codes.Unavailable, "session failed")
+	w.reportReconnectDecision(t.Context(), true, err, streamFailure{})
+
+	closed = true
+	w.reportReconnectDecision(t.Context(), true, err, streamFailure{})
+	w.reportReconnectDecision(t.Context(), false, err, streamFailure{})
+
+	require.Equal(t, []trace.TopicWriterSessionErrorInfo{{Writer: w.cfg.writerInfo(), Retry: true, Error: err}}, events)
+}
+
 func TestWriterShutdownSkipsSessionError(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -326,9 +342,8 @@ func TestWriterStoppedAfterConnectTimeoutSkipsSessionError(t *testing.T) {
 func TestWriterReportsInitEOFWhenConnectTimeoutFollowsSend(t *testing.T) {
 	var events []trace.TopicWriterSessionErrorInfo
 	w := newTestWriterStopped(recordWriterSessionErrors(&events))
-	w.reportReconnectDecision(t.Context(), false, io.EOF, streamFailure{
+	w.reportReconnectDecision(t.Context(), false, xerrors.Transport(io.EOF), streamFailure{
 		connectTimedOut: true,
-		observedError:   conn.RPCError{Err: context.Canceled},
 	})
 
 	require.Len(t, events, 1)
