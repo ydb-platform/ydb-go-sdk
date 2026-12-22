@@ -784,10 +784,9 @@ func CreateSession(ctx context.Context, client Ydb_Query_V1.QueryServiceClient, 
 			defer cancelCreate()
 		}
 
-		s, err := createSession(createCtx, client,
+		core, err := Open(createCtx, ctx, client,
 			WithDeleteTimeout(cfg.SessionDeleteTimeout()),
 			WithTrace(cfg.Trace()),
-			withAttachWaitContext(ctx),
 		)
 		if err != nil {
 			// Do not fail the request on an internal session creation timeout while
@@ -799,6 +798,7 @@ func CreateSession(ctx context.Context, client Ydb_Query_V1.QueryServiceClient, 
 			return nil, xerrors.WithStackTrace(err)
 		}
 
+		s := newSession(core)
 		s.lazyTx = cfg.LazyTx()
 		s.databaseIdentity = cfg.DatabaseIdentity()
 		s.defaultArrowDecoder = cfg.DefaultArrowDecoder()

@@ -56,7 +56,11 @@ func TestSilentAttachSessionRespectsRequestContext(t *testing.T) {
 				result <- err
 			}()
 
-			<-attached
+			select {
+			case <-attached:
+			case <-time.After(5 * time.Second):
+				require.FailNow(t, "the attach stream was not started")
+			}
 			<-ctx.Done()
 			select {
 			case err := <-result:

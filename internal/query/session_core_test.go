@@ -92,7 +92,7 @@ func TestSessionCoreCancelAttachOnDone(t *testing.T) {
 		client.EXPECT().AttachSession(gomock.Any(), &Ydb_Query.AttachSessionRequest{
 			SessionId: "123",
 		}).Return(attachStream, nil)
-		core, err := Open(ctx, client)
+		core, err := Open(ctx, context.Background(), client)
 		require.NoError(t, err)
 		require.NotNil(t, core)
 		corePtr.Store(core)
@@ -133,7 +133,7 @@ func TestSessionCoreAttachError(t *testing.T) {
 			SessionId: "123",
 		}).Return(attachStream, nil)
 		var closedEvents atomic.Uint32
-		core, err := Open(ctx, client,
+		core, err := Open(ctx, context.Background(), client,
 			WithPoolName("/local"),
 			WithTrace(&trace.Query{
 				OnSessionClosed: func(trace.QuerySessionClosedInfo) {
@@ -145,6 +145,58 @@ func TestSessionCoreAttachError(t *testing.T) {
 		require.Nil(t, core)
 		require.Zero(t, closedEvents.Load(), "initial attach failure must not close a working session")
 	}, xtest.StopAfter(time.Second))
+}
+
+func TestCreateSessionDeletesSessionOnCanceledAttach(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	client := NewMockQueryServiceClient(gomock.NewController(t))
+	client.EXPECT().CreateSession(gomock.Any(), gomock.Any()).Return(&Ydb_Query.CreateSessionResponse{
+		Status:    Ydb.StatusIds_SUCCESS,
+		SessionId: "123",
+	}, nil)
+	client.EXPECT().AttachSession(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(context.Context, *Ydb_Query.AttachSessionRequest, ...grpc.CallOption) (
+			Ydb_Query_V1.QueryService_AttachSessionClient, error,
+		) {
+			cancel()
+
+			return nil, context.Canceled
+		},
+	)
+
+	returned := make(chan struct{})
+	deleted := make(chan error, 1)
+	client.EXPECT().DeleteSession(gomock.Any(), &Ydb_Query.DeleteSessionRequest{SessionId: "123"}).DoAndReturn(
+		func(ctx context.Context, _ *Ydb_Query.DeleteSessionRequest, _ ...grpc.CallOption) (
+			*Ydb_Query.DeleteSessionResponse, error,
+		) {
+			if _, ok := ctx.Deadline(); !ok {
+				err := errors.New("DeleteSession has no deadline")
+				deleted <- err
+
+				return nil, err
+			}
+			select {
+			case <-returned:
+			case <-ctx.Done():
+			}
+			deleted <- ctx.Err()
+
+			return &Ydb_Query.DeleteSessionResponse{}, nil
+		},
+	)
+
+	_, err := CreateSession(ctx, client, config.New())
+	close(returned)
+	require.ErrorIs(t, err, context.Canceled)
+	select {
+	case err := <-deleted:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("DeleteSession was not called")
+	}
 }
 
 func TestCreateSessionAttachWaitContext(t *testing.T) {
@@ -161,6 +213,17 @@ func TestCreateSessionAttachWaitContext(t *testing.T) {
 				return &Ydb_Query.SessionState{Status: Ydb.StatusIds_SUCCESS}, nil
 			},
 			check: xerrors.IsContextError,
+		},
+		{
+			name: "transport error is preserved",
+			response: func(context.Context) (*Ydb_Query.SessionState, error) {
+				err := xerrors.Transport(grpcStatus.Error(grpcCodes.PermissionDenied, ""))
+
+				return nil, xerrors.Join(context.Canceled, err)
+			},
+			check: func(err error) bool {
+				return xerrors.IsTransportError(err, grpcCodes.PermissionDenied) && !xerrors.IsContextError(err)
+			},
 		},
 		{
 			name: "server error is preserved",
@@ -438,7 +501,7 @@ func TestSessionCoreClose(t *testing.T) {
 
 				return nil, errors.New("session not found")
 			}).AnyTimes()
-		core, err := Open(ctx, client)
+		core, err := Open(ctx, context.Background(), client)
 		require.NoError(t, err)
 		require.NotNil(t, core)
 		corePtr.Store(core)
@@ -514,7 +577,7 @@ func TestSessionCoreNodeShutdownHintBansConnection(t *testing.T) {
 			SessionId: "123",
 		}).Return(attachStream, nil)
 
-		core, err := Open(ctx, client)
+		core, err := Open(ctx, context.Background(), client)
 		require.NoError(t, err)
 		require.NotNil(t, core)
 
@@ -571,7 +634,7 @@ func TestSessionCoreSessionShutdownHintClosesSession(t *testing.T) {
 			SessionId: "123",
 		}).Return(attachStream, nil)
 
-		core, err := Open(ctx, client)
+		core, err := Open(ctx, context.Background(), client)
 		require.NoError(t, err)
 		require.NotNil(t, core)
 
