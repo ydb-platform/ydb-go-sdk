@@ -17,6 +17,7 @@ type Conn struct {
 
 	cc        common.Conn
 	currentTx *Tx
+	broken    bool
 	ctx       context.Context //nolint:containedctx
 
 	connector *Connector
@@ -39,6 +40,10 @@ func (c *Conn) Ping(ctx context.Context) (finalErr error) {
 	defer func() {
 		onDone(finalErr)
 	}()
+
+	if c.broken {
+		return xerrors.WithStackTrace(errBrokenConn)
+	}
 
 	if err := c.cc.Ping(ctx); err != nil {
 		return xerrors.WithStackTrace(badconn.Map(err))
@@ -76,6 +81,10 @@ func (c *Conn) BeginTx(ctx context.Context, opts driver.TxOptions) (_ driver.Tx,
 		return nil, xerrors.WithStackTrace(xerrors.AlreadyHasTx(c.currentTx.ID()))
 	}
 
+	if c.broken {
+		return nil, xerrors.WithStackTrace(errBrokenConn)
+	}
+
 	tx, err := c.cc.BeginTx(ctx, opts)
 	if err != nil {
 		return nil, xerrors.WithStackTrace(badconn.Map(err))
@@ -110,7 +119,7 @@ func (c *Conn) Close() (finalErr error) {
 // database/sql calls IsValid before reusing a connection from the pool.
 // If IsValid returns false, the connection is discarded and a new one is requested.
 func (c *Conn) IsValid() bool {
-	return c.cc.IsValid()
+	return !c.broken && c.cc.IsValid()
 }
 
 // ResetSession implements driver.SessionResetter.
@@ -162,6 +171,10 @@ func (c *Conn) PrepareContext(ctx context.Context, sql string) (_ driver.Stmt, f
 		onDone(finalErr)
 	}()
 
+	if c.broken {
+		return nil, xerrors.WithStackTrace(errBrokenConn)
+	}
+
 	if !c.cc.IsValid() {
 		return nil, xerrors.WithStackTrace(xerrors.Retryable(errNotReadyConn,
 			xerrors.Invalid(c),
@@ -187,6 +200,10 @@ func (c *Conn) QueryContext(ctx context.Context, sql string, args []driver.Named
 	defer func() {
 		onDone(finalErr)
 	}()
+
+	if c.broken {
+		return nil, xerrors.WithStackTrace(errBrokenConn)
+	}
 
 	sql, params, err := c.toYdb(sql, args...)
 	if err != nil {
@@ -230,6 +247,10 @@ func (c *Conn) ExecContext(ctx context.Context, sql string, args []driver.NamedV
 		onDone(finalErr)
 	}()
 
+	if c.broken {
+		return nil, xerrors.WithStackTrace(errBrokenConn)
+	}
+
 	sql, params, err := c.toYdb(sql, args...)
 	if err != nil {
 		return nil, xerrors.WithStackTrace(err)
@@ -246,8 +267,18 @@ func (c *Conn) ExecContext(ctx context.Context, sql string, args []driver.NamedV
 
 	result, err := c.cc.Exec(ctx, sql, params)
 	if err != nil {
-		return nil, xerrors.WithStackTrace(badconn.Map(err))
+		return nil, xerrors.WithStackTrace(c.mapExecError(err))
 	}
 
 	return result, nil
+}
+
+// mapExecError maps an exec error with badconn.MapExec and marks the connection as broken when
+// its session must be deleted: database/sql does not know that if err is not driver.ErrBadConn.
+func (c *Conn) mapExecError(err error) error {
+	if c.currentTx == nil && xerrors.MustDeleteTableOrQuerySession(err) {
+		c.broken = true
+	}
+
+	return badconn.MapExec(err)
 }

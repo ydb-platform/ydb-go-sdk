@@ -37,7 +37,7 @@ func (stmt *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (_
 		onDone(finalErr)
 	}()
 
-	if !stmt.conn.cc.IsValid() {
+	if !stmt.conn.IsValid() {
 		return nil, xerrors.WithStackTrace(xerrors.Retryable(errNotReadyConn,
 			xerrors.Invalid(stmt),
 			xerrors.Invalid(stmt.conn),
@@ -67,7 +67,7 @@ func (stmt *Stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (_ 
 		onDone(finalErr)
 	}()
 
-	if !stmt.conn.cc.IsValid() {
+	if !stmt.conn.IsValid() {
 		return nil, xerrors.WithStackTrace(xerrors.Retryable(errNotReadyConn,
 			xerrors.Invalid(stmt),
 			xerrors.Invalid(stmt.conn),
@@ -82,7 +82,7 @@ func (stmt *Stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (_ 
 
 	result, err := stmt.processor.Exec(ctx, sql, params)
 	if err != nil {
-		return nil, xerrors.WithStackTrace(badconn.Map(err))
+		return nil, xerrors.WithStackTrace(stmt.conn.mapExecError(err))
 	}
 
 	return result, nil

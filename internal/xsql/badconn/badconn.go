@@ -37,3 +37,14 @@ func Map(err error) error {
 		return err
 	}
 }
+
+// MapExec is like Map, but returns err as is if the server might have executed the request.
+// database/sql silently repeats a call failed with driver.ErrBadConn, so the write could be applied twice.
+func MapExec(err error) error {
+	if _, errType, _ := xerrors.Check(err); errType != xerrors.TypeRetryable &&
+		xerrors.MustDeleteTableOrQuerySession(err) {
+		return err
+	}
+
+	return Map(err)
+}
