@@ -1,3 +1,9 @@
+## v3.159.12
+
+### Bug fixes
+
+* Fixed `database/sql` prepared statements being bound to the connection or the transaction at the time of preparation: a statement prepared before a transaction was executed outside of it by `sql.Tx.StmtContext`, and a statement first prepared on a connection by `sql.Tx.StmtContext` kept using the finished transaction. Statements prepared on a `sql.Conn` now participate in the active transaction on that connection even when executed directly.
+
 ## v3.159.11
 
 ### Bug fixes
