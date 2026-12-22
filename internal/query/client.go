@@ -775,7 +775,8 @@ func (c *Client) DoTx(ctx context.Context, op query.TxOperation, opts ...options
 	return nil
 }
 
-func CreateSession(ctx context.Context, client Ydb_Query_V1.QueryServiceClient, cfg *config.Config) (*Session, error) {
+func CreateSession(ctx context.Context, cc grpc.ClientConnInterface, cfg *config.Config) (*Session, error) {
+	client := Ydb_Query_V1.NewQueryServiceClient(cc)
 	s, err := retry.RetryWithResult(ctx, func(ctx context.Context) (*Session, error) {
 		createCtx := ctx
 		if d := cfg.SessionCreateTimeout(); d > 0 {
@@ -785,6 +786,8 @@ func CreateSession(ctx context.Context, client Ydb_Query_V1.QueryServiceClient, 
 		}
 
 		s, err := createSession(createCtx, client,
+			withSQLConn(cc),
+			withProtoWireDecoding(cfg.ProtoWireDecoding()),
 			WithDeleteTimeout(cfg.SessionDeleteTimeout()),
 			WithTrace(cfg.Trace()),
 		)
