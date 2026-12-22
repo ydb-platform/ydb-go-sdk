@@ -145,6 +145,7 @@ func TestTxStatementExecIsSentOnceWhenServerMightHaveExecutedIt(t *testing.T) {
 			require.NoError(t, err)
 			stmt, err := tx.PrepareContext(t.Context(), execReplayQuery)
 			require.NoError(t, err)
+			defer func() { _ = stmt.Close() }()
 
 			_, err = stmt.ExecContext(t.Context())
 			require.ErrorIs(t, err, execErr)
@@ -195,9 +196,12 @@ func TestConnIsDoneAfterExecThatServerMightHaveExecuted(t *testing.T) {
 		{
 			name: "prepare",
 			call: func(ctx context.Context, cc *sql.Conn, _ *sql.Stmt) error {
-				_, err := cc.PrepareContext(ctx, execReplayQuery)
+				stmt, err := cc.PrepareContext(ctx, execReplayQuery)
+				if err != nil {
+					return err
+				}
 
-				return err
+				return stmt.Close()
 			},
 		},
 		{
