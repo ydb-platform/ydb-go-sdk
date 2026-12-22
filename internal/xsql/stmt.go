@@ -13,13 +13,9 @@ import (
 )
 
 type Stmt struct {
-	conn      *Conn
-	processor interface {
-		Exec(ctx context.Context, sql string, params *params.Params) (driver.Result, error)
-		Query(ctx context.Context, sql string, params *params.Params) (common.Rows, error)
-	}
-	sql string
-	ctx context.Context //nolint:containedctx
+	conn *Conn
+	sql  string
+	ctx  context.Context //nolint:containedctx
 }
 
 var (
@@ -27,6 +23,21 @@ var (
 	_ driver.StmtQueryContext = &Stmt{}
 	_ driver.StmtExecContext  = &Stmt{}
 )
+
+// executor returns the open transaction of the connection or the connection itself if there is no transaction.
+//
+// sql.Stmt caches a driver.Stmt for each connection and reuses it both inside and outside of transactions,
+// so the executor must be chosen on each execution and not when the statement is prepared.
+func (stmt *Stmt) executor() interface {
+	Exec(ctx context.Context, sql string, params *params.Params) (driver.Result, error)
+	Query(ctx context.Context, sql string, params *params.Params) (common.Rows, error)
+} {
+	if stmt.conn.currentTx != nil {
+		return stmt.conn.currentTx.tx
+	}
+
+	return stmt.conn.cc
+}
 
 func (stmt *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (_ driver.Rows, finalErr error) {
 	onDone := gtrace.DatabaseSQLOnStmtQuery(stmt.conn.connector.Trace(), &ctx,
@@ -50,7 +61,7 @@ func (stmt *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (_
 		return nil, xerrors.WithStackTrace(err)
 	}
 
-	rows, err := stmt.processor.Query(ctx, sql, params)
+	rows, err := stmt.executor().Query(ctx, sql, params)
 	if err != nil {
 		return nil, xerrors.WithStackTrace(badconn.Map(err))
 	}
@@ -80,7 +91,7 @@ func (stmt *Stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (_ 
 		return nil, xerrors.WithStackTrace(err)
 	}
 
-	result, err := stmt.processor.Exec(ctx, sql, params)
+	result, err := stmt.executor().Exec(ctx, sql, params)
 	if err != nil {
 		return nil, xerrors.WithStackTrace(badconn.Map(err))
 	}

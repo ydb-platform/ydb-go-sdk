@@ -170,10 +170,9 @@ func (c *Conn) PrepareContext(ctx context.Context, sql string) (_ driver.Stmt, f
 	}
 
 	return &Stmt{
-		conn:      c,
-		processor: c.cc,
-		ctx:       ctx,
-		sql:       sql,
+		conn: c,
+		ctx:  ctx,
+		sql:  sql,
 	}, nil
 }
 
