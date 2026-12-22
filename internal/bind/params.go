@@ -28,8 +28,6 @@ var (
 	errMultipleQueryParameters = errors.New("only one query arg *table.QueryParameters allowed")
 )
 
-const sqlPackagePath = "database/sql"
-
 var (
 	uuidType    = reflect.TypeFor[uuid.UUID]()
 	uuidPtrType = reflect.TypeFor[*uuid.UUID]()
@@ -113,35 +111,32 @@ func asSQLNullGeneric(rv reflect.Value, inCollection bool) (value.Value, error) 
 	return value.NullValue(typ), nil
 }
 
-func sqlNullPointerValue(p reflect.Value) value.Value {
-	t := p.Type().Elem()
-	if t.PkgPath() != sqlPackagePath {
+func nilValuerValue(t reflect.Type) value.Value {
+	if t.PkgPath() != "database/sql" {
 		return value.LiteralNullValue()
 	}
 
-	rv := p.Elem()
-	if !rv.IsValid() {
-		rv = reflect.Zero(t)
+	zero := reflect.Zero(t)
+	if _, ok := zero.Interface().(sql.NullByte); ok {
+		return value.NullValue(types.Uint8)
 	}
-	if b, ok := rv.Interface().(sql.NullByte); ok {
-		return wrapWithNulls(b.Valid, value.Uint8Value(b.Byte), types.Uint8)
-	}
-	if v, ok := asSQLNull(rv.Interface()); ok {
+	if v, ok := asSQLNull(zero.Interface()); ok {
 		return v
 	}
-	if isSQLNullGeneric(rv) {
-		inner := rv.FieldByName("V")
+	if isSQLNullGeneric(zero) {
+		inner := zero.FieldByName("V")
 		switch inner.Interface().(type) {
-		case time.Time, uuid.UUID, []byte:
+		case time.Time, uuid.UUID:
 		case driver.Valuer, json.Marshaler:
 			return value.LiteralNullValue()
 		default:
-			if reflectBaseTypes[inner.Kind()] == nil {
+			isBytes := inner.Kind() == reflect.Slice && inner.Type().Elem().Kind() == reflect.Uint8
+			if !isBytes && reflectBaseTypes[inner.Kind()] == nil {
 				return value.LiteralNullValue()
 			}
 		}
-		if v, err := asSQLNullGeneric(rv, false); err == nil {
-			return v
+		if typ, err := toType(inner.Interface()); err == nil {
+			return value.NullValue(typ)
 		}
 	}
 
@@ -335,7 +330,7 @@ func convertValue(v any, inCollection bool) (_ value.Value, err error) {
 				return nil, xerrors.WithStackTrace(errNilValuerInCollection)
 			}
 
-			return sqlNullPointerValue(rv), nil
+			return nilValuerValue(rv.Type().Elem()), nil
 		}
 
 		v, err = valuer.Value()
@@ -462,20 +457,8 @@ func convertValue(v any, inCollection bool) (_ value.Value, err error) {
 				return value.BytesValue(v.Bytes()), nil
 			}
 			list := make([]value.Value, v.Len())
-			elem := v.Type().Elem()
-			sqlPointers := !inCollection && elem.Kind() == reflect.Pointer &&
-				elem.Elem().PkgPath() == sqlPackagePath && elem.Implements(valuerType)
-			var (
-				hasNull  bool
-				itemType types.Type
-			)
 
 			for i := range list {
-				if sqlPointers && v.Index(i).IsNil() {
-					hasNull = true
-
-					continue
-				}
 				list[i], err = convertValue(v.Index(i).Interface(), true)
 				if err != nil {
 					return nil, xerrors.WithStackTrace(
@@ -483,29 +466,6 @@ func convertValue(v any, inCollection bool) (_ value.Value, err error) {
 							i, x, err,
 						),
 					)
-				}
-				if sqlPointers && !types.Equal(list[i].Type(), types.Void{}) {
-					itemType = list[i].Type()
-				}
-			}
-
-			if hasNull {
-				null := sqlNullPointerValue(reflect.Zero(elem))
-				_, typed := null.Type().(types.Optional)
-				if !typed && itemType != nil {
-					null = value.NullValue(itemType)
-				}
-				for i, item := range list {
-					switch {
-					case item == nil || types.Equal(item.Type(), types.Void{}):
-						list[i] = null
-					case typed:
-						list[i] = sqlNullPointerValue(v.Index(i))
-					case types.Equal(item.Type(), itemType):
-						list[i] = value.OptionalValue(item)
-					default:
-						return nil, xerrors.WithStackTrace(fmt.Errorf("inconsistent item types in %T: %w", x, errUnsupportedType))
-					}
 				}
 			}
 

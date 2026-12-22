@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"testing"
 	"time"
@@ -694,16 +695,6 @@ func TestToValue(t *testing.T) {
 			err:  errUnsupportedType,
 		},
 		{
-			name: "untyped nil and typed list item",
-			src:  []*sql.Null[any]{nil, {V: "a", Valid: true}},
-			dst:  value.ListValue(value.NullValue(types.Text), value.OptionalValue(value.TextValue("a"))),
-		},
-		{
-			name: "nil and incompatible list items",
-			src:  []*sql.Null[any]{nil, {V: "a", Valid: true}, {V: true, Valid: true}},
-			err:  errUnsupportedType,
-		},
-		{
 			name: xtest.CurrentFileLine(),
 			src:  [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
 			dst:  nil,
@@ -1184,33 +1175,24 @@ func TestToValueNilValuer(t *testing.T) {
 			dst:  value.ListValue(value.TextValue("a")),
 		},
 		{
+			name: "nullable list by value",
+			src:  []sql.NullString{{String: "a", Valid: true}, {}},
+			dst:  value.ListValue(value.OptionalValue(value.TextValue("a")), value.NullValue(types.Text)),
+		},
+		{
 			name: "byte list without nil pointers",
 			src:  []*sql.NullByte{{Byte: 42, Valid: true}},
 			dst:  value.ListValue(value.Int64Value(42)),
 		},
 		{
-			name: "byte list with nil pointer",
-			src:  []*sql.NullByte{{Byte: 42, Valid: true}, nil, {}},
-			dst: value.ListValue(
-				value.OptionalValue(value.Uint8Value(42)),
-				value.NullValue(types.Uint8),
-				value.NullValue(types.Uint8),
-			),
+			name: "wide int list without nil pointers",
+			src:  []*sql.Null[int]{{V: math.MaxInt, Valid: true}},
+			dst:  value.ListValue(value.Int64Value(math.MaxInt)),
 		},
 		{
-			name: "int32 list with nil pointer",
-			src:  []*sql.NullInt32{nil, {Int32: 42, Valid: true}},
-			dst:  value.ListValue(value.NullValue(types.Int32), value.OptionalValue(value.Int32Value(42))),
-		},
-		{
-			name: "generic int32 list with nil pointer",
-			src:  []*sql.Null[int32]{{V: 42, Valid: true}, nil},
-			dst:  value.ListValue(value.OptionalValue(value.Int32Value(42)), value.NullValue(types.Int32)),
-		},
-		{
-			name: "UUID list with nil pointer",
-			src:  []*sql.Null[uuid.UUID]{nil, {V: uuid.UUID{1}, Valid: true}},
-			dst:  value.ListValue(value.NullValue(types.UUID), value.OptionalValue(value.Uuid(uuid.UUID{1}))),
+			name: "pointer receiver in list",
+			src:  []*testPointerValuer{nil},
+			dst:  value.ListValue(value.TextValue("nil")),
 		},
 		{
 			name: "struct field",
@@ -1679,6 +1661,21 @@ func TestSQLNullTypes(t *testing.T) {
 			expected: value.NullValue(types.Uint8),
 		},
 		{
+			name:     "sql.Null[sql.RawBytes] nil pointer",
+			src:      (*sql.Null[sql.RawBytes])(nil),
+			expected: value.NullValue(types.Bytes),
+		},
+		{
+			name:     "sql.Null[int32] nil pointer",
+			src:      (*sql.Null[int32])(nil),
+			expected: value.NullValue(types.Int32),
+		},
+		{
+			name:     "sql.Null[any] invalid",
+			src:      sql.Null[any]{},
+			expected: value.LiteralNullValue(),
+		},
+		{
 			name:     "sql.Null[any] nil pointer",
 			src:      (*sql.Null[any])(nil),
 			expected: value.LiteralNullValue(),
@@ -1734,15 +1731,28 @@ func TestNilValuerInComposite(t *testing.T) {
 	}
 	s := &sql.NullString{String: "x", Valid: true}
 	for _, src := range []any{
+		[]*sql.NullString{s, nil},
+		[]*sql.NullString{nil, s},
+		[]*sql.NullByte{{Byte: 42, Valid: true}, nil, {}},
+		[]*sql.NullByte{nil, {}},
+		[]*sql.NullInt32{nil, {Int32: 42, Valid: true}},
+		[]*sql.Null[int32]{{V: 42, Valid: true}, nil},
+		[]*sql.Null[int]{{V: math.MaxInt, Valid: true}, nil},
+		[]*sql.Null[uint]{nil, {V: math.MaxInt, Valid: true}},
+		[]*sql.Null[uuid.UUID]{nil, {V: uuid.UUID{1}, Valid: true}},
+		[]*sql.Null[sql.RawBytes]{nil, {}},
+		[]*sql.Null[any]{nil, {V: "a", Valid: true}},
+		[]*sql.Null[any]{nil, {V: "a", Valid: true}, {V: true, Valid: true}},
 		[]row{{A: s}, {}},
 		[]row{{}, {A: s}},
 		[]any{s, (*sql.NullString)(nil)},
+		sql.Null[any]{V: []*sql.NullString{s, nil}, Valid: true},
 		map[string]*sql.NullString{"a": s, "z": nil},
 		[]sql.Null[any]{{V: "x", Valid: true}, {V: (*testValuer)(nil), Valid: true}},
 		[]sql.Null[any]{{V: "x", Valid: true}, {}},
 	} {
 		_, err := toValue(src)
-		require.ErrorIs(t, err, errUnsupportedType)
+		require.ErrorIs(t, err, errUnsupportedType, "%T", src)
 	}
 }
 

@@ -36,51 +36,29 @@ func TestDatabaseSQLAutoDeclareNullableArguments(t *testing.T) {
 				ydb.WithQueryService(queryService),
 			)
 
-			var nullByte *sql.NullByte
-			forward := []*sql.NullString{{String: "valid", Valid: true}, nil}
-			reverse := []*sql.NullString{nil, {String: "valid", Valid: true}}
-			row := db.QueryRowContext(scope.Ctx, `
-				SELECT
-					$null_byte IS NULL AND $custom IS NULL,
-					ListLength(ListFilter($forward, ($item) -> { RETURN $item IS NULL; })),
-					ListLength(ListFilter($reverse, ($item) -> { RETURN $item IS NULL; }))
-			`,
-				sql.Named("null_byte", nullByte),
+			var bothNull bool
+			row := db.QueryRowContext(scope.Ctx, `SELECT $null_byte IS NULL AND $custom IS NULL`,
+				sql.Named("null_byte", (*sql.NullByte)(nil)),
 				sql.Named("custom", (*nilValuer)(nil)),
-				sql.Named("forward", forward),
-				sql.Named("reverse", reverse),
 			)
-
-			var (
-				bothNull     bool
-				forwardNulls uint64
-				reverseNulls uint64
-			)
-			scope.Require.NoError(row.Scan(&bothNull, &forwardNulls, &reverseNulls))
+			scope.Require.NoError(row.Scan(&bothNull))
 			scope.Require.True(bothNull)
-			scope.Require.Equal(uint64(1), forwardNulls)
-			scope.Require.Equal(uint64(1), reverseNulls)
 		})
 	}
 }
 
-func TestDatabaseSQLDeclaredNullableList(t *testing.T) {
+func TestDatabaseSQLDeclaredNullableArgument(t *testing.T) {
 	for _, queryService := range []bool{true, false} {
 		t.Run(fmt.Sprintf("QueryService=%v", queryService), func(t *testing.T) {
 			scope := newScope(t)
 			db := scope.SQLDriver(ydb.WithQueryService(queryService))
-			for _, items := range [][]*sql.NullByte{
-				{{Byte: 42, Valid: true}, nil, {}},
-				{nil, {}},
-			} {
-				var nulls uint64
-				row := db.QueryRowContext(scope.Ctx, `
-					DECLARE $items AS List<Uint8?>;
-					SELECT ListLength(ListFilter($items, ($item) -> { RETURN $item IS NULL; }))
-				`, sql.Named("items", items))
-				scope.Require.NoError(row.Scan(&nulls))
-				scope.Require.Equal(uint64(2), nulls)
-			}
+
+			var isNull bool
+			row := db.QueryRowContext(scope.Ctx, `DECLARE $x AS String?; SELECT $x IS NULL`,
+				sql.Named("x", (*sql.Null[sql.RawBytes])(nil)),
+			)
+			scope.Require.NoError(row.Scan(&isNull))
+			scope.Require.True(isNull)
 		})
 	}
 }
