@@ -37,11 +37,10 @@ type Client struct {
 	cred                   credentials.Credentials
 	defaultOperationParams rawydb.OperationParams
 	rawClient              rawtopic.Client
-	driverClosed           func() bool
 }
 
 func New(
-	driverClosed func() bool,
+	ctx context.Context,
 	conn grpc.ClientConnInterface,
 	cred credentials.Credentials,
 	opts ...topicoptions.TopicOption,
@@ -58,7 +57,6 @@ func New(
 		cred:                   cred,
 		defaultOperationParams: defaultOperationParams,
 		rawClient:              rawClient,
-		driverClosed:           driverClosed,
 	}
 }
 
@@ -484,8 +482,5 @@ func (c *Client) createWriterConfig(
 
 	options = append(options, opts...)
 
-	cfg := topicwriterinternal.NewWriterReconnectorConfig(options...)
-	cfg.DriverClosed = c.driverClosed
-
-	return cfg
+	return topicwriterinternal.NewWriterReconnectorConfig(options...)
 }

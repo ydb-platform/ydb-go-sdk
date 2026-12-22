@@ -626,7 +626,7 @@ func (d *Driver) connect(ctx context.Context) error {
 	})
 
 	d.topic = xsync.OnceValue(func() (*topicclientinternal.Client, error) {
-		return topicclientinternal.New(d.closed.Load,
+		return topicclientinternal.New(xcontext.ValueOnly(ctx),
 			d.metaBalancer,
 			d.config.Credentials(),
 			append(

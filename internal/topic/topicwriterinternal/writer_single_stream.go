@@ -59,7 +59,7 @@ type SingleStreamWriter struct {
 	CodecsFromServer    rawtopiccommon.SupportedCodecs
 	allowedCodecs       rawtopiccommon.SupportedCodecs
 	SessionID           string
-	closeReason         streamCloseReason
+	closeReason         error
 	ReceivedLastSeqNum  int64
 	PartitionID         int64
 	closeCompleted      empty.Chan
@@ -68,21 +68,20 @@ type SingleStreamWriter struct {
 }
 
 func NewSingleStreamWriter(
-	ctx context.Context,
+	ctxForPProfLabelsOnly context.Context,
 	cfg SingleStreamWriterConfig, //nolint:gocritic
-) (_ *SingleStreamWriter, initSendTimedOut bool, err error) {
-	res := newSingleStreamWriterStopped(ctx, cfg)
+) (*SingleStreamWriter, error) {
+	res := newSingleStreamWriterStopped(ctxForPProfLabelsOnly, cfg)
 
-	initSendTimedOut, err = res.initStream(ctx)
-	if err != nil {
+	if err := res.initStream(); err != nil {
 		_ = res.close(context.Background(), err)
 
-		return nil, initSendTimedOut, err
+		return nil, err
 	}
 
 	res.start()
 
-	return res, false, nil
+	return res, nil
 }
 
 func newSingleStreamWriterStopped(
@@ -99,16 +98,7 @@ func newSingleStreamWriterStopped(
 	}
 }
 
-type streamCloseReason struct {
-	err     error
-	fromRPC bool
-}
-
 func (w *SingleStreamWriter) close(ctx context.Context, reason error) error {
-	return w.closeWithReason(ctx, streamCloseReason{err: reason})
-}
-
-func (w *SingleStreamWriter) closeWithReason(ctx context.Context, reason streamCloseReason) error {
 	if !w.closed.CompareAndSwap(false, true) {
 		return xerrors.WithStackTrace(errSingleStreamWriterDoubleClose)
 	}
@@ -117,7 +107,7 @@ func (w *SingleStreamWriter) closeWithReason(ctx context.Context, reason streamC
 	w.closeReason = reason
 
 	resErr := w.cfg.stream.CloseSend()
-	bgWaitErr := w.background.Close(ctx, reason.err)
+	bgWaitErr := w.background.Close(ctx, reason)
 	if resErr == nil {
 		resErr = bgWaitErr
 	}
@@ -125,10 +115,10 @@ func (w *SingleStreamWriter) closeWithReason(ctx context.Context, reason streamC
 	return resErr
 }
 
-func (w *SingleStreamWriter) WaitClose(ctx context.Context) streamCloseReason {
+func (w *SingleStreamWriter) WaitClose(ctx context.Context) error {
 	select {
 	case <-ctx.Done():
-		return streamCloseReason{err: ctx.Err()}
+		return ctx.Err()
 	case <-w.closeCompleted:
 		return w.closeReason
 	}
@@ -140,7 +130,7 @@ func (w *SingleStreamWriter) start() {
 	w.background.Start("topic writer receive messages", w.receiveMessagesLoop)
 }
 
-func (w *SingleStreamWriter) initStream(ctx context.Context) (initSendTimedOut bool, err error) {
+func (w *SingleStreamWriter) initStream() (err error) {
 	logCtx := w.cfg.LogContext
 	traceOnDone := gtrace.TopicOnWriterInitStream(
 		w.cfg.Tracer,
@@ -154,23 +144,23 @@ func (w *SingleStreamWriter) initStream(ctx context.Context) (initSendTimedOut b
 	}()
 
 	req := w.createInitRequest()
-	if initSendTimedOut, err = sendInitRequest(ctx, w.cfg.stream, &req); err != nil {
-		return initSendTimedOut, err
+	if err = w.cfg.stream.Send(&req); err != nil {
+		return err
 	}
 	recvMessage, err := w.cfg.stream.Recv()
 	if err != nil {
-		return false, err
+		return err
 	}
 	result, ok := recvMessage.(*rawtopicwriter.InitResult)
 	if !ok {
-		return false, xerrors.WithStackTrace(
+		return xerrors.WithStackTrace(
 			fmt.Errorf("ydb: failed init response message type: %v", reflect.TypeOf(recvMessage)),
 		)
 	}
 
 	w.allowedCodecs = calculateAllowedCodecs(w.cfg.forceCodec, w.cfg.encodersMap, result.SupportedCodecs)
 	if len(w.allowedCodecs) == 0 {
-		return false, xerrors.WithStackTrace(errNoAllowedCodecs)
+		return xerrors.WithStackTrace(errNoAllowedCodecs)
 	}
 
 	w.Encoder = topicwritercommon.NewEncoderSelector(
@@ -189,20 +179,7 @@ func (w *SingleStreamWriter) initStream(ctx context.Context) (initSendTimedOut b
 	w.PartitionID = result.PartitionID
 	w.CodecsFromServer = result.SupportedCodecs
 
-	return false, nil
-}
-
-func sendInitRequest(
-	ctx context.Context, stream RawTopicWriterStream, req *rawtopicwriter.InitRequest,
-) (timedOut bool, err error) {
-	if raw, ok := stream.(*rawtopicwriter.StreamWriter); ok {
-		canceled, err := raw.SendInit(ctx, req)
-
-		return canceled && errors.Is(context.Cause(ctx), errConnTimeout), err
-	}
-	err = stream.Send(req)
-
-	return err != nil && errors.Is(context.Cause(ctx), errConnTimeout), err
+	return nil
 }
 
 func (w *SingleStreamWriter) createInitRequest() rawtopicwriter.InitRequest {
@@ -224,7 +201,7 @@ func (w *SingleStreamWriter) receiveMessagesLoop(ctx context.Context) {
 		mess, err := w.cfg.stream.Recv()
 		if err != nil {
 			err = xerrors.WithStackTrace(fmt.Errorf("ydb: failed to receive message from write stream: %w", err))
-			_ = w.closeWithReason(ctx, streamCloseReason{err: err, fromRPC: true})
+			_ = w.close(ctx, err)
 
 			return
 		}
@@ -284,7 +261,7 @@ func (w *SingleStreamWriter) sendMessagesFromQueueToStreamLoop(ctx context.Conte
 			return
 		}
 
-		fromRPC, err := sendMessagesToStream(w.cfg.stream, w.cfg.maxBytesPerMessage, targetCodec, messages)
+		err = sendMessagesToStream(w.cfg.stream, w.cfg.maxBytesPerMessage, targetCodec, messages)
 
 		logCtx := w.cfg.LogContext
 		onSentComplete := gtrace.TopicOnWriterSendMessages(
@@ -300,7 +277,7 @@ func (w *SingleStreamWriter) sendMessagesFromQueueToStreamLoop(ctx context.Conte
 
 		if err != nil {
 			err = xerrors.WithStackTrace(fmt.Errorf("ydb: error send message to topic stream: %w", err))
-			_ = w.closeWithReason(ctx, streamCloseReason{err: err, fromRPC: fromRPC})
+			_ = w.close(ctx, err)
 
 			return
 		}
@@ -359,14 +336,14 @@ func sendMessagesToStream(
 	maxBytesPerMessage int,
 	targetCodec rawtopiccommon.Codec,
 	messages []messageWithDataContent,
-) (fromRPC bool, err error) {
+) error {
 	if len(messages) == 0 {
-		return false, nil
+		return nil
 	}
 
 	request, err := createWriteRequest(messages, targetCodec)
 	if err != nil {
-		return false, err
+		return err
 	}
 
 	var rest *rawtopicwriter.WriteRequest
@@ -374,12 +351,12 @@ func sendMessagesToStream(
 		request, rest = cutRequestBytes(request, maxBytesPerMessage)
 		err = stream.Send(request)
 		if err != nil {
-			return true, xerrors.WithStackTrace(fmt.Errorf("ydb: failed send write request: %w", err))
+			return xerrors.WithStackTrace(fmt.Errorf("ydb: failed send write request: %w", err))
 		}
 		request = rest
 	}
 
-	return false, nil
+	return nil
 }
 
 func cutRequestBytes(req *rawtopicwriter.WriteRequest, maxBytes int) (head, rest *rawtopicwriter.WriteRequest) {

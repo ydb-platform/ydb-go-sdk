@@ -257,10 +257,7 @@ func TestTopicListenerReconnectorSkipsLocalDeadlineStop(t *testing.T) {
 	cfg.Tracer.OnReaderSessionError = func(info trace.TopicReaderSessionErrorInfo) {
 		events = append(events, info)
 	}
-	local := errors.Join(
-		context.DeadlineExceeded,
-		xerrors.Transport(status.Error(codes.DeadlineExceeded, "deadline exceeded")),
-	)
+	local := xerrors.WithStackTrace(context.DeadlineExceeded)
 	lr, err := NewTopicListenerReconnector(freshStreamTopicClient{openError: local}, &cfg, nil)
 	require.NoError(t, err)
 	defer func() { _ = lr.Close(ctx, ErrUserCloseTopic) }()

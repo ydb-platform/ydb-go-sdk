@@ -9,21 +9,12 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
-	"time"
 
-	"github.com/jonboulle/clockwork"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/mock/gomock"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/empty"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicwriter"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/tx"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
@@ -139,22 +130,24 @@ func TestWriterCounterEventsAdmissionBeforeSyncAck(t *testing.T) {
 	require.Equal(t, 1, written)
 }
 
-func TestWriterCounterEventsSkipPartitionWriters(t *testing.T) {
-	w := newTestWriterStopped(func(cfg *WriterReconnectorConfig) {
-		cfg.MultiMode = true
-		cfg.Tracer = &trace.Topic{
-			OnWriterAcceptedMessages: func(trace.TopicWriterAcceptedMessagesInfo) { t.Error("partition writer admission") },
-			OnWriterWrittenMessages:  func(trace.TopicWriterWrittenMessagesInfo) { t.Error("partition writer ack") },
-			OnWriterSessionError:     func(trace.TopicWriterSessionErrorInfo) { t.Error("partition writer session error") },
-		}
-	})
-	w.firstConnectionHandled.Store(true)
-	ctx := xtest.Context(t)
-	require.NoError(t, w.WriteInternal(ctx, newTestMessagesWithContent(1)))
-	require.NoError(t, w.queue.AcksReceived([]rawtopicwriter.WriteAck{{SeqNo: 1}}))
-	failure := status.Error(codes.Unavailable, "partition session unavailable")
-	w.reportReconnectDecision(ctx, true, failure, streamFailure{})
-	w.reportReconnectDecision(ctx, false, failure, streamFailure{})
+func TestWriterCounterEventsSkipDirectAndMultiWriters(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode PublicWriterOption
+	}{
+		{"direct writer", WithDirectWrite(true)},
+		{"multiwriter", func(cfg *WriterReconnectorConfig) { cfg.MultiMode = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newTestWriterStopped(tc.mode, WithTrace(&trace.Topic{
+				OnWriterAcceptedMessages: func(trace.TopicWriterAcceptedMessagesInfo) { t.Error("unexpected admission event") },
+				OnWriterWrittenMessages:  func(trace.TopicWriterWrittenMessagesInfo) { t.Error("unexpected ack event") },
+			}))
+			w.firstConnectionHandled.Store(true)
+			require.NoError(t, w.WriteInternal(xtest.Context(t), newTestMessagesWithContent(1)))
+			require.NoError(t, w.queue.AcksReceived([]rawtopicwriter.WriteAck{{SeqNo: 1}}))
+		})
+	}
 }
 
 func TestWriterCloseReturnsWhileAcknowledgementMetricIsRecording(t *testing.T) {
@@ -185,205 +178,4 @@ func TestWriterCloseReturnsWhileAcknowledgementMetricIsRecording(t *testing.T) {
 	finishMetric()
 	require.NoError(t, waitQueueResult(t, acked))
 	require.Equal(t, int64(1), written.Load())
-}
-
-func TestWriterSessionErrorEvents(t *testing.T) {
-	checkStop := func(name string, wantErr error, fail func(*testing.T, *testEnv)) {
-		t.Run(name, func(t *testing.T) {
-			var events []trace.TopicWriterSessionErrorInfo
-			var policyErr error
-			stop := func(cfg *WriterReconnectorConfig) {
-				cfg.RetrySettings.CheckError = func(args topic.PublicCheckErrorRetryArgs) topic.PublicCheckRetryResult {
-					policyErr = args.Error
-
-					return topic.PublicRetryDecisionStop
-				}
-			}
-			e := newTestEnv(t, &testEnvOptions{
-				writerOptions: []PublicWriterOption{recordWriterSessionErrors(&events), stop},
-			})
-			fail(t, e)
-			xtest.WaitChannelClosed(t, e.writer.background.Done())
-			require.ErrorIs(t, e.writer.Write(e.ctx, newTestMessages(3)), wantErr)
-			require.ErrorIs(t, policyErr, wantErr)
-			require.Equal(t, []trace.TopicWriterSessionErrorInfo{
-				{Writer: e.writer.cfg.writerInfo(), Error: policyErr},
-			}, events)
-		})
-	}
-
-	serverErr := xerrors.Transport(status.Error(codes.Canceled, "canceled by server"))
-	checkStop("send", serverErr, func(t *testing.T, e *testEnv) {
-		e.stream.EXPECT().Send(gomock.AssignableToTypeOf(&rawtopicwriter.WriteRequest{})).Return(serverErr)
-		require.NoError(t, e.writer.Write(e.ctx, newTestMessages(1)))
-	})
-	checkStop("receive", serverErr, func(_ *testing.T, e *testEnv) {
-		e.sendFromServerChannel <- sendFromServerResponse{err: serverErr}
-	})
-	checkStop("unexpected ack", errAckUnexpectedMessage, func(_ *testing.T, e *testEnv) {
-		e.sendFromServer(&rawtopicwriter.WriteResult{Acks: []rawtopicwriter.WriteAck{{SeqNo: 99}}})
-	})
-	checkStop("local request preparation", errDiffetentTransactions, func(t *testing.T, e *testEnv) {
-		messages := newTestMessages(1, 2)
-		messages[1].Tx = &struct{ tx.Transaction }{}
-		require.NoError(t, e.writer.Write(e.ctx, messages))
-	})
-}
-
-func TestWriterSessionErrorsStopAtDriverShutdown(t *testing.T) {
-	var events []trace.TopicWriterSessionErrorInfo
-	closed := false
-	w := newTestWriterStopped(recordWriterSessionErrors(&events), func(cfg *WriterReconnectorConfig) {
-		cfg.DriverClosed = func() bool { return closed }
-	})
-	err := status.Error(codes.Unavailable, "session failed")
-	w.reportReconnectDecision(t.Context(), true, err, streamFailure{})
-
-	closed = true
-	w.reportReconnectDecision(t.Context(), true, err, streamFailure{})
-	w.reportReconnectDecision(t.Context(), false, err, streamFailure{})
-
-	require.Equal(t, []trace.TopicWriterSessionErrorInfo{{Writer: w.cfg.writerInfo(), Retry: true, Error: err}}, events)
-}
-
-func TestWriterShutdownSkipsSessionError(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		err          error
-		closeBackoff bool
-	}{
-		{"close during backoff", xerrors.Retryable(errors.New("connect failed")), true},
-		{"local cancellation", xerrors.WithStackTrace(context.Canceled), false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			clock := clockwork.NewFakeClock()
-			var attempts int
-			var events []trace.TopicWriterSessionErrorInfo
-			w := newTestWriterStopped(WithClock(clock), recordWriterSessionErrors(&events),
-				WithConnectFunc(func(context.Context, *trace.Topic) (RawTopicWriterStream, error) {
-					attempts++
-
-					return nil, tc.err
-				}))
-			ctx := xtest.Context(t)
-			w.start()
-			if tc.closeBackoff {
-				require.NoError(t, clock.BlockUntilContext(ctx, 1))
-				require.NoError(t, w.Close(ctx))
-			} else {
-				require.ErrorIs(t, w.WaitInit(ctx), context.Canceled)
-			}
-			require.Equal(t, 1, attempts)
-			require.Empty(t, events)
-		})
-	}
-}
-
-func TestWriterCloseReportsSessionErrorsWhileDraining(t *testing.T) {
-	ctx := xtest.Context(t)
-	clock := clockwork.NewFakeClock()
-	retryErr := xerrors.Retryable(errors.New("temporarily unavailable"))
-	stopErr := errors.New("terminal session error")
-	attempts := 0
-	var events []trace.TopicWriterSessionErrorInfo
-	w := newTestWriterStopped(
-		WithClock(clock),
-		WithConnectFunc(func(context.Context, *trace.Topic) (RawTopicWriterStream, error) {
-			attempts++
-			if attempts == 1 {
-				return nil, retryErr
-			}
-
-			return nil, stopErr
-		}),
-		recordWriterSessionErrors(&events),
-	)
-	w.firstConnectionHandled.Store(true)
-	require.NoError(t, w.Write(ctx, newTestMessages(1)))
-	w.start()
-	require.NoError(t, clock.BlockUntilContext(ctx, 1))
-
-	closeCtx := &queueWaitContext{Context: ctx, waiting: make(empty.Chan, 1)}
-	closed := make(chan error, 1)
-	go func() { closed <- w.Close(closeCtx) }()
-	requireQueueWaitStarted(t, closeCtx)
-	clock.Advance(time.Minute)
-
-	require.ErrorIs(t, waitQueueResult(t, closed), stopErr)
-	require.Equal(t, []trace.TopicWriterSessionErrorInfo{
-		{Writer: w.cfg.writerInfo(), Retry: true, Error: retryErr},
-		{Writer: w.cfg.writerInfo(), Error: stopErr},
-	}, events)
-}
-
-func TestWriterStoppedAfterConnectTimeoutSkipsSessionError(t *testing.T) {
-	var policyErr error
-	var events []trace.TopicWriterSessionErrorInfo
-	w := newTestWriterStopped(
-		WithConnectFunc(func(context.Context, *trace.Topic) (RawTopicWriterStream, error) {
-			return nil, errConnTimeout
-		}),
-		recordWriterSessionErrors(&events),
-		func(cfg *WriterReconnectorConfig) {
-			cfg.RetrySettings.CheckError = func(args topic.PublicCheckErrorRetryArgs) topic.PublicCheckRetryResult {
-				policyErr = args.Error
-
-				return topic.PublicRetryDecisionStop
-			}
-		},
-	)
-	w.start()
-
-	require.ErrorIs(t, w.WaitInit(xtest.Context(t)), errConnTimeout)
-	require.Equal(t, errConnTimeout, policyErr)
-	require.Empty(t, events)
-}
-
-func TestWriterReportsInitEOFWhenConnectTimeoutFollowsSend(t *testing.T) {
-	var events []trace.TopicWriterSessionErrorInfo
-	w := newTestWriterStopped(recordWriterSessionErrors(&events))
-	w.reportReconnectDecision(t.Context(), false, xerrors.Transport(io.EOF), streamFailure{
-		connectTimedOut: true,
-	})
-
-	require.Len(t, events, 1)
-	require.ErrorIs(t, events[0].Error, io.EOF)
-}
-
-func TestWriterReportsRPCCancellationWhenConnectTimeoutFollows(t *testing.T) {
-	var events []trace.TopicWriterSessionErrorInfo
-	w := newTestWriterStopped(recordWriterSessionErrors(&events))
-	w.reportReconnectDecision(t.Context(), true, context.Canceled, streamFailure{
-		connectTimedOut: true,
-		observedError:   conn.RPCError{Err: context.Canceled, ContextCause: context.Canceled},
-	})
-
-	require.Len(t, events, 1)
-	require.True(t, events[0].Retry)
-	require.ErrorIs(t, events[0].Error, context.Canceled)
-}
-
-func TestWriterReportsServerFailureWhenInitSendTimesOut(t *testing.T) {
-	var events []trace.TopicWriterSessionErrorInfo
-	w := newTestWriterStopped(recordWriterSessionErrors(&events))
-	serverErr := status.Error(codes.PermissionDenied, "server denied StreamWrite")
-	sendErr := xerrors.Transport(status.Error(codes.Canceled, "local init send cancellation"))
-	w.reportReconnectDecision(t.Context(), false, sendErr, streamFailure{
-		connectTimedOut:  true,
-		initSendTimedOut: true,
-		observedError:    conn.RPCError{Err: serverErr},
-	})
-
-	require.Len(t, events, 1)
-	require.ErrorIs(t, events[0].Error, serverErr)
-}
-
-func TestWriterWithoutSessionErrorHookSkipsTimeoutClassification(t *testing.T) {
-	w := newTestWriterStopped()
-	ctx := xtest.Context(t)
-	err := errors.Join(context.Canceled, xerrors.Transport(status.Error(codes.Canceled, "init canceled")))
-	allocs := testing.AllocsPerRun(100, func() {
-		w.reportReconnectDecision(ctx, true, err, streamFailure{connectTimedOut: true, initSendTimedOut: true})
-	})
-	require.Zero(t, allocs, "timeout classification allocated without a subscriber")
 }

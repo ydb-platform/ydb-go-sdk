@@ -129,10 +129,6 @@ type (
 		OnWriterInitStream func(TopicWriterInitStreamStartInfo) func(TopicWriterInitStreamDoneInfo)
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnWriterClose func(TopicWriterCloseStartInfo) func(TopicWriterCloseDoneInfo)
-		// OnWriterSessionError reports session failures in single-writer mode, including transactional writers.
-		//
-		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
-		OnWriterSessionError func(TopicWriterSessionErrorInfo)
 
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnWriterBeforeCommitTransaction func(
@@ -158,11 +154,11 @@ type (
 		OnWriterReceiveGRPCMessage func(TopicWriterReceiveGRPCMessageInfo)
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnWriterReadUnknownGrpcMessage func(TopicOnWriterReadUnknownGrpcMessageInfo)
-		// OnWriterAcceptedMessages reports message admission in single-writer mode, including transactional writers.
+		// OnWriterAcceptedMessages reports queue admission for single writers using the topic proxy.
 		//
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnWriterAcceptedMessages func(TopicWriterAcceptedMessagesInfo)
-		// OnWriterWrittenMessages runs synchronously when a single writer matches acknowledgements,
+		// OnWriterWrittenMessages runs synchronously when a single writer using the proxy matches acknowledgements,
 		// including transactional acknowledgements. A waiting Write, Flush, or Close can return before the hook completes.
 		// To request shutdown, signal the writer's owner and return.
 		//
@@ -370,8 +366,8 @@ type (
 		Error  error
 	}
 
-	// TopicWriterInfo identifies a topic writer in single-writer mode. Events carrying this
-	// information exclude multiwriters and their internal sessions.
+	// TopicWriterInfo identifies a single writer using the topic proxy, including transactional writers.
+	// Direct writers and multiwriters do not emit these events.
 	//
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicWriterInfo struct {
@@ -394,15 +390,6 @@ type (
 	TopicWriterWrittenMessagesInfo struct {
 		Writer        TopicWriterInfo
 		MessagesCount int
-	}
-
-	// TopicWriterSessionErrorInfo reports a session failure and whether the writer retries or stops in single-writer mode.
-	//
-	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
-	TopicWriterSessionErrorInfo struct {
-		Writer TopicWriterInfo
-		Retry  bool
-		Error  error
 	}
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"path"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -155,16 +154,6 @@ type (
 )
 
 const buildInfoFirstPart = version.FullVersion
-
-// DatabaseFromContext returns the normalized database in the outgoing metadata.
-func DatabaseFromContext(ctx context.Context) string {
-	md, _ := metadata.FromOutgoingContext(ctx)
-	if values := md.Get(HeaderDatabase); len(values) != 0 && values[0] != "" {
-		return path.Clean("/" + values[0])
-	}
-
-	return ""
-}
 
 func (m *Meta) meta(ctx context.Context, buildInfoHeader string) (_ metadata.MD, err error) {
 	md, has := metadata.FromOutgoingContext(ctx)

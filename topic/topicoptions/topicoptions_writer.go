@@ -17,7 +17,7 @@ import (
 type WriterOption = topicwriterinternal.PublicWriterOption
 
 // WithWriterName sets the writer.name metric attribute in single-writer mode, including for transactional writers.
-// [WithWriteToManyPartitions] disables writer counters, so the name has no effect in multiwriter mode.
+// The name has no effect when direct writes or multiwriter mode are enabled.
 // An empty name defaults to "default". Use a small set of stable names because each name produces its own series.
 //
 // Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
@@ -182,6 +182,9 @@ func WithWriterPartitionID(partitionID int64) WriterOption {
 // existing writer reconnect loop. Terminal errors (BAD_REQUEST, SCHEME_ERROR,
 // missing partition) stop the writer.
 //
+// Enabling direct writes disables the writer counters for ordinary and transactional writers.
+// [WithWriterName] has no effect in this mode.
+//
 // Direct write requires either [WithWriterPartitionID] or a producer ID
 // (including the auto-generated one when [WithProducerID] was not set).
 //
@@ -326,8 +329,8 @@ func WithWriterLogContext(ctx context.Context) WriterOption {
 }
 
 // WithWriteToManyPartitions sets configuration for writing to multiple partitions.
-// Writers using this option omit message, byte, acknowledgement, and session error counters in both
-// ordinary and transactional mode. [WithWriterName] has no effect in this mode.
+// This option disables the writer counters for ordinary and transactional writers.
+// [WithWriterName] has no effect in this mode.
 //
 // Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
 func WithWriteToManyPartitions(opts ...MultiWriterOption) WriterOption {

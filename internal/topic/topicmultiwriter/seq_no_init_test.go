@@ -197,7 +197,6 @@ func TestMultiWriterStopsAfterFirstSessionSplitProbeFails(t *testing.T) {
 	err := w.Write(ctx, cancellationTestMessage())
 	require.ErrorIs(t, err, probeErr)
 	require.True(t, probe.closed.Load(), "the failed split probe must be closed before returning its error")
-	require.True(t, factory.probeMultiMode.Load(), "the split probe must use multiwriter mode to omit writer metrics")
 
 	writeCtx, cancelWrite := context.WithTimeout(ctx, time.Second)
 	defer cancelWrite()
@@ -403,7 +402,6 @@ func (w *overloadedSplitWriter) WaitInitInfo(context.Context) (topicwriterintern
 type splitWritersFactory struct {
 	parent            writer
 	probe             writer
-	probeMultiMode    atomic.Bool
 	child             *orderedSeqWriter
 	other             *orderedSeqWriter
 	skipSplitCallback bool
@@ -412,7 +410,6 @@ type splitWritersFactory struct {
 func (f *splitWritersFactory) Create(cfg topicwriterinternal.WriterReconnectorConfig) (writer, error) {
 	partitionID, direct := cfg.PartitionID()
 	if !direct {
-		f.probeMultiMode.Store(cfg.MultiMode)
 		if f.probe != nil {
 			return f.probe, nil
 		}

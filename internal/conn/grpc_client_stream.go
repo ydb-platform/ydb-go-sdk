@@ -23,28 +23,9 @@ type grpcClientStream struct {
 	wrapping   bool
 	traceID    string
 	sentMark   *modificationMark
-	observer   *RPCErrorObservation
-}
-
-func (s *grpcClientStream) open(
-	ctx context.Context, cc grpc.ClientConnInterface, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption,
-) error {
-	stream, err := cc.NewStream(ctx, desc, method, opts...)
-	if s.observer != nil {
-		stream = s.observer.selectStream(ctx, stream, err)
-	}
-	s.stream = stream
-
-	return err
 }
 
 func (s *grpcClientStream) Header() (metadata.MD, error) {
-	if s.observer != nil && !s.observer.trackWrappedIO {
-		if call := s.observer.selected.Load(); call != nil {
-			call.readStarted.Store(true)
-		}
-	}
-
 	return s.stream.Header()
 }
 
@@ -99,19 +80,11 @@ func (s *grpcClientStream) SendMsg(m any) (err error) {
 			stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*grpcClientStream).SendMsg"),
 		)
 	)
-	var sendFailure *rpcIOFailure
 	defer func() {
-		if sendFailure != nil {
-			s.observer.sendFailure.Store(sendFailure.withWrappedError(err))
-		}
 		onDone(err)
 	}()
 
-	if s.observer != nil {
-		sendFailure, err = s.observer.send(s.stream, m)
-	} else {
-		err = s.stream.SendMsg(m)
-	}
+	err = s.stream.SendMsg(m)
 	if err != nil {
 		if !s.wrapping {
 			return err
@@ -147,23 +120,15 @@ func (s *grpcClientStream) RecvMsg(m any) (err error) {
 			stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/conn.(*grpcClientStream).RecvMsg"),
 		)
 	)
-	var receiveFailure *rpcIOFailure
 	defer func() {
-		if receiveFailure != nil {
-			s.observer.receiveFailure.Store(receiveFailure.withWrappedError(err))
-		}
 		onDone(err)
 	}()
 
-	if s.observer != nil {
-		receiveFailure, err = s.observer.receive(s.stream, m)
-	} else {
-		err = s.stream.RecvMsg(m)
-	}
-	if err != nil {
+	if err := s.stream.RecvMsg(m); err != nil {
 		defer func() {
 			meta.CallTrailerCallback(s.requestCtx, s.stream.Trailer())
 		}()
+
 		if xerrors.Is(err, io.EOF) {
 			return io.EOF
 		}

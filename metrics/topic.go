@@ -140,16 +140,14 @@ func topic(config Config, rootDescriptors RegistryWithDescriptors) *topicCounter
 	vectors.sending = writer.counter("sending", "messages", "{message}", writerLabels...)
 	vectors.sendingBytes = writer.counter("sending", "bytes", "By", writerLabels...)
 	vectors.written = writer.counter("written", "messages", "{message}", writerLabels...)
-	vectors.writerSessionErrors = writer.counter("session", "errors", "{error}",
-		append(writerLabels, "retry_decision", "status_code", writer.errorTypeLabel)...)
 
 	return &vectors
 }
 
 type topicCounterVectors struct {
-	reader, writer                                      topicMetricScope
-	received, delivered, bytes, sessionErrors           CounterVec
-	sending, sendingBytes, written, writerSessionErrors CounterVec
+	reader, writer                            topicMetricScope
+	received, delivered, bytes, sessionErrors CounterVec
+	sending, sendingBytes, written            CounterVec
 }
 
 func (v *topicCounterVectors) bind(driver topicDriver) (t trace.Topic) {
@@ -194,23 +192,18 @@ func (v *topicCounterVectors) bind(driver topicDriver) (t trace.Topic) {
 			if !info.Reader.Listener || info.Error == nil || v.reader.config.Details()&trace.TopicListenerStreamEvents == 0 {
 				return
 			}
-			labels := v.labels(driver, info.Reader)
-			v.sessionErrors.With(v.reader.sessionErrorLabels(labels, info.Retry, info.Error)).Inc()
+			values := v.labels(driver, info.Reader)
+			values["retry_decision"] = "stop"
+			if info.Retry {
+				values["retry_decision"] = "retry"
+			}
+			values["status_code"], values[v.reader.errorTypeLabel] = topicErrorLabels(info.Error)
+			v.sessionErrors.With(values).Inc()
 		}
 	}
 	v.bindWriter(driver, &t)
 
 	return t
-}
-
-func (s *topicMetricScope) sessionErrorLabels(values map[string]string, retry bool, err error) map[string]string {
-	values["retry_decision"] = "stop"
-	if retry {
-		values["retry_decision"] = "retry"
-	}
-	values["status_code"], values[s.errorTypeLabel] = topicErrorLabels(err)
-
-	return values
 }
 
 func (v *topicCounterVectors) labels(driver topicDriver, info trace.TopicReaderInfo) map[string]string {

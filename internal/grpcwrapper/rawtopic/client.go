@@ -7,7 +7,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/ydb-platform/ydb-go-genproto/Ydb_Topic_V1"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Topic"
-	"google.golang.org/grpc"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicreader"
@@ -48,10 +47,8 @@ func (c *Client) CreateTopic(
 	return res, err
 }
 
-func (c *Client) DescribeTopic(ctx context.Context, req DescribeTopicRequest, opts ...grpc.CallOption) (
-	res DescribeTopicResult, err error,
-) {
-	resp, err := c.service.DescribeTopic(ctx, req.ToProto(), opts...)
+func (c *Client) DescribeTopic(ctx context.Context, req DescribeTopicRequest) (res DescribeTopicResult, err error) {
+	resp, err := c.service.DescribeTopic(ctx, req.ToProto())
 	if err != nil {
 		return DescribeTopicResult{}, xerrors.WithStackTrace(
 			xerrors.Wrap(
@@ -143,9 +140,8 @@ func (c *Client) StreamRead(
 func (c *Client) StreamWrite(
 	ctxStreamLifeTime context.Context,
 	tracer *trace.Topic,
-	opts ...grpc.CallOption,
 ) (*rawtopicwriter.StreamWriter, error) {
-	protoResp, err := c.service.StreamWrite(ctxStreamLifeTime, opts...)
+	protoResp, err := c.service.StreamWrite(ctxStreamLifeTime)
 	if err != nil {
 		return nil, xerrors.WithStackTrace(
 			xerrors.Wrap(

@@ -25,23 +25,16 @@ The OpenTelemetry adapter v0.11.1 implements only `Inc()` and exports session er
 
 # Topic writer metrics
 
-`StartWriter` and `StartTransactionalWriter` report four cumulative counters in single-writer mode. `topicoptions.WithWriteToManyPartitions` disables these counters in both ordinary and transactional mode.
+`StartWriter` and `StartTransactionalWriter` report three cumulative counters for single writers using the topic proxy. Enabling direct writes with `topicoptions.WithWriterDirectWrite(true)` or multiwriter mode with `topicoptions.WithWriteToManyPartitions` disables all three counters, including for transactional writers.
 
-Each series carries the configured `endpoint`, normalized `database` and `topic` paths, and `writer.name`. A relative topic path resolves against the database. Use `topicoptions.WithWriterName` to set the name in single-writer mode. An empty or omitted name becomes `default`. Writers with identical labels contribute to the same series.
+- `ydb.topic.writer.sending.messages` (`{message}`) counts messages accepted into the writer queue.
+- `ydb.topic.writer.sending.bytes` (`By`) counts the uncompressed payload bytes of those messages, excluding metadata and protocol overhead.
+- `ydb.topic.writer.written.messages` (`{message}`) counts queued messages matched to server acknowledgements, including skipped and transactional acknowledgements.
 
-| Counter | Unit | Additional labels | What it counts |
-| --- | --- | --- | --- |
-| `ydb.topic.writer.sending.messages` | `{message}` | | Messages the writer accepted into its queue |
-| `ydb.topic.writer.sending.bytes` | `By` | | Uncompressed payload bytes of accepted messages, excluding metadata and protocol overhead |
-| `ydb.topic.writer.written.messages` | `{message}` | | Accepted messages acknowledged by the server, including skipped and transactional acknowledgements |
-| `ydb.topic.writer.session.errors` | `{error}` | `retry_decision`, `status_code`, `error.type` | Session failures for which the SDK decides to retry or stop |
+Queue admission counts once even if the SDK resends a message after reconnecting or the caller times out waiting for an acknowledgement. Rejected messages do not count. A transactional acknowledgement counts before commit. Rolling the transaction back leaves the counter unchanged.
 
-Each message counts once when the writer accepts it, even if it is resent after a reconnect or the write times out waiting for an acknowledgement. Rejected writes are not counted. A transactional acknowledgement counts when the server accepts the message in the transaction, before the transaction commits.
+Each series carries the configured `endpoint`, normalized `database` and `topic` paths, and `writer.name`. A relative topic path resolves against the database. Use `topicoptions.WithWriterName` to set a stable name. An empty or omitted name becomes `default`. Writers with identical labels contribute to the same series.
 
-Session errors use the labels and classification described above for listeners. The writer counts a retry when the backoff completes and the next connection attempt starts. If shutdown cancels the backoff, the writer skips that retry event. Session failures while draining the queue follow the same retry policy. Once the driver starts closing, the writer stops reporting session errors. A failure the writer produces locally, such as a request it cannot build, counts with the decision it causes.
+`trace.TopicWriterStreamEvents` enables all three counters. `metrics.WithTraces` checks the current detail mask for each event, including for active writers. The SDK looks for `metrics.RegistryWithDescriptors` on the scoped writer registry first, then on the registry passed to `metrics.WithTraces`. Legacy registries receive `writer_name`. The binding cache has the same limit as for readers. Counters must implement `Add(int64)` or `Add(float64)`.
 
-Interceptors that use a separate gRPC channel or replace RPC results can limit what the SDK observes. An established unary call or a stream that has yet to read its headers or a response can return a canonical gRPC deadline without exposing the context that timed out. An interceptor can also copy a status shared by several delegated calls, hiding which call returned it. The counter then uses the returned transport status. If the initial send returns `EOF` before gRPC exposes a final status or several delegated streams return indistinguishable `EOF` errors, the counter can record the transport code `Unknown`.
-
-Writer trace hooks run synchronously in the writer's queueing and session processing paths. An acknowledgement can release a waiting `Write`, `Flush`, or `Close` before the corresponding `written.messages` update. To request shutdown from `OnWriterWrittenMessages`, signal the goroutine that owns the writer and return.
-
-`metrics.WithTraces` checks the current topic writer detail mask for each writer event. Updating the mask takes effect for active writers. `trace.TopicWriterStreamEvents` enables the sending and written counters, and `trace.TopicWriterStreamLifeCycleEvents` enables session errors. Writers use the scoped topic writer registry for descriptors when available, then fall back to the registry passed to `metrics.WithTraces`. Writers use the same binding cache limit and `Add`/`Inc` contract as readers. Legacy registries receive `writer_name` and `error_type`. Custom registry methods must return promptly without panicking or calling driver or writer lifecycle methods such as `Close`.
+Writer trace hooks run synchronously. An acknowledgement can release a waiting `Write`, `Flush`, or `Close` before the corresponding `written.messages` update. Custom registry methods must return promptly without panicking or calling driver or writer lifecycle methods. To request shutdown from a hook, signal the goroutine that owns the writer and return.

@@ -179,11 +179,7 @@ func invoke(
 
 	ctx, sentMark := markContext(ctx)
 
-	observation := claimRPCObservation(ctx, opts, method, cc, reply)
 	err = cc.Invoke(ctx, method, req, reply, opts...)
-	if observation != nil {
-		observation.selectCompletion(ctx, nil, reply, err)
-	}
 	if err != nil {
 		if ctxErr := rpcContextError(ctx, err); ctxErr != nil {
 			return opID, issues, xerrors.WithStackTrace(ctxErr)
@@ -308,6 +304,7 @@ func (c *Conn) NewStream(
 	}
 
 	ctx, sentMark := markContext(ctx)
+
 	s := &grpcClientStream{
 		parentConn: c,
 		requestCtx: ctx,
@@ -322,8 +319,7 @@ func (c *Conn) NewStream(
 		return nil, err
 	}
 
-	s.observer = claimRPCObservation(ctx, opts, method, cc, nil)
-	err = s.open(ctx, cc, desc, method, opts...)
+	s.stream, err = cc.NewStream(ctx, desc, method, opts...)
 	if err != nil {
 		if !useWrapping {
 			return nil, err
