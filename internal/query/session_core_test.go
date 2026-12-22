@@ -152,6 +152,16 @@ func TestCreateSessionDeletesSessionOnCanceledAttach(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
+	type traceKey struct{}
+	cfg := config.New(config.WithTrace(&trace.Query{
+		OnSessionCreate: func(info trace.QuerySessionCreateStartInfo) func(trace.QuerySessionCreateDoneInfo) {
+			parent := *info.Context
+			*info.Context = context.WithValue(parent, traceKey{}, true)
+
+			return func(trace.QuerySessionCreateDoneInfo) { *info.Context = parent }
+		},
+	}))
+
 	cc := newSessionConn(gomock.NewController(t))
 	cc.EXPECT().NewStream(gomock.Any(), gomock.Any(),
 		Ydb_Query_V1.QueryService_AttachSession_FullMethodName, gomock.Any()).DoAndReturn(
@@ -167,6 +177,9 @@ func TestCreateSessionDeletesSessionOnCanceledAttach(t *testing.T) {
 	cc.EXPECT().Invoke(gomock.Any(), Ydb_Query_V1.QueryService_DeleteSession_FullMethodName,
 		&Ydb_Query.DeleteSessionRequest{SessionId: "123"}, gomock.Any(), gomock.Any()).DoAndReturn(
 		func(ctx context.Context, _ string, _, _ any, _ ...grpc.CallOption) error {
+			if ctx.Value(traceKey{}) == nil {
+				t.Error("DeleteSession lost the session creation trace context")
+			}
 			if _, ok := ctx.Deadline(); !ok {
 				err := errors.New("DeleteSession has no deadline")
 				deleted <- err
@@ -183,7 +196,7 @@ func TestCreateSessionDeletesSessionOnCanceledAttach(t *testing.T) {
 		},
 	)
 
-	_, err := CreateSession(ctx, cc, config.New())
+	_, err := CreateSession(ctx, cc, cfg)
 	close(returned)
 	require.ErrorIs(t, err, context.Canceled)
 	select {
@@ -195,6 +208,7 @@ func TestCreateSessionDeletesSessionOnCanceledAttach(t *testing.T) {
 }
 
 func TestCreateSessionAttachWaitContext(t *testing.T) {
+	serverDeadline := grpcStatus.Error(grpcCodes.DeadlineExceeded, "attach timeout")
 	for _, tt := range []struct {
 		name     string
 		response func(attachCtx context.Context) error
@@ -218,6 +232,15 @@ func TestCreateSessionAttachWaitContext(t *testing.T) {
 			},
 			check: func(err error) bool {
 				return xerrors.IsTransportError(err, grpcCodes.PermissionDenied) && !xerrors.IsContextError(err)
+			},
+		},
+		{
+			name: "server deadline is preserved",
+			response: func(context.Context) error {
+				return xerrors.Join(context.Canceled, xerrors.Transport(serverDeadline))
+			},
+			check: func(err error) bool {
+				return errors.Is(err, serverDeadline) && !xerrors.IsContextError(err)
 			},
 		},
 		{

@@ -14,6 +14,7 @@ import (
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Query"
 	"google.golang.org/grpc"
+	grpcCodes "google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer"
@@ -223,7 +224,8 @@ func Open(
 
 	if err = core.attach(ctx, waitCtx); err != nil {
 		if waitCtx.Err() != nil {
-			go func() { _ = core.deleteSession(xcontext.ValueOnly(ctx)) }()
+			deleteCtx := xcontext.ValueOnly(ctx)
+			go func() { _ = core.deleteSession(deleteCtx) }()
 		} else {
 			_ = core.deleteSession(ctx)
 		}
@@ -254,7 +256,7 @@ func (core *sessionCore) attach(ctx, waitCtx context.Context) (finalErr error) {
 	attachStream, err := core.startAttach(attachCtx)
 	if stop != nil && !stop() && (err == nil || xerrors.IsContextError(err)) {
 		err = xerrors.TransportError(err)
-		if err == nil || xerrors.IsTimeoutError(err) {
+		if err == nil || xerrors.IsTransportError(err, grpcCodes.Canceled) {
 			err = waitCtx.Err()
 		}
 	}
