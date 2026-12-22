@@ -143,7 +143,13 @@ func (tx *Tx) PrepareContext(ctx context.Context, sql string) (_ driver.Stmt, fi
 	defer func() {
 		onDone(finalErr)
 	}()
-	if !tx.conn.cc.IsValid() {
+	stmt := &Stmt{
+		conn:      tx.conn,
+		processor: tx.tx,
+		ctx:       ctx,
+		sql:       sql,
+	}
+	if !stmt.isValid() {
 		return nil, badconn.Map(xerrors.WithStackTrace(xerrors.Retryable(errNotReadyConn,
 			xerrors.Invalid(tx),
 			xerrors.Invalid(tx.conn),
@@ -151,10 +157,5 @@ func (tx *Tx) PrepareContext(ctx context.Context, sql string) (_ driver.Stmt, fi
 		)))
 	}
 
-	return &Stmt{
-		conn:      tx.conn,
-		processor: tx.tx,
-		ctx:       ctx,
-		sql:       sql,
-	}, nil
+	return stmt, nil
 }

@@ -8,7 +8,6 @@ import (
 	"strconv"
 
 	"github.com/jonboulle/clockwork"
-	"github.com/ydb-platform/ydb-go-genproto/Ydb_Query_V1"
 	"google.golang.org/grpc"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/bind"
@@ -125,11 +124,7 @@ func (c *Connector) Connect(ctx context.Context) (_ driver.Conn, finalErr error)
 
 	switch c.processor {
 	case QUERY:
-		client := Ydb_Query_V1.NewQueryServiceClient(c.balancer)
-		if c.queryConfig.ProtoWireDecoding() {
-			client = internalQuery.WireQueryClient(client)
-		}
-		s, err := internalQuery.CreateSession(ctx, client, c.balancer, c.queryConfig)
+		s, err := internalQuery.CreateSession(ctx, c.balancer, c.queryConfig)
 		defer func() {
 			onDone(s, finalErr)
 		}()

@@ -12,9 +12,11 @@ import (
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Query"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/meta"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/config"
 )
 
@@ -54,6 +56,34 @@ func TestQueryServiceRequestsGoToSessionNode(t *testing.T) {
 	}
 }
 
+func TestQueryServiceSessionCloseDuringTransaction(t *testing.T) {
+	for _, method := range []string{
+		Ydb_Query_V1.QueryService_BeginTransaction_FullMethodName,
+		Ydb_Query_V1.QueryService_RollbackTransaction_FullMethodName,
+	} {
+		t.Run(method, func(t *testing.T) {
+			cc := &nodeRecordingConn{nodeID: 42, nodes: make(map[string]uint32), closeHint: method}
+			connector, err := Open(namedDriver{}, cc, config.New(), WithQueryService(true))
+			require.NoError(t, err)
+			db := sql.OpenDB(connector)
+			defer func() { require.NoError(t, db.Close()) }()
+
+			tx, err := db.BeginTx(t.Context(), nil)
+			require.NoError(t, err)
+			stmt, err := tx.PrepareContext(t.Context(), "SELECT 1 WHERE FALSE")
+			require.NoError(t, err)
+			defer func() { require.NoError(t, stmt.Close()) }()
+
+			_, err = stmt.ExecContext(t.Context())
+			require.NoError(t, err)
+			require.ErrorIs(t, stmt.QueryRowContext(t.Context()).Scan(), sql.ErrNoRows)
+			require.NoError(t, tx.Rollback())
+			require.Zero(t, db.Stats().OpenConnections)
+			require.Contains(t, cc.nodes, Ydb_Query_V1.QueryService_DeleteSession_FullMethodName)
+		})
+	}
+}
+
 type namedDriver struct {
 	ydbDriver
 }
@@ -61,7 +91,8 @@ type namedDriver struct {
 func (namedDriver) Name() string { return "/local" }
 
 type nodeRecordingConn struct {
-	nodeID int64
+	nodeID    int64
+	closeHint string
 
 	mu           sync.Mutex
 	nodes        map[string]uint32
@@ -88,8 +119,13 @@ func (c *nodeRecordingConn) Invoke(ctx context.Context, method string, _, reply 
 		reply.TxMeta = &Ydb_Query.TransactionMeta{Id: "tx"}
 	case *Ydb_Query.CommitTransactionResponse:
 		reply.Status = Ydb.StatusIds_SUCCESS
+	case *Ydb_Query.RollbackTransactionResponse:
+		reply.Status = Ydb.StatusIds_SUCCESS
 	case *Ydb_Query.DeleteSessionResponse:
 		reply.Status = Ydb.StatusIds_SUCCESS
+	}
+	if method == c.closeHint {
+		meta.CallTrailerCallback(ctx, metadata.Pairs(meta.HeaderServerHints, meta.HintSessionClose))
 	}
 
 	return nil

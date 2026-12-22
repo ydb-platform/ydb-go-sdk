@@ -28,6 +28,14 @@ var (
 	_ driver.StmtExecContext  = &Stmt{}
 )
 
+func (stmt *Stmt) isValid() bool {
+	if v, ok := stmt.processor.(driver.Validator); ok {
+		return v.IsValid()
+	}
+
+	return stmt.conn.IsValid()
+}
+
 func (stmt *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (_ driver.Rows, finalErr error) {
 	onDone := gtrace.DatabaseSQLOnStmtQuery(stmt.conn.connector.Trace(), &ctx,
 		stack.FunctionID("database/sql.(*Stmt).QueryContext" /*stack.Package("database/sql")*/),
@@ -37,7 +45,7 @@ func (stmt *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (_
 		onDone(finalErr)
 	}()
 
-	if !stmt.conn.cc.IsValid() {
+	if !stmt.isValid() {
 		return nil, xerrors.WithStackTrace(xerrors.Retryable(errNotReadyConn,
 			xerrors.Invalid(stmt),
 			xerrors.Invalid(stmt.conn),
@@ -67,7 +75,7 @@ func (stmt *Stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (_ 
 		onDone(finalErr)
 	}()
 
-	if !stmt.conn.cc.IsValid() {
+	if !stmt.isValid() {
 		return nil, xerrors.WithStackTrace(xerrors.Retryable(errNotReadyConn,
 			xerrors.Invalid(stmt),
 			xerrors.Invalid(stmt.conn),

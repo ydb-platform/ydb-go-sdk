@@ -5,6 +5,7 @@ import (
 	"database/sql/driver"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/params"
+	internalQuery "github.com/ydb-platform/ydb-go-sdk/v3/internal/query"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/options"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/stats"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/tx"
@@ -21,6 +22,12 @@ type transaction struct {
 
 func (t *transaction) ID() string {
 	return t.tx.ID()
+}
+
+func (t *transaction) IsValid() bool {
+	status := t.conn.session.Status()
+
+	return status == internalQuery.StatusIdle.String() || status == internalQuery.StatusClosing.String()
 }
 
 func (t *transaction) Exec(ctx context.Context, sql string, params *params.Params) (driver.Result, error) {
@@ -121,10 +128,7 @@ func (t *transaction) Rollback(ctx context.Context) (finalErr error) {
 		return xerrors.WithStackTrace(err)
 	}
 
-	// Validate connection after rollback RPC - to avoid storing invalid connections in the
-	// database/SQL pool after this call. The symmetric commit method does not have this
-	// logic, as it needs to inform the upper code about successful commit.
-	if !t.conn.IsValid() {
+	if !t.IsValid() {
 		return badconn.New("session is not valid for reuse after rollback")
 	}
 
