@@ -73,3 +73,10 @@ func TestWithDefaultQueryMode(t *testing.T) {
 		})
 	}
 }
+
+func TestWithDisableUnsafeExecRetry(t *testing.T) {
+	var want, got xsql.Connector
+	require.NoError(t, xsql.WithDisableUnsafeExecRetry().Apply(&want))
+	require.NoError(t, WithDisableUnsafeExecRetry().Apply(&got))
+	require.Equal(t, &want, &got)
+}
