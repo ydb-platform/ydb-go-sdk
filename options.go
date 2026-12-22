@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -17,6 +18,7 @@ import (
 	coordinationConfig "github.com/ydb-platform/ydb-go-sdk/v3/internal/coordination/config"
 	discoveryConfig "github.com/ydb-platform/ydb-go-sdk/v3/internal/discovery/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/dsn"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/arrow"
 	queryConfig "github.com/ydb-platform/ydb-go-sdk/v3/internal/query/config"
 	ratelimiterConfig "github.com/ydb-platform/ydb-go-sdk/v3/internal/ratelimiter/config"
 	schemeConfig "github.com/ydb-platform/ydb-go-sdk/v3/internal/scheme/config"
@@ -73,7 +75,9 @@ func WithStaticCredentialsPassword(password string) Option {
 	}
 }
 
-// WithNodeAddressMutator applies mutator for node addresses from discovery.ListEndpoints response
+// WithNodeAddressMutator applies mutator to each host returned by discovery.ListEndpoints.
+// The SDK appends the advertised port, so the mutator must return a host name or IP address.
+// It cannot supply a gRPC resolver URI.
 //
 // Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
 func WithNodeAddressMutator(mutator func(address string) string) Option {
@@ -208,13 +212,17 @@ func WithConnectionString(connectionString string) Option {
 			)
 		}
 		d.options = append(d.options, info.Options...)
-		d.userInfo = info.UserInfo
+		if info.UserInfo != nil {
+			d.userInfo = info.UserInfo
+		}
 
 		return nil
 	}
 }
 
-// WithConnectionTTL configures the idle interval after which gRPC connections are parked.
+// WithConnectionTTL sets the idle timeout for pooled gRPC channels.
+// Active RPCs, including streams between messages, keep the channel active.
+// A non-positive value leaves the gRPC setting unchanged (30 minutes by default).
 func WithConnectionTTL(ttl time.Duration) Option {
 	return func(_ context.Context, d *Driver) error {
 		d.options = append(d.options, config.WithConnectionTTL(ttl))
@@ -406,9 +414,11 @@ func MergeOptions(opts ...Option) Option {
 	}
 }
 
-// WithDiscoveryInterval sets interval between cluster discovery calls.
+// WithDiscoveryInterval sets the discovery interval when the server returns no snapshot hash.
+// With a hash, the driver long polls continuously and uses this interval to slow down
+// repeated fast responses or failed polls.
 // A negative interval is supported only with balancers.SingleConn; other policies
-// require periodic discovery and make driver initialization return an error.
+// require background discovery and make driver initialization return an error.
 func WithDiscoveryInterval(discoveryInterval time.Duration) Option {
 	return func(ctx context.Context, d *Driver) error {
 		d.discoveryOptions = append(d.discoveryOptions, discoveryConfig.WithInterval(discoveryInterval))
@@ -532,6 +542,77 @@ func WithTableConfigOption(option tableConfig.Option) Option {
 
 		return nil
 	}
+}
+
+// WithQueryProtoWireDecoding enables direct decoding of Query Service
+// FORMAT_VALUE rows from protobuf wire data without an intermediate protobuf
+// value tree, reducing allocations. It applies to queries on [query.Client],
+// [query.Session] and [query.TxActor], including queries inside Do and DoTx,
+// and database/sql connectors using [WithQueryService] with true.
+// The default is false: rows are decoded with the standard protobuf codec.
+// Arrow results and Table Service connectors keep their existing decoding paths.
+// Custom codecs and content subtypes configured through [config.WithGrpcOptions]
+// or [query.WithCallOptions] take precedence and retain ordinary protobuf rows.
+//
+// With wire decoding enabled, gRPC stream interceptors and statistics handlers
+// see empty protobuf rows when a receive uses the SDK's destination. A receive
+// into an interceptor's own buffer materializes the rows in that buffer.
+// Use [query.Row] scanning methods and [query.Row.Values] to access result
+// data, and count rows while iterating the result. Disable wire decoding if
+// callbacks need materialized protobuf rows for every response.
+//
+// Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
+func WithQueryProtoWireDecoding(enabled bool) Option {
+	return WithQueryConfigOption(queryConfig.WithProtoWireDecoding(enabled))
+}
+
+// WithQueryDefaultResultFormatArrow selects Arrow as the default Query Service
+// result format while preserving the ordinary row and scan APIs. It applies to
+// Query, QueryRow and QueryResultSet on query.Client, query.Session and query.TxActor,
+// including queries inside Do and DoTx. Exec also requests Arrow, but discards
+// results without invoking the reader. It does not affect ExecuteScript or
+// FetchScriptResults. The server must support and enable Arrow results.
+//
+// database/sql connectors using Query Service inherit this default from the driver.
+// The decoder must support the result types of every query through those connectors.
+// Connectors using Table Service are unaffected.
+//
+// Pass ipc.NewReader and optional IPC reader options from the application's
+// Apache Arrow Go version; the SDK module has no Apache Arrow Go dependency.
+// Reader, record, array and option types are inferred from the factory.
+// The factory and its options must support concurrent calls. See query.WithResultFormatArrow
+// for supported types and result ownership and lifetime requirements.
+//
+// Compatible Arrow Go modules are github.com/apache/arrow/go/v6 through v17
+// and github.com/apache/arrow-go/v18, using each module's arrow/ipc package.
+// Apache Arrow releases 0.14.0 through 5.0.0 use the legacy IPC package
+// github.com/apache/arrow/go/arrow/ipc and are also compile-compatible.
+// The legacy module was also tested at v0.0.0-20211112161151-bc219186db40.
+// Earlier Apache Arrow releases do not provide ipc.NewReader.
+// Reading Variant columns requires v9 or newer; earlier IPC readers do not support unions.
+// With v6-v13 or the legacy module, google.golang.org/genproto may need an upgrade
+// to avoid ambiguous imports with the SDK's googleapis/rpc dependency.
+//
+// Per-call query.WithResultFormatArrow overrides the reader factory and its options, while
+// query.WithYdbValue selects YDB values for one query. Subsequent queries without
+// an override use the driver default again. A typed nil reader factory selects
+// the default YDB value format; an untyped nil cannot supply generic type arguments.
+//
+// For example (error handling and result consumption omitted):
+//
+//	db, err := ydb.Open(ctx, dsn,
+//		ydb.WithQueryDefaultResultFormatArrow(ipc.NewReader),
+//	)
+//	result, err := db.Query().Query(ctx, sql)
+//	valueResult, err := db.Query().Query(ctx, sql, query.WithYdbValue())
+//
+// Close each result after consuming it, and close the driver when it is no longer needed.
+//
+// Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
+func WithQueryDefaultResultFormatArrow[A arrow.Array, B arrow.Record[A], R arrow.IPCReader[B], O any](
+	newReader func(io.Reader, ...O) (R, error), opts ...O,
+) Option {
+	return WithQueryConfigOption(queryConfig.WithDefaultResultFormatArrow(arrow.NewDecoder(newReader, opts...)))
 }
 
 // WithQueryConfigOption collects additional configuration options for query.Client.
@@ -808,7 +889,7 @@ func WithTraceDatabaseSQL(t trace.DatabaseSQL) Option { //nolint:gocritic
 
 func withOnClose(onClose func(c *Driver)) Option {
 	return func(ctx context.Context, d *Driver) error {
-		d.onClose = append(d.onClose, onClose)
+		d.onClose = []func(c *Driver){onClose}
 
 		return nil
 	}
@@ -816,6 +897,10 @@ func withOnClose(onClose func(c *Driver)) Option {
 
 func withConnPool(pool *conn.Pool) Option {
 	return func(ctx context.Context, d *Driver) error {
+		if d.pool == pool {
+			return nil
+		}
+
 		d.pool = pool
 
 		return pool.AddRef(ctx)

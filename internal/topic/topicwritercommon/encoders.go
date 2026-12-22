@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
@@ -25,42 +26,83 @@ type PublicResetableWriter interface {
 	Reset(wr io.Writer)
 }
 
-type encoderPool struct {
-	pool sync.Pool
+// Encoder reuses compression writers for one codec configuration.
+// It can be shared by topic writers using the same encoder option.
+type Encoder struct {
+	create PublicCreateEncoderFunc
+	pool   sync.Pool
 }
 
-func (p *encoderPool) Get() PublicResetableWriter {
-	enc, _ := p.pool.Get().(PublicResetableWriter)
-
-	return enc
+func NewEncoder(create PublicCreateEncoderFunc) *Encoder {
+	return &Encoder{create: create}
 }
 
-func (p *encoderPool) Put(wr PublicResetableWriter) {
-	p.pool.Put(wr)
+func (e *Encoder) EncodeBytes(target io.Writer, data []byte) (int, error) {
+	return e.encode(target, func(enc io.Writer) (int, error) {
+		return enc.Write(data)
+	})
 }
 
-func newEncoderPool() *encoderPool {
-	return &encoderPool{
-		pool: sync.Pool{},
+// EncodeFrom compresses the data of source without copying it into an intermediate buffer.
+// The source must write all its data in a single Write, as bytes.Reader and bytes.Buffer do,
+// so the encoder gets the same writes as with EncodeBytes.
+func (e *Encoder) EncodeFrom(target io.Writer, source io.WriterTo) (int, error) {
+	return e.encode(target, func(enc io.Writer) (int, error) {
+		n, err := source.WriteTo(enc)
+		if err == nil && n == 0 {
+			// keep the Write before Close that EncodeBytes does for empty data
+			_, err = enc.Write(nil)
+		}
+
+		return int(n), err
+	})
+}
+
+func (e *Encoder) encode(target io.Writer, write func(enc io.Writer) (int, error)) (int, error) {
+	enc, err := e.newWriter(target)
+	if err != nil {
+		return 0, err
 	}
+	n, err := write(enc)
+	if err != nil {
+		_ = enc.Close()
+
+		return 0, err
+	}
+	if err = enc.Close(); err != nil {
+		return 0, err
+	}
+	if reusable, ok := enc.(PublicResetableWriter); ok {
+		e.pool.Put(reusable)
+	}
+
+	return n, nil
+}
+
+func (e *Encoder) newWriter(target io.Writer) (io.WriteCloser, error) {
+	if enc, ok := e.pool.Get().(PublicResetableWriter); ok {
+		enc.Reset(target)
+
+		return enc, nil
+	}
+
+	return e.create(target)
 }
 
 type MultiEncoder struct {
-	m map[rawtopiccommon.Codec]PublicCreateEncoderFunc
+	m map[rawtopiccommon.Codec]*Encoder
 
 	bp xsync.Pool[bytes.Buffer]
-	ep map[rawtopiccommon.Codec]*encoderPool
 }
 
 func NewMultiEncoder() *MultiEncoder {
 	me := &MultiEncoder{
-		m: make(map[rawtopiccommon.Codec]PublicCreateEncoderFunc),
+		m: make(map[rawtopiccommon.Codec]*Encoder),
 		bp: xsync.Pool[bytes.Buffer]{
 			New: func() *bytes.Buffer {
 				return &bytes.Buffer{}
 			},
 		},
-		ep: make(map[rawtopiccommon.Codec]*encoderPool),
 	}
 
 	me.AddEncoder(rawtopiccommon.CodecRaw, func(writer io.Writer) (io.WriteCloser, error) {
@@ -74,16 +116,56 @@ func NewMultiEncoder() *MultiEncoder {
 }
 
 func (e *MultiEncoder) AddEncoder(codec rawtopiccommon.Codec, creator PublicCreateEncoderFunc) {
-	e.m[codec] = creator
-	e.ep[codec] = newEncoderPool()
+	e.AddSharedEncoder(codec, NewEncoder(creator))
+}
+
+func (e *MultiEncoder) AddSharedEncoder(codec rawtopiccommon.Codec, encoder *Encoder) {
+	e.m[codec] = encoder
 }
 
 func (e *MultiEncoder) Encode(codec rawtopiccommon.Codec, target io.Writer, source io.Reader) (int, error) {
+	switch src := source.(type) {
+	case *strings.Reader:
+		// strings.Reader.WriteTo would convert the whole string to a new []byte
+		// for writers without WriteString, so copy it into a pooled buffer instead.
+		return e.encodeBuffered(codec, target, func(buf *bytes.Buffer) error {
+			buf.Grow(src.Len())
+			_, err := src.WriteTo(buf)
+
+			return err
+		})
+	case *bytes.Reader:
+		return e.encodeFrom(codec, target, src)
+	case *bytes.Buffer:
+		return e.encodeFrom(codec, target, src)
+	default:
+		return e.encodeBuffered(codec, target, func(buf *bytes.Buffer) error {
+			_, err := buf.ReadFrom(src)
+
+			return err
+		})
+	}
+}
+
+func (e *MultiEncoder) encodeFrom(codec rawtopiccommon.Codec, target io.Writer, source io.WriterTo) (int, error) {
+	encoder, ok := e.m[codec]
+	if !ok {
+		return 0, errUnexpectedEncodeCodec(codec)
+	}
+
+	return encoder.EncodeFrom(target, source)
+}
+
+func (e *MultiEncoder) encodeBuffered(
+	codec rawtopiccommon.Codec,
+	target io.Writer,
+	fill func(buf *bytes.Buffer) error,
+) (int, error) {
 	buf := e.bp.GetOrNew()
 	defer e.bp.Put(buf)
 
 	buf.Reset()
-	if _, err := buf.ReadFrom(source); err != nil {
+	if err := fill(buf); err != nil {
 		return 0, err
 	}
 
@@ -91,41 +173,18 @@ func (e *MultiEncoder) Encode(codec rawtopiccommon.Codec, target io.Writer, sour
 }
 
 func (e *MultiEncoder) EncodeBytes(codec rawtopiccommon.Codec, target io.Writer, data []byte) (int, error) {
-	enc, err := e.createEncodeWriter(codec, target)
-	if err != nil {
-		return 0, err
+	if encoder, ok := e.m[codec]; ok {
+		return encoder.EncodeBytes(target, data)
 	}
 
-	n, err := enc.Write(data)
-	if err == nil {
-		err = enc.Close()
-	}
-	if err != nil {
-		return 0, err
-	}
-
-	if resetableEnc, ok := enc.(PublicResetableWriter); ok {
-		e.ep[codec].Put(resetableEnc)
-	}
-
-	return n, nil
+	return 0, errUnexpectedEncodeCodec(codec)
 }
 
-func (e *MultiEncoder) createEncodeWriter(codec rawtopiccommon.Codec, target io.Writer) (io.WriteCloser, error) {
-	if ePool, ok := e.ep[codec]; ok {
-		wr := ePool.Get()
-		if wr != nil {
-			wr.Reset(target)
-
-			return wr, nil
-		}
-	}
-
-	if encoderCreator, ok := e.m[codec]; ok {
-		return encoderCreator(target)
-	}
-
-	return nil, xerrors.WithStackTrace(xerrors.Wrap(fmt.Errorf("ydb: unexpected codec '%v' for encode message", codec)))
+func errUnexpectedEncodeCodec(codec rawtopiccommon.Codec) error {
+	return xerrors.WithStackTrace(
+		xerrors.Wrap(fmt.Errorf("ydb: unexpected codec '%v' for encode message", codec)),
+		xerrors.WithSkipDepth(1),
+	)
 }
 
 func (e *MultiEncoder) GetSupportedCodecs() rawtopiccommon.SupportedCodecs {

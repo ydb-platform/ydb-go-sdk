@@ -12,6 +12,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/options"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/result"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/querytimestamp"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/stack"
 	baseTx "github.com/ydb-platform/ydb-go-sdk/v3/internal/tx"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xcontext"
@@ -27,16 +28,26 @@ type (
 		Core
 
 		client                   Ydb_Query_V1.QueryServiceClient
+		databaseIdentity         *querytimestamp.Identity
 		trace                    *trace.Query
 		lazyTx                   bool
+		defaultArrowDecoder      arrow.Decoder
 		streamResultCloseTimeout time.Duration
 	}
 )
 
+func (s *Session) withDefaultExecuteOptions(opts ...options.Execute) []options.Execute {
+	if s.defaultArrowDecoder == nil {
+		return opts
+	}
+
+	return append([]options.Execute{options.WithResultFormatArrow(s.defaultArrowDecoder)}, opts...)
+}
+
 func (s *Session) QueryResultSet(
 	ctx context.Context, q string, opts ...options.Execute,
 ) (rs result.ClosableResultSet, finalErr error) {
-	settings := options.ExecuteSettings(opts...)
+	settings := options.ExecuteSettings(s.withDefaultExecuteOptions(opts...)...)
 
 	if err := validateTxControl(settings); err != nil {
 		return nil, err
@@ -84,7 +95,7 @@ func (s *Session) queryRow(
 }
 
 func (s *Session) QueryRow(ctx context.Context, q string, opts ...options.Execute) (_ query.Row, finalErr error) {
-	settings := options.ExecuteSettings(opts...)
+	settings := options.ExecuteSettings(s.withDefaultExecuteOptions(opts...)...)
 
 	if err := validateTxControl(settings); err != nil {
 		return nil, err
@@ -177,6 +188,8 @@ func (s *Session) execute(ctx context.Context,
 	}()
 
 	r, err := execute(ctx, s.ID(), s.client, q, settings, concurrentResultSets, append(opts,
+		withStreamResultIdentity(s.databaseIdentity),
+		withStreamResultCommitTimestampCallback(settings.CommitTimestampCallback()),
 		withStreamResultCloseTimeout(s.streamResultCloseTimeout),
 		withStreamResultOnClose(cancel),
 	)...)
@@ -231,7 +244,7 @@ func (s *Session) onSessionError(err error) {
 }
 
 func (s *Session) Exec(ctx context.Context, q string, opts ...options.Execute) (finalErr error) {
-	settings := options.ExecuteSettings(opts...)
+	settings := options.ExecuteSettings(s.withDefaultExecuteOptions(opts...)...)
 
 	if err := validateTxControl(settings); err != nil {
 		return err
@@ -267,7 +280,7 @@ func (s *Session) Exec(ctx context.Context, q string, opts ...options.Execute) (
 }
 
 func (s *Session) Query(ctx context.Context, q string, opts ...options.Execute) (_ query.Result, finalErr error) {
-	settings := options.ExecuteSettings(opts...)
+	settings := options.ExecuteSettings(s.withDefaultExecuteOptions(opts...)...)
 
 	if err := validateTxControl(settings); err != nil {
 		return nil, err

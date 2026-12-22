@@ -42,7 +42,7 @@ func asUUID(v any) (value.Value, bool) {
 			return value.NullValue(types.UUID), true
 		}
 
-		return value.OptionalValue(value.Uuid(*(v.(*uuid.UUID)))), true //nolint:forcetypeassert
+		return value.OptionalValue(value.Uuid(*v.(*uuid.UUID))), true //nolint:forcetypeassert
 	}
 
 	return nil, false
@@ -195,6 +195,8 @@ func toType(v any) (_ types.Type, err error) { //nolint:funlen,gocyclo
 		return types.Bytes, nil
 	case string:
 		return types.Text, nil
+	case uuid.UUID:
+		return types.UUID, nil
 	case [16]byte:
 		return nil, xerrors.Wrap(value.ErrIssue1501BadUUID)
 	case time.Time:
@@ -409,6 +411,13 @@ func toValue(v any) (_ value.Value, err error) {
 			v := reflect.ValueOf(x)
 			// Special handling for byte slices ([]byte and type aliases)
 			if v.Type().Elem().Kind() == reflect.Uint8 {
+				if kind == reflect.Array {
+					// reflect.Value.Bytes panics on an unaddressable array
+					addressable := reflect.New(v.Type()).Elem()
+					addressable.Set(v)
+					v = addressable
+				}
+
 				return value.BytesValue(v.Bytes()), nil
 			}
 			list := make([]value.Value, v.Len())

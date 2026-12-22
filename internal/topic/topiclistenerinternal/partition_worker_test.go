@@ -24,6 +24,48 @@ import (
 
 //go:generate mockgen -source partition_worker.go -destination partition_worker_mock_test.go --typed -package topiclistenerinternal -write_package_comment=false
 
+func TestListenerMessageCounters(t *testing.T) {
+	session := createTestPartitionSession()
+	handler := NewMockEventHandler(gomock.NewController(t))
+	reader := trace.TopicReaderInfo{Consumer: "consumer", ReaderName: "billing", Listener: true}
+	var counts []string
+	tracer := &trace.Topic{
+		OnReaderReceivedMessages: func(info trace.TopicReaderMessagesInfo) {
+			require.Equal(t, reader, info.Reader)
+			require.Equal(t, session.Topic, info.Topic)
+			require.Equal(t, 1, info.MessagesCount)
+			counts = append(counts, "received")
+		},
+		OnReaderDeliveredMessages: func(info trace.TopicReaderMessagesInfo) {
+			require.Equal(t, reader, info.Reader)
+			require.Equal(t, session.Topic, info.Topic)
+			require.Equal(t, 1, info.MessagesCount)
+			counts = append(counts, "delivered")
+		},
+	}
+	worker := NewPartitionWorker(session.StreamPartitionSessionID, session, newMockMessageSender(), handler,
+		nil, tracer, "listener", reader)
+	handlerErr := errors.New("handler failed")
+	handler.EXPECT().OnReadMessages(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(context.Context, *PublicReadMessages) error {
+			counts = append(counts, "handler")
+
+			return handlerErr
+		},
+	)
+	batch := createTestBatch(t, session)
+	for _, status := range []rawydb.StatusCode{rawydb.StatusInternalError, rawydb.StatusSuccess} {
+		worker.AddMessagesBatch(rawtopiccommon.ServerMessageMetadata{Status: status}, batch)
+		msg, ok, err := worker.messageQueue.Receive(t.Context())
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Error(t, worker.processUnifiedMessage(t.Context(), msg))
+	}
+	worker.messageQueue.Close()
+	worker.AddMessagesBatch(rawtopiccommon.ServerMessageMetadata{Status: rawydb.StatusSuccess}, batch)
+	require.Equal(t, []string{"received", "received", "delivered", "handler"}, counts)
+}
+
 // Test Synchronization Helpers - These replace time.Sleep with simple channel coordination
 
 // syncMessageSender extends mockMessageSender with synchronization capabilities
@@ -237,17 +279,15 @@ func createTestStopPartitionRequest(graceful bool) *rawtopicreader.StopPartition
 	}
 }
 
-func createTestBatch() *topicreadercommon.PublicBatch {
-	// Create a minimal test batch with correct PublicMessage fields
-	return &topicreadercommon.PublicBatch{
-		Messages: []*topicreadercommon.PublicMessage{
-			{
-				// Use the correct unexported field name for test purposes
-				UncompressedSize: 12,
-				Offset:           100, // Use int64 directly
-			},
-		},
-	}
+func createTestBatch(t *testing.T, session *topicreadercommon.PartitionSession) *topicreadercommon.PublicBatch {
+	t.Helper()
+
+	batch, err := topicreadercommon.NewBatch(session, []*topicreadercommon.PublicMessage{
+		{UncompressedSize: 12, Offset: 100},
+	})
+	require.NoError(t, err)
+
+	return batch
 }
 
 // createTestBatchWithBufferBytes returns a batch whose single message occupies size bytes in the read buffer.
@@ -301,7 +341,9 @@ func TestPartitionWorkerBatchMergeFailureKeepsBatchesSeparate(t *testing.T) {
 	worker := NewPartitionWorker(456, session, newMockMessageSender(),
 		NewMockEventHandler(gomock.NewController(t)),
 		func(_ rawtopicreader.PartitionSessionID, reason error) { stopped <- reason },
-		&trace.Topic{}, "test-listener")
+		&trace.Topic{}, "test-listener",
+		trace.TopicReaderInfo{Listener: true},
+	)
 	metadata := rawtopiccommon.ServerMessageMetadata{Status: rawydb.StatusSuccess}
 	worker.AddMessagesBatch(metadata, first)
 	worker.AddMessagesBatch(metadata, second)
@@ -344,6 +386,7 @@ func TestPartitionWorkerInterface_StartPartitionSessionFlow(t *testing.T) {
 		onStopped,
 		&trace.Topic{},
 		"test-listener",
+		trace.TopicReaderInfo{Listener: true},
 	)
 
 	// Set up mock expectations with deterministic coordination
@@ -372,7 +415,7 @@ func TestPartitionWorkerInterface_StartPartitionSessionFlow(t *testing.T) {
 
 	// Send start partition request
 	startReq := createTestStartPartitionRequest()
-	worker.AddRawServerMessage(startReq)
+	worker.AddRawServerMessage(worker.partitionSession, startReq)
 
 	// Signal that confirmation can proceed
 	close(confirmReady)
@@ -415,6 +458,7 @@ func TestPartitionWorkerInterface_StopPartitionSessionFlow(t *testing.T) {
 			onStopped,
 			&trace.Topic{},
 			"test-listener",
+			trace.TopicReaderInfo{Listener: true},
 		)
 
 		// Set up mock expectations with deterministic coordination
@@ -443,7 +487,7 @@ func TestPartitionWorkerInterface_StopPartitionSessionFlow(t *testing.T) {
 
 		// Send graceful stop request
 		stopReq := createTestStopPartitionRequest(true)
-		worker.AddRawServerMessage(stopReq)
+		worker.AddRawServerMessage(worker.partitionSession, stopReq)
 
 		// Signal that confirmation can proceed
 		close(confirmReady)
@@ -485,6 +529,7 @@ func TestPartitionWorkerInterface_StopPartitionSessionFlow(t *testing.T) {
 			onStopped,
 			&trace.Topic{},
 			"test-listener",
+			trace.TopicReaderInfo{Listener: true},
 		)
 
 		// Set up mock expectations with deterministic coordination
@@ -514,7 +559,7 @@ func TestPartitionWorkerInterface_StopPartitionSessionFlow(t *testing.T) {
 
 		// Send non-graceful stop request
 		stopReq := createTestStopPartitionRequest(false)
-		worker.AddRawServerMessage(stopReq)
+		worker.AddRawServerMessage(worker.partitionSession, stopReq)
 
 		// Signal that confirmation can proceed
 		close(confirmReady)
@@ -554,15 +599,18 @@ func TestPartitionWorkerFlushesConfirmedBatchBeforeGracefulStop(t *testing.T) {
 		func(rawtopicreader.PartitionSessionID, error) {},
 		&trace.Topic{},
 		"test-listener",
+		trace.TopicReaderInfo{Listener: true},
 	)
 
 	require.NoError(t, worker.processUnifiedMessage(ctx, unifiedMessage{BatchMessage: &batchMessage{
 		ServerMessageMetadata: rawtopiccommon.ServerMessageMetadata{Status: rawydb.StatusSuccess},
-		Batch:                 createTestBatch(),
+		Batch:                 createTestBatch(t, worker.partitionSession),
 	}}))
 	require.Empty(t, sender.order, "Confirm must remain asynchronous until a flush boundary")
 	stopRequest := rawtopicreader.ServerMessage(createTestStopPartitionRequest(true))
-	require.NoError(t, worker.processUnifiedMessage(ctx, unifiedMessage{RawServerMessage: &stopRequest}))
+	require.NoError(t, worker.processUnifiedMessage(ctx, unifiedMessage{
+		PartitionSession: worker.partitionSession, RawServerMessage: &stopRequest,
+	}))
 	require.Equal(t, []string{"commit", "stop"}, sender.order)
 }
 
@@ -589,6 +637,7 @@ func TestPartitionWorkerInterface_BatchMessageFlow(t *testing.T) {
 		onStopped,
 		&trace.Topic{},
 		"test-listener",
+		trace.TopicReaderInfo{Listener: true},
 	)
 
 	// Set up mock expectations with deterministic coordination
@@ -611,11 +660,8 @@ func TestPartitionWorkerInterface_BatchMessageFlow(t *testing.T) {
 	}()
 
 	// Create a test batch and send it via BatchMessage
-	testBatch := &topicreadercommon.PublicBatch{
-		Messages: []*topicreadercommon.PublicMessage{
-			// Add test messages if needed
-		},
-	}
+	testBatch, err := topicreadercommon.NewBatch(session, nil)
+	require.NoError(t, err)
 
 	metadata := rawtopiccommon.ServerMessageMetadata{
 		Status: rawydb.StatusSuccess,
@@ -627,7 +673,7 @@ func TestPartitionWorkerInterface_BatchMessageFlow(t *testing.T) {
 	xtest.WaitChannelClosed(t, processingDone)
 
 	// Wait for buffer release after batch processing
-	err := messageSender.waitForMessage(ctx)
+	err = messageSender.waitForMessage(ctx)
 	require.NoError(t, err)
 
 	require.Nil(t, stoppedErr)
@@ -659,13 +705,14 @@ func TestPartitionWorkerInterface_UserHandlerError(t *testing.T) {
 	}
 
 	worker := NewPartitionWorker(
-		123,
+		session.StreamPartitionSessionID,
 		session,
 		messageSender,
 		mockHandler,
 		onStopped,
 		&trace.Topic{},
 		"test-listener",
+		trace.TopicReaderInfo{Listener: true},
 	)
 
 	// Set up mock to return error
@@ -680,7 +727,7 @@ func TestPartitionWorkerInterface_UserHandlerError(t *testing.T) {
 	}()
 
 	// Create a test batch
-	batch := createTestBatch()
+	batch := createTestBatch(t, worker.partitionSession)
 	metadata := rawtopiccommon.ServerMessageMetadata{
 		Status: rawydb.StatusSuccess,
 	}
@@ -692,7 +739,7 @@ func TestPartitionWorkerInterface_UserHandlerError(t *testing.T) {
 	xtest.WaitChannelClosed(t, errorReceived)
 
 	// Verify error contains user handler error using atomic access
-	require.Equal(t, int64(123), stoppedSessionID.Load())
+	require.Equal(t, session.StreamPartitionSessionID.ToInt64(), stoppedSessionID.Load())
 	errPtr := stoppedErr.Load()
 	require.NotNil(t, errPtr)
 	require.Contains(t, (*errPtr).Error(), "user handler error")
@@ -722,6 +769,7 @@ func TestPartitionWorkerInterface_HandlerMutationDoesNotChangeFreedBuffer(t *tes
 		func(rawtopicreader.PartitionSessionID, error) {},
 		&trace.Topic{},
 		"test-listener",
+		trace.TopicReaderInfo{Listener: true},
 	)
 	worker.Start(ctx)
 	defer func() {
@@ -761,6 +809,7 @@ func TestPartitionWorkerInterface_CloseFreesQueuedBatchCredits(t *testing.T) {
 		onStopped,
 		&trace.Topic{},
 		"test-listener",
+		trace.TopicReaderInfo{Listener: true},
 	)
 
 	worker.Start(ctx)
@@ -773,8 +822,8 @@ func TestPartitionWorkerInterface_CloseFreesQueuedBatchCredits(t *testing.T) {
 		Issues: rawydb.Issues{{Message: "different metadata to prevent queue merge"}},
 	}
 
-	worker.AddMessagesBatch(metadata1, createTestBatch())
-	worker.AddMessagesBatch(metadata2, createTestBatch())
+	worker.AddMessagesBatch(metadata1, createTestBatch(t, worker.partitionSession))
+	worker.AddMessagesBatch(metadata2, createTestBatch(t, worker.partitionSession))
 
 	require.NoError(t, worker.Close(ctx, nil))
 	require.Len(t, messageSender.GetFreedBuffer(), 2)
@@ -816,6 +865,7 @@ func TestPartitionWorkerInterface_UserHandlerErrorFreesQueuedBatches(t *testing.
 		onStopped,
 		&trace.Topic{},
 		"test-listener",
+		trace.TopicReaderInfo{Listener: true},
 	)
 
 	worker.Start(ctx)
@@ -868,6 +918,7 @@ func TestPartitionWorkerInterface_BatchAfterHandlerErrorFreesBuffer(t *testing.T
 		onStopped,
 		&trace.Topic{},
 		"test-listener",
+		trace.TopicReaderInfo{Listener: true},
 	)
 
 	worker.Start(ctx)
@@ -904,10 +955,11 @@ func TestPartitionWorkerInterface_RawMessageAfterCloseDoesNotReleaseBuffer(t *te
 		func(rawtopicreader.PartitionSessionID, error) {},
 		&trace.Topic{},
 		"test-listener",
+		trace.TopicReaderInfo{Listener: true},
 	)
 
 	require.NoError(t, worker.Close(ctx, nil))
-	worker.AddRawServerMessage(&rawtopicreader.StartPartitionSessionRequest{})
+	worker.AddRawServerMessage(worker.partitionSession, &rawtopicreader.StartPartitionSessionRequest{})
 
 	require.Empty(t, messageSender.GetFreedBuffer())
 }
@@ -937,6 +989,7 @@ func TestPartitionWorkerInterface_BadBatchMetadataFreesBuffer(t *testing.T) {
 		onStopped,
 		&trace.Topic{},
 		"test-listener",
+		trace.TopicReaderInfo{Listener: true},
 	)
 
 	worker.Start(ctx)
@@ -944,7 +997,7 @@ func TestPartitionWorkerInterface_BadBatchMetadataFreesBuffer(t *testing.T) {
 		require.NoError(t, worker.Close(ctx, nil))
 	}()
 
-	batch := createTestBatch()
+	batch := createTestBatch(t, worker.partitionSession)
 	worker.AddMessagesBatch(rawtopiccommon.ServerMessageMetadata{
 		Status: rawydb.StatusInternalError,
 	}, batch)
@@ -990,6 +1043,7 @@ func TestPartitionWorkerImpl_QueueClosureHandling(t *testing.T) {
 		onStopped,
 		&trace.Topic{},
 		"test-listener",
+		trace.TopicReaderInfo{Listener: true},
 	)
 
 	worker.Start(ctx)
@@ -1045,6 +1099,7 @@ func TestPartitionWorkerImpl_ContextCancellation(t *testing.T) {
 		onStopped,
 		&trace.Topic{},
 		"test-listener",
+		trace.TopicReaderInfo{Listener: true},
 	)
 
 	// Create a context that we can cancel
@@ -1081,10 +1136,11 @@ func TestPartitionWorkerImpl_ContextCancellationWithQueuedBatch(t *testing.T) {
 		func(rawtopicreader.PartitionSessionID, error) {},
 		&trace.Topic{},
 		"test-listener",
+		trace.TopicReaderInfo{Listener: true},
 	)
 	worker.AddMessagesBatch(
 		rawtopiccommon.ServerMessageMetadata{Status: rawydb.StatusSuccess},
-		createTestBatch(),
+		createTestBatch(t, worker.partitionSession),
 	)
 
 	cancel()
@@ -1114,13 +1170,14 @@ func TestPartitionWorkerImpl_PanicRecovery(t *testing.T) {
 	}
 
 	worker := NewPartitionWorker(
-		123,
+		session.StreamPartitionSessionID,
 		session,
 		messageSender,
 		mockHandler,
 		onStopped,
 		&trace.Topic{},
 		"test-listener",
+		trace.TopicReaderInfo{Listener: true},
 	)
 
 	// Set up mock to panic
@@ -1138,13 +1195,13 @@ func TestPartitionWorkerImpl_PanicRecovery(t *testing.T) {
 
 	// Send start partition request that will cause panic
 	startReq := createTestStartPartitionRequest()
-	worker.AddRawServerMessage(startReq)
+	worker.AddRawServerMessage(worker.partitionSession, startReq)
 
 	// Wait for error handling using channel instead of Eventually
 	xtest.WaitChannelClosed(t, errorReceived)
 
 	// Verify panic recovery
-	require.Equal(t, int64(123), stoppedSessionID.Load())
+	require.Equal(t, session.StreamPartitionSessionID.ToInt64(), stoppedSessionID.Load())
 	errPtr := stoppedErr.Load()
 	require.NotNil(t, errPtr)
 	require.Contains(t, (*errPtr).Error(), "partition worker panic")
@@ -1172,6 +1229,7 @@ func TestPartitionWorkerImpl_MessageTypeHandling(t *testing.T) {
 		onStopped,
 		&trace.Topic{},
 		"test-listener",
+		trace.TopicReaderInfo{Listener: true},
 	)
 
 	worker.Start(ctx)

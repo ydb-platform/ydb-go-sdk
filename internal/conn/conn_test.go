@@ -2,7 +2,10 @@ package conn
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"testing"
 	"time"
 
@@ -17,14 +20,20 @@ import (
 	"google.golang.org/grpc"
 	grpcCodes "google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	grpc_testing "google.golang.org/grpc/interop/grpc_testing"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/stats"
 	grpcStatus "google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/state"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/meta"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/mock"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
+	"github.com/ydb-platform/ydb-go-sdk/v3/retry"
+	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
 var _ grpc.ClientConnInterface = (*connMock)(nil)
@@ -116,6 +125,16 @@ func TestConn(t *testing.T) {
 			require.ErrorIs(t, err, context.Canceled)
 			require.False(t, xerrors.IsTransportError(err, grpcCodes.Canceled))
 			require.Nil(t, response)
+		})
+		t.Run("OperationNotReady", func(t *testing.T) {
+			reply := &Ydb_Discovery.WhoAmIResponse{
+				Operation: &Ydb_Operations.Operation{Ready: false, Status: Ydb.StatusIds_UNAVAILABLE},
+			}
+			cc := mock.NewMockClientConnInterface(gomock.NewController(t))
+			cc.EXPECT().Invoke(gomock.Any(), "/test", nil, reply).Return(nil)
+
+			_, _, err := invoke(t.Context(), "/test", nil, reply, cc, "", 0)
+			require.ErrorIs(t, err, errOperationNotReady)
 		})
 		t.Run("OperationError", func(t *testing.T) {
 			ctx := xtest.Context(t)
@@ -264,60 +283,68 @@ func TestReplyWrapper(t *testing.T) {
 	})
 }
 
-func TestConn_StateManagement(t *testing.T) {
-	t.Run("NewConnHasCreatedState", func(t *testing.T) {
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
-		e := endpoint.New("test-endpoint:2135")
-		c := newConn(e, config)
-		require.Equal(t, state.Created, c.State())
-	})
+func TestConnEndpoint(t *testing.T) {
+	e := endpoint.New("test-endpoint:2135", endpoint.WithID(123))
+	c := &Conn{endpoint: e}
+	require.Equal(t, "test-endpoint:2135", c.Address())
+	require.Equal(t, uint32(123), c.NodeID())
+	require.Same(t, e, c.Endpoint())
 
-	t.Run("EndpointMethodsWork", func(t *testing.T) {
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
-		e := endpoint.New("test-endpoint:2135", endpoint.WithID(123))
-		c := newConn(e, config)
-		require.Equal(t, "test-endpoint:2135", c.Address())
-		require.Equal(t, uint32(123), c.NodeID())
-		require.NotNil(t, c.Endpoint())
-	})
+	stream := &grpcClientStream{parentConn: c}
+	require.Same(t, e, stream.Endpoint())
 
-	t.Run("NilConnHandling", func(t *testing.T) {
-		var c *conn
-		require.Equal(t, uint32(0), c.NodeID())
-		require.Nil(t, c.Endpoint())
-	})
+	var noConn *Conn
+	require.Equal(t, uint32(0), noConn.NodeID())
+	require.Nil(t, noConn.Endpoint())
 }
 
-func TestConn_StaleClosedCheckMustNotRedial(t *testing.T) {
-	ctx := t.Context()
-	c := newConn(
-		endpoint.New("passthrough:///127.0.0.1:1"),
-		&mockConfig{
-			grpcDialOpts: []grpc.DialOption{
-				grpc.WithTransportCredentials(insecure.NewCredentials()),
-			},
-		},
+func TestConnPropagatesTraceContext(t *testing.T) {
+	const (
+		traceparent = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
+		method      = "/test"
 	)
-
-	// Reproduce the two phases of realConn around c.mtx.Lock: its first
-	// closed check succeeds, then Close wins the race before dialing starts.
-	require.False(t, c.isClosed())
-	require.NoError(t, c.Close(ctx))
-
-	c.mtx.Lock()
-	cc, err := c.dial(ctx)
-	c.mtx.Unlock()
-	if cc != nil {
-		t.Cleanup(func() { _ = cc.Close() })
+	checkContext := func(ctx context.Context) {
+		md, ok := metadata.FromOutgoingContext(ctx)
+		require.True(t, ok)
+		require.Equal(t, []string{traceparent}, md.Get(meta.HeaderTraceParent))
+		require.Len(t, md.Get(meta.HeaderTraceID), 1)
 	}
 
-	require.ErrorIs(t, err, errClosedConnection)
-	require.Nil(t, cc)
-	require.Nil(t, c.grpcConn)
+	e := endpoint.New("passthrough:///test")
+	streamErr := grpcStatus.Error(grpcCodes.Unavailable, "stream creation failed")
+	c := newTestAdapter(t, e, &trace.Driver{
+		OnConnInvoke: func(info trace.DriverConnInvokeStartInfo) func(trace.DriverConnInvokeDoneInfo) {
+			require.Same(t, e, info.Endpoint)
+			require.Equal(t, trace.Method(method), info.Method)
+			*info.Context = meta.WithTraceParent(*info.Context, traceparent)
+
+			return nil
+		},
+		OnConnNewStream: func(info trace.DriverConnNewStreamStartInfo) func(trace.DriverConnNewStreamDoneInfo) {
+			require.Same(t, e, info.Endpoint)
+			require.Equal(t, trace.Method(method), info.Method)
+			*info.Context = meta.WithTraceParent(*info.Context, traceparent)
+
+			return nil
+		},
+	}, grpc.WithUnaryInterceptor(func(
+		ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption,
+	) error {
+		checkContext(ctx)
+
+		return nil
+	}), grpc.WithStreamInterceptor(func(
+		ctx context.Context, _ *grpc.StreamDesc, _ *grpc.ClientConn, _ string, _ grpc.Streamer, _ ...grpc.CallOption,
+	) (grpc.ClientStream, error) {
+		checkContext(ctx)
+
+		return nil, streamErr
+	}))
+
+	ctx := WithoutWrapping(t.Context())
+	require.NoError(t, c.Invoke(ctx, method, nil, nil))
+	_, err := c.NewStream(ctx, &grpc.StreamDesc{}, method)
+	require.ErrorIs(t, err, streamErr)
 }
 
 func TestStatsHandler(t *testing.T) {
@@ -336,9 +363,33 @@ func TestStatsHandler(t *testing.T) {
 	})
 
 	t.Run("HandleConn", func(t *testing.T) {
-		handler := statsHandler{}
-		// Should not panic
-		handler.HandleConn(context.Background(), &stats.ConnBegin{})
+		ctx := t.Context()
+		e := endpoint.New("test")
+		var changes [][2]trace.ConnState
+		handler := statsHandler{
+			endpoint: e,
+			trace: &trace.Driver{
+				OnConnStateChange: func(start trace.DriverConnStateChangeStartInfo) func(trace.DriverConnStateChangeDoneInfo) {
+					require.Same(t, e, start.Endpoint)
+					require.Equal(t, ctx, *start.Context)
+
+					return func(done trace.DriverConnStateChangeDoneInfo) {
+						changes = append(changes, [2]trace.ConnState{start.State, done.State})
+					}
+				},
+			},
+		}
+		handler.HandleConn(ctx, &stats.ConnBegin{})
+		handler.HandleConn(ctx, &stats.ConnBegin{})
+		handler.HandleConn(ctx, nil)
+		handler.HandleConn(ctx, &stats.ConnEnd{})
+		handler.HandleConn(ctx, &stats.ConnEnd{})
+		require.Equal(t, [][2]trace.ConnState{
+			{state.Created, state.Online},
+			{state.Created, state.Online},
+			{state.Online, state.Destroyed},
+			{state.Online, state.Destroyed},
+		}, changes)
 	})
 
 	t.Run("HandleRPC_Begin", func(t *testing.T) {
@@ -369,57 +420,258 @@ func TestStatsHandler(t *testing.T) {
 	})
 }
 
-func TestConn_OnClose(t *testing.T) {
-	t.Run("OnCloseCalledOnClose", func(t *testing.T) {
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
-		e := endpoint.New("test-endpoint:2135")
-		called := false
-		onClose := func(c *conn) {
-			called = true
-		}
-		c := newConn(e, config, withOnClose(onClose))
-		err := c.Close(context.Background())
-		require.NoError(t, err)
-		require.True(t, called)
-	})
+func TestConnNewStreamWithoutWrappingPreservesStatus(t *testing.T) {
+	ctx, cancel := context.WithCancel(WithoutWrapping(t.Context()))
+	cancel()
 
-	t.Run("MultipleOnCloseCalled", func(t *testing.T) {
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
-		e := endpoint.New("test-endpoint:2135")
-
-		called1 := false
-		called2 := false
-
-		c := newConn(e, config,
-			withOnClose(func(c *conn) { called1 = true }),
-			withOnClose(func(c *conn) { called2 = true }),
-		)
-
-		err := c.Close(context.Background())
-		require.NoError(t, err)
-		require.True(t, called1)
-		require.True(t, called2)
-	})
-
-	t.Run("OnCloseWithNilCallback", func(t *testing.T) {
-		config := &mockConfig{
-			dialTimeout: 5 * time.Second,
-		}
-		e := endpoint.New("test-endpoint:2135")
-
-		c := newConn(e, config, withOnClose(nil))
-
-		err := c.Close(context.Background())
-		require.NoError(t, err)
-	})
+	for _, code := range []grpcCodes.Code{grpcCodes.Canceled, grpcCodes.DeadlineExceeded} {
+		t.Run(code.String(), func(t *testing.T) {
+			expected := grpcStatus.Error(code, "stream creation failed")
+			c := newTestAdapter(t, endpoint.New("test"), &trace.Driver{}, grpc.WithStreamInterceptor(func(
+				context.Context, *grpc.StreamDesc, *grpc.ClientConn, string, grpc.Streamer, ...grpc.CallOption,
+			) (grpc.ClientStream, error) {
+				return nil, expected
+			}))
+			_, err := c.NewStream(ctx, &grpc.StreamDesc{}, "/test")
+			require.Same(t, expected, err)
+		})
+	}
 }
 
-func TestIsAvailable(t *testing.T) {
-	t.Run("NilConnIsNotAvailable", func(t *testing.T) {
-		require.False(t, isAvailable(nil))
+func TestConnWrappedRPCErrors(t *testing.T) {
+	interceptorErr := fmt.Errorf("interceptor failed: %w", context.DeadlineExceeded)
+	tests := []struct {
+		name       string
+		rpcErr     error
+		cancel     bool
+		sent       bool
+		contextErr error
+		retryable  bool
+	}{
+		{
+			name:       "ContextErrorFromInterceptor",
+			rpcErr:     interceptorErr,
+			contextErr: interceptorErr,
+		},
+		{
+			name:       "CanceledContext",
+			rpcErr:     grpcStatus.Error(grpcCodes.Canceled, "rpc canceled"),
+			cancel:     true,
+			contextErr: context.Canceled,
+		},
+		{
+			name:      "ServerCanceledWhileContextIsActive",
+			rpcErr:    grpcStatus.Error(grpcCodes.Canceled, "server canceled"),
+			retryable: true,
+		},
+		{
+			name:   "MessageTooLargeToSend",
+			rpcErr: grpcStatus.Error(grpcCodes.ResourceExhausted, "trying to send message larger than max (100 vs. 10)"),
+		},
+		{
+			name:   "MessageTooLarge",
+			rpcErr: grpcStatus.Error(grpcCodes.ResourceExhausted, "grpc: message too large (100 bytes)"),
+		},
+		{
+			name:      "ResourceExhausted",
+			rpcErr:    grpcStatus.Error(grpcCodes.ResourceExhausted, "resource exhausted"),
+			retryable: true,
+		},
+		{
+			name:   "UnavailableAfterSendAndCancellation",
+			rpcErr: grpcStatus.Error(grpcCodes.Unavailable, "transport failed"),
+			cancel: true,
+			sent:   true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tt.cancel {
+				cancel()
+			}
+			failRPC := func(ctx context.Context) error {
+				if tt.sent {
+					statsHandler{}.HandleRPC(ctx, &stats.OutHeader{})
+				}
+
+				return tt.rpcErr
+			}
+			c := newTestAdapter(t, endpoint.New("test"), &trace.Driver{}, grpc.WithUnaryInterceptor(func(
+				ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption,
+			) error {
+				return failRPC(ctx)
+			}), grpc.WithStreamInterceptor(func(
+				ctx context.Context, _ *grpc.StreamDesc, _ *grpc.ClientConn, _ string, _ grpc.Streamer, _ ...grpc.CallOption,
+			) (grpc.ClientStream, error) {
+				return nil, failRPC(ctx)
+			}))
+
+			unaryErr := c.Invoke(ctx, "/test", nil, nil)
+			stream, streamErr := c.NewStream(ctx, &grpc.StreamDesc{}, "/test")
+			require.Nil(t, stream)
+			for _, err := range []error{unaryErr, streamErr} {
+				require.Equal(t, tt.retryable, xerrors.IsRetryableError(err))
+				require.Equal(t, tt.retryable, retry.Check(err).MustRetry(false))
+				if tt.contextErr != nil {
+					require.ErrorIs(t, err, tt.contextErr)
+					require.False(t, xerrors.IsTransportError(err))
+				} else {
+					require.ErrorIs(t, err, tt.rpcErr)
+					require.True(t, xerrors.IsTransportError(err, grpcStatus.Code(tt.rpcErr)))
+				}
+			}
+		})
+	}
+}
+
+func TestConnStreamFinish(t *testing.T) {
+	for _, finish := range []string{"Server", "CancelContext", "CloseConnection"} {
+		t.Run(finish, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			service := &inFlightTestService{halfClosed: make(chan struct{}), release: make(chan struct{})}
+			listener := bufconn.Listen(1 << 20)
+			server := grpc.NewServer()
+			grpc_testing.RegisterTestServiceServer(server, service)
+			t.Cleanup(server.Stop)
+			t.Cleanup(func() { _ = listener.Close() })
+			go func() { _ = server.Serve(listener) }()
+			finished := make(chan struct{})
+			requireActive := func() {
+				t.Helper()
+				select {
+				case <-finished:
+					t.Fatal("stream finished prematurely")
+				default:
+				}
+			}
+			c := newTestAdapter(t, endpoint.New("passthrough:///test"), &trace.Driver{
+				OnConnStreamFinish: func(trace.DriverConnStreamFinishInfo) { close(finished) },
+			}, grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+				return listener.DialContext(ctx)
+			}))
+			streamCtx, stopStream := context.WithCancel(ctx)
+			defer stopStream()
+			stream, err := grpc_testing.NewTestServiceClient(c).FullDuplexCall(streamCtx)
+			require.NoError(t, err)
+			requireActive()
+			require.NoError(t, stream.Send(&grpc_testing.StreamingOutputCallRequest{}))
+			_, err = stream.Recv()
+			require.NoError(t, err)
+			requireActive()
+			require.NoError(t, stream.CloseSend())
+			select {
+			case <-service.halfClosed:
+			case <-ctx.Done():
+				t.Fatal("server did not observe half-close")
+			}
+			requireActive()
+			switch finish {
+			case "Server":
+				close(service.release)
+			case "CancelContext":
+				stopStream()
+			case "CloseConnection":
+				c.value.pool.Put(ctx, c)
+				require.Equal(t, state.Destroyed, c.State())
+				select {
+				case <-finished:
+				case <-ctx.Done():
+					t.Fatal("closing the connection did not finish the stream")
+				}
+				require.NoError(t, streamCtx.Err())
+			}
+			_, err = stream.Recv()
+			switch finish {
+			case "Server":
+				require.ErrorIs(t, err, io.EOF)
+			case "CancelContext":
+				require.True(t, xerrors.IsTransportError(err, grpcCodes.Canceled))
+			case "CloseConnection":
+				require.True(t, xerrors.IsTransportError(err), "received %v", err)
+			}
+			select {
+			case <-finished:
+			case <-ctx.Done():
+				t.Fatal("stream did not finish")
+			}
+		})
+	}
+}
+
+// The interceptor skips transport to measure the SDK and gRPC call wrappers.
+func BenchmarkConnInvoke(b *testing.B) {
+	for _, parallel := range []bool{false, true} {
+		name := "Serial"
+		if parallel {
+			name = "Parallel"
+		}
+		b.Run(name, func(b *testing.B) {
+			ctx := WithoutWrapping(b.Context())
+			c := newTestAdapter(b, endpoint.New("test"), &trace.Driver{}, grpc.WithUnaryInterceptor(func(
+				context.Context, string, any, any, *grpc.ClientConn, grpc.UnaryInvoker, ...grpc.CallOption,
+			) error {
+				return nil
+			}))
+			require.NoError(b, c.Invoke(ctx, "/test", nil, nil))
+			b.ReportAllocs()
+			b.ResetTimer()
+			if parallel {
+				b.RunParallel(func(pb *testing.PB) {
+					for pb.Next() {
+						if err := c.Invoke(ctx, "/test", nil, nil); err != nil {
+							b.Error(err)
+						}
+					}
+				})
+			} else {
+				for range b.N {
+					if err := c.Invoke(ctx, "/test", nil, nil); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func newTestAdapter(t testing.TB, e endpoint.Endpoint, tr *trace.Driver, opts ...grpc.DialOption) *Conn {
+	t.Helper()
+	pool := newTestPool(t, &mockConfig{
+		driverTrace:  tr,
+		grpcDialOpts: append(opts, grpc.WithTransportCredentials(insecure.NewCredentials())),
 	})
+
+	return getTestConn(t, pool, e)
+}
+
+type inFlightTestService struct {
+	grpc_testing.UnimplementedTestServiceServer
+
+	halfClosed chan struct{}
+	release    chan struct{}
+}
+
+func (s *inFlightTestService) FullDuplexCall(stream grpc_testing.TestService_FullDuplexCallServer) error {
+	for {
+		_, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if err = stream.Send(&grpc_testing.StreamingOutputCallResponse{}); err != nil {
+			return err
+		}
+	}
+	close(s.halfClosed)
+	select {
+	case <-s.release:
+		return nil
+	case <-stream.Context().Done():
+		return stream.Context().Err()
+	}
 }

@@ -38,9 +38,7 @@ func Compose(lhs *trace.Scheme, rhs *trace.Scheme, opts ...SchemeComposeOption) 
 			opt(&options)
 		}
 	}
-	{
-		h1 := lhs.OnListDirectory
-		h2 := rhs.OnListDirectory
+	if h1, h2 := lhs.OnListDirectory, rhs.OnListDirectory; h1 != nil || h2 != nil {
 		ret.OnListDirectory = func(s trace.SchemeListDirectoryStartInfo) func(trace.SchemeListDirectoryDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -73,9 +71,7 @@ func Compose(lhs *trace.Scheme, rhs *trace.Scheme, opts ...SchemeComposeOption) 
 			}
 		}
 	}
-	{
-		h1 := lhs.OnDescribePath
-		h2 := rhs.OnDescribePath
+	if h1, h2 := lhs.OnDescribePath, rhs.OnDescribePath; h1 != nil || h2 != nil {
 		ret.OnDescribePath = func(s trace.SchemeDescribePathStartInfo) func(trace.SchemeDescribePathDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -108,9 +104,7 @@ func Compose(lhs *trace.Scheme, rhs *trace.Scheme, opts ...SchemeComposeOption) 
 			}
 		}
 	}
-	{
-		h1 := lhs.OnMakeDirectory
-		h2 := rhs.OnMakeDirectory
+	if h1, h2 := lhs.OnMakeDirectory, rhs.OnMakeDirectory; h1 != nil || h2 != nil {
 		ret.OnMakeDirectory = func(s trace.SchemeMakeDirectoryStartInfo) func(trace.SchemeMakeDirectoryDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -143,9 +137,7 @@ func Compose(lhs *trace.Scheme, rhs *trace.Scheme, opts ...SchemeComposeOption) 
 			}
 		}
 	}
-	{
-		h1 := lhs.OnRemoveDirectory
-		h2 := rhs.OnRemoveDirectory
+	if h1, h2 := lhs.OnRemoveDirectory, rhs.OnRemoveDirectory; h1 != nil || h2 != nil {
 		ret.OnRemoveDirectory = func(s trace.SchemeRemoveDirectoryStartInfo) func(trace.SchemeRemoveDirectoryDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {
@@ -178,9 +170,7 @@ func Compose(lhs *trace.Scheme, rhs *trace.Scheme, opts ...SchemeComposeOption) 
 			}
 		}
 	}
-	{
-		h1 := lhs.OnModifyPermissions
-		h2 := rhs.OnModifyPermissions
+	if h1, h2 := lhs.OnModifyPermissions, rhs.OnModifyPermissions; h1 != nil || h2 != nil {
 		ret.OnModifyPermissions = func(s trace.SchemeModifyPermissionsStartInfo) func(trace.SchemeModifyPermissionsDoneInfo) {
 			if options.panicCallback != nil {
 				defer func() {

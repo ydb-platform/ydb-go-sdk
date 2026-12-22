@@ -41,6 +41,17 @@ func WithClusterNodes(nodeIDs ...uint32) ServerOption {
 	}
 }
 
+type listEndpointsFunc func(
+	context.Context, *Ydb_Discovery.ListEndpointsRequest, *Ydb_Discovery.ListEndpointsResult,
+) error
+
+// WithListEndpoints runs f with the request and prepared discovery result before it is sent.
+func WithListEndpoints(f listEndpointsFunc) ServerOption {
+	return func(m *server) {
+		m.listEndpoints = f
+	}
+}
+
 // WithExecuteQueryPartDelay inserts a sleep before each ExecuteQuery response
 // part is sent. Useful for benchmarks that compare query result prefetch.
 func WithExecuteQueryPartDelay(delay time.Duration) ServerOption {
@@ -56,6 +67,14 @@ func WithExecuteQuery(f func(context.Context) error) ServerOption {
 	}
 }
 
+// WithExecuteQueryParts sends the supplied Query Service response parts instead
+// of the built-in query results.
+func WithExecuteQueryParts(parts ...*Ydb_Query.ExecuteQueryResponsePart) ServerOption {
+	return func(m *server) {
+		m.executeQueryParts = parts
+	}
+}
+
 // server is a local gRPC mock (Discovery + Table + Query).
 type server struct {
 	listener   net.Listener
@@ -65,6 +84,7 @@ type server struct {
 	tableSessionID atomic.Uint64
 
 	clusterNodeIDs []uint32
+	listEndpoints  listEndpointsFunc
 
 	// nodeShutdownSignal unblocks AttachSession handlers waiting to send a
 	// NodeShutdown hint (see TriggerNodeShutdown).
@@ -85,6 +105,7 @@ type server struct {
 	// send to simulate network latency between stream parts in benchmarks.
 	executeQueryPartDelay time.Duration
 	executeQuery          func(context.Context) error
+	executeQueryParts     []*Ydb_Query.ExecuteQueryResponsePart
 
 	// bulkUpsertFailFirst is the number of initial BulkUpsert calls that return
 	// bulkUpsertFailStatus before succeeding.
@@ -190,15 +211,22 @@ type discoverySrv struct {
 	Ydb_Discovery_V1.UnimplementedDiscoveryServiceServer
 
 	endpoints []*Ydb_Discovery.EndpointInfo
+	prepare   listEndpointsFunc
 }
 
 func (m *discoverySrv) ListEndpoints(
-	_ context.Context,
-	_ *Ydb_Discovery.ListEndpointsRequest,
+	ctx context.Context,
+	req *Ydb_Discovery.ListEndpointsRequest,
 ) (*Ydb_Discovery.ListEndpointsResponse, error) {
 	res := &Ydb_Discovery.ListEndpointsResult{
 		Endpoints:    m.endpoints,
 		SelfLocation: "",
+	}
+	if m.prepare != nil {
+		res = proto.CloneOf(res)
+		if err := m.prepare(ctx, req, res); err != nil {
+			return nil, err
+		}
 	}
 
 	return &Ydb_Discovery.ListEndpointsResponse{
@@ -236,7 +264,9 @@ func (m *tableSrv) DeleteSession(
 	_ context.Context,
 	_ *Ydb_Table.DeleteSessionRequest,
 ) (*Ydb_Table.DeleteSessionResponse, error) {
-	return &Ydb_Table.DeleteSessionResponse{}, nil
+	return &Ydb_Table.DeleteSessionResponse{
+		Operation: &Ydb_Operations.Operation{Ready: true, Status: Ydb.StatusIds_SUCCESS},
+	}, nil
 }
 
 func (m *tableSrv) KeepAlive(
@@ -365,6 +395,15 @@ func (m *querySrv) ExecuteQuery(
 			return err
 		}
 	}
+	if m.mock.executeQueryParts != nil {
+		for _, part := range m.mock.executeQueryParts {
+			if err := stream.Send(part); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	}
 
 	if isCommitQuery(req) && m.mock.executeQueryBehavior != executeQueryBehaviorDefault {
 		return m.executeCommitQuery(req, stream)
@@ -475,30 +514,36 @@ func projectionColumn(literal, name string) (*Ydb.Column, *Ydb.Value) {
 }
 
 func int32Column(name string, value int32) (*Ydb.Column, *Ydb.Value) {
-	return &Ydb.Column{
-			Name: name,
-			Type: &Ydb.Type{Type: &Ydb.Type_TypeId{TypeId: Ydb.Type_INT32}},
-		}, &Ydb.Value{
-			Value: &Ydb.Value_Int32Value{Int32Value: value},
-		}
+	column := &Ydb.Column{
+		Name: name,
+		Type: &Ydb.Type{Type: &Ydb.Type_TypeId{TypeId: Ydb.Type_INT32}},
+	}
+
+	return column, &Ydb.Value{
+		Value: &Ydb.Value_Int32Value{Int32Value: value},
+	}
 }
 
 func utf8Column(name, value string) (*Ydb.Column, *Ydb.Value) {
-	return &Ydb.Column{
-			Name: name,
-			Type: &Ydb.Type{Type: &Ydb.Type_TypeId{TypeId: Ydb.Type_UTF8}},
-		}, &Ydb.Value{
-			Value: &Ydb.Value_TextValue{TextValue: value},
-		}
+	column := &Ydb.Column{
+		Name: name,
+		Type: &Ydb.Type{Type: &Ydb.Type_TypeId{TypeId: Ydb.Type_UTF8}},
+	}
+
+	return column, &Ydb.Value{
+		Value: &Ydb.Value_TextValue{TextValue: value},
+	}
 }
 
 func bytesColumn(name string, value []byte) (*Ydb.Column, *Ydb.Value) {
-	return &Ydb.Column{
-			Name: name,
-			Type: &Ydb.Type{Type: &Ydb.Type_TypeId{TypeId: Ydb.Type_STRING}},
-		}, &Ydb.Value{
-			Value: &Ydb.Value_BytesValue{BytesValue: value},
-		}
+	column := &Ydb.Column{
+		Name: name,
+		Type: &Ydb.Type{Type: &Ydb.Type_TypeId{TypeId: Ydb.Type_STRING}},
+	}
+
+	return column, &Ydb.Value{
+		Value: &Ydb.Value_BytesValue{BytesValue: value},
+	}
 }
 
 func select42ResultSet() *Ydb.ResultSet {
@@ -607,6 +652,7 @@ func Server(tb testing.TB, opts ...ServerOption) *server {
 
 	Ydb_Discovery_V1.RegisterDiscoveryServiceServer(m.grpcServer, &discoverySrv{
 		endpoints: discoveryEndpoints(host, uint32(port), nodeIDs),
+		prepare:   m.listEndpoints,
 	})
 	Ydb_Table_V1.RegisterTableServiceServer(m.grpcServer, &tableSrv{mock: m})
 	Ydb_Query_V1.RegisterQueryServiceServer(m.grpcServer, &querySrv{mock: m})

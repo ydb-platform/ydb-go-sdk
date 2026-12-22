@@ -195,7 +195,7 @@ func (c *Client) ExecuteScript(
 			ctx,
 			c.config.OperationTimeout(),
 			c.config.OperationCancelAfter(),
-			operation.ModeSync,
+			operation.ModeAsync, // the server rejects a sync script execution
 		),
 	}
 
@@ -360,14 +360,19 @@ func (c *Client) withDefaultRetryOptions(opts ...retry.Option) []retry.Option {
 }
 
 func (c *Client) withDefaultExecuteOptions(opts ...options.Execute) []options.Execute {
-	if !c.config.DefaultIdempotent() {
+	if c.config.DefaultArrowDecoder() == nil && !c.config.DefaultIdempotent() {
 		return opts
 	}
 
-	return append(
-		[]options.Execute{options.WithIdempotent(true)},
-		opts...,
-	)
+	var defaults []options.Execute
+	if decoder := c.config.DefaultArrowDecoder(); decoder != nil {
+		defaults = append(defaults, options.WithResultFormatArrow(decoder))
+	}
+	if c.config.DefaultIdempotent() {
+		defaults = append(defaults, options.WithIdempotent(true))
+	}
+
+	return append(defaults, opts...)
 }
 
 func (c *Client) Do(ctx context.Context, op query.Operation, opts ...options.DoOption) (finalErr error) {
@@ -794,6 +799,8 @@ func CreateSession(ctx context.Context, client Ydb_Query_V1.QueryServiceClient, 
 		}
 
 		s.lazyTx = cfg.LazyTx()
+		s.databaseIdentity = cfg.DatabaseIdentity()
+		s.defaultArrowDecoder = cfg.DefaultArrowDecoder()
 
 		return s, nil
 	})
@@ -811,6 +818,9 @@ func New(ctx context.Context, cc grpc.ClientConnInterface, cfg *config.Config) (
 	defer onDone()
 
 	client := Ydb_Query_V1.NewQueryServiceClient(cc)
+	if cfg.ProtoWireDecoding() {
+		client = WireQueryClient(client)
+	}
 
 	return newWithQueryServiceClient(ctx, client, cc, cfg)
 }
@@ -843,6 +853,7 @@ func newWithQueryServiceClient(ctx context.Context,
 
 			s, err := createSession(ctx, client,
 				WithConn(cc),
+				withProtoWireDecoding(cfg.ProtoWireDecoding()),
 				WithDeleteTimeout(cfg.SessionDeleteTimeout()),
 				WithPoolName(cfg.PoolName()),
 				WithRegisterCloseCancel(c.registerCloseCancel),
@@ -853,6 +864,8 @@ func newWithQueryServiceClient(ctx context.Context,
 			}
 
 			s.lazyTx = cfg.LazyTx()
+			s.databaseIdentity = cfg.DatabaseIdentity()
+			s.defaultArrowDecoder = cfg.DefaultArrowDecoder()
 
 			return s, nil
 		}),
@@ -956,9 +969,10 @@ func createImplicitSessionPool(ctx context.Context,
 			}
 
 			return &Session{
-				Core:   core,
-				trace:  cfg.Trace(),
-				client: c,
+				Core:             core,
+				trace:            cfg.Trace(),
+				client:           c,
+				databaseIdentity: cfg.DatabaseIdentity(),
 			}, nil
 		}),
 	)

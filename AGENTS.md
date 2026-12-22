@@ -27,7 +27,7 @@ On **"update memory bank"** — review all core files in [`.agents/context/READM
 | Topic | File |
 |-------|------|
 | Style, API boundaries, dependencies | [`.agents/rules/coding-standards.md`](.agents/rules/coding-standards.md) |
-| Unit vs integration tests, local YDB | [`.agents/rules/testing.md`](.agents/rules/testing.md) |
+| Before adding tests or examples, check placement and Arcadia compatibility | [`.agents/rules/testing.md`](.agents/rules/testing.md) |
 | Changelog requirements | [`.agents/rules/changelog.md`](.agents/rules/changelog.md) |
 | Issue-first workflow, user boundaries | [`.agents/rules/workflow.md`](.agents/rules/workflow.md) |
 | Local dev, devcontainer, CI commands | [`.agents/rules/environment.md`](.agents/rules/environment.md) |
@@ -38,7 +38,7 @@ On **"update memory bank"** — review all core files in [`.agents/context/READM
 - Match style in the touched package; do not reformat unrelated code.
 - New PRs must not add complexity to production/runtime code; tests and test harnesses are exempt. If runtime complexity is unavoidable, the PR must categorically justify why the task or problem cannot be solved without adding complexity and why simpler alternatives are insufficient.
 - Do **not** change `go.mod` / `go.sum` unless the task requires it.
-- User-facing PRs need a `CHANGELOG.md` entry at the top (or `no changelog` label) — see `changelog.md`.
+- User-facing PRs need a new fragment in `changelog.d/` (or `no changelog` label) — see `changelog.md`.
 - Non-trivial changes: discuss in a GitHub issue first ([`CONTRIBUTING.md`](CONTRIBUTING.md)).
 
 ## Done when

@@ -189,10 +189,11 @@ func TestAlterTableOptions(t *testing.T) {
 			Compression:  ColumnFamilyCompressionLZ4,
 			KeepInMemory: FeatureEnabled,
 		}
-		opt := WithAlterColumnFamilies(cf)
+		opt := WithAddColumnFamilies(cf)
 		req := Ydb_Table.AlterTableRequest{}
 		opt.ApplyAlterTableOption((*AlterTableDesc)(&req))
 		if len(req.GetAddColumnFamilies()) != 1 ||
+			len(req.GetAlterColumnFamilies()) != 0 ||
 			req.GetAddColumnFamilies()[0].GetName() != cf.Name ||
 			req.GetAddColumnFamilies()[0].GetData().GetMedia() != cf.Data.Media ||
 			req.GetAddColumnFamilies()[0].GetCompression() != cf.Compression.toYDB() ||
@@ -208,11 +209,12 @@ func TestAlterTableOptions(t *testing.T) {
 		opt := WithAlterColumnFamilies(cf)
 		req := Ydb_Table.AlterTableRequest{}
 		opt.ApplyAlterTableOption((*AlterTableDesc)(&req))
-		if len(req.GetAddColumnFamilies()) != 1 ||
-			req.GetAddColumnFamilies()[0].GetName() != cf.Name ||
-			req.GetAddColumnFamilies()[0].GetData() != nil ||
-			req.GetAddColumnFamilies()[0].GetCompression() != cf.Compression.toYDB() ||
-			req.GetAddColumnFamilies()[0].GetKeepInMemory() != Ydb.FeatureFlag_STATUS_UNSPECIFIED {
+		if len(req.GetAlterColumnFamilies()) != 1 ||
+			len(req.GetAddColumnFamilies()) != 0 ||
+			req.GetAlterColumnFamilies()[0].GetName() != cf.Name ||
+			req.GetAlterColumnFamilies()[0].GetData() != nil ||
+			req.GetAlterColumnFamilies()[0].GetCompression() != cf.Compression.toYDB() ||
+			req.GetAlterColumnFamilies()[0].GetKeepInMemory() != Ydb.FeatureFlag_STATUS_UNSPECIFIED {
 			t.Errorf("Alter table options is not as expected")
 		}
 	}

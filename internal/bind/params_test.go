@@ -373,6 +373,18 @@ func TestToValue(t *testing.T) {
 		},
 		{
 			name: xtest.CurrentFileLine(),
+			src:  [4]byte{1, 2, 3, 4},
+			dst:  value.BytesValue([]byte{1, 2, 3, 4}),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
+			src:  func(v [4]byte) *[4]byte { return &v }([4]byte{1, 2, 3, 4}),
+			dst:  value.OptionalValue(value.BytesValue([]byte{1, 2, 3, 4})),
+			err:  nil,
+		},
+		{
+			name: xtest.CurrentFileLine(),
 			src:  [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
 			dst:  nil,
 			err:  value.ErrIssue1501BadUUID,
@@ -1360,7 +1372,7 @@ func asUUIDUsingReflect(v any) (value.Value, bool) {
 			return value.NullValue(types.UUID), false
 		}
 
-		return value.OptionalValue(value.Uuid(*(v.(*uuid.UUID)))), true
+		return value.OptionalValue(value.Uuid(*v.(*uuid.UUID))), true
 	}
 
 	return nil, false
@@ -1537,6 +1549,16 @@ func TestSQLNullTypes(t *testing.T) {
 			name:     "sql.Null[[]byte] invalid",
 			src:      sql.Null[[]byte]{V: nil, Valid: false},
 			expected: value.NullValue(types.Bytes),
+		},
+		{
+			name:     "sql.Null[uuid.UUID] valid",
+			src:      sql.Null[uuid.UUID]{V: uuid.UUID{1, 2, 3}, Valid: true},
+			expected: value.OptionalValue(value.Uuid(uuid.UUID{1, 2, 3})),
+		},
+		{
+			name:     "sql.Null[uuid.UUID] invalid",
+			src:      sql.Null[uuid.UUID]{V: uuid.UUID{}, Valid: false},
+			expected: value.NullValue(types.UUID),
 		},
 	}
 

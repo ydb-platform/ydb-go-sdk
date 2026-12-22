@@ -1,25 +1,40 @@
 name: changelog
 on:
-  pull_request_target:
+  pull_request:
+    types: [opened, reopened, synchronize, labeled, unlabeled]
 jobs:
   changelog:
     name: changelog
     permissions:
-      checks: write
       contents: read
-      pull-requests: read
     concurrency:
       group: changelog-${{ github.ref }}
       cancel-in-progress: true
     if: (!contains(github.event.pull_request.labels.*.name, 'no changelog'))
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout sources
-        uses: actions/checkout@v4
-
-      - name: Changelog updated
-        uses: Zomzog/changelog-checker@v1.3.0
+      - uses: actions/checkout@v4
         with:
-          fileName: CHANGELOG.md
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check new changelog fragments
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          changes=$(git diff --name-status --no-renames HEAD^1 HEAD -- CHANGELOG.md changelog.d)
+          if [[ -z "$changes" ]]; then
+            echo "Add a new changelog.d/$PR_NUMBER.feature.md or changelog.d/$PR_NUMBER.bugfix.md file. See CONTRIBUTING.md."
+            exit 1
+          fi
+          fragment="^changelog\.d/($PR_NUMBER|\+[0-9a-f]+)\.(feature|bugfix)(\.[1-9][0-9]*)?\.md$"
+          while IFS=$'\t' read -r status path; do
+            if [[ "$status" != A || ! "$path" =~ $fragment ]]; then
+              echo "Unexpected change to $path. Add a new fragment for PR #$PR_NUMBER, such as changelog.d/$PR_NUMBER.bugfix.md. See CONTRIBUTING.md."
+              exit 1
+            fi
+            if [[ -L "$path" || ! -f "$path" ]] || ! grep -q '[^[:space:]]' "$path" ||
+               grep -Eq '^[[:space:]]*(#+|[-*+])([[:space:]]|$)' "$path"; then
+              echo "$path must contain a change description without a heading or bullet."
+              exit 1
+            fi
+          done <<< "$changes"

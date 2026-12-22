@@ -79,6 +79,39 @@ func TestDriverConnectionMetricsDisabled(t *testing.T) {
 	require.Nil(t, tracer.OnConnBan(trace.DriverConnBanStartInfo{}))
 }
 
+func TestDriverBalancerEndpointMetrics(t *testing.T) {
+	registry := newRecordingRegistry()
+	tracer := driver(recordingConfig{
+		registry: registry,
+		details:  trace.DriverBalancerEvents,
+	})
+	update := func(endpoints ...trace.EndpointInfo) {
+		done := tracer.OnBalancerUpdate(trace.DriverBalancerUpdateStartInfo{})
+		require.NotNil(t, done)
+		done(trace.DriverBalancerUpdateDoneInfo{Endpoints: endpoints})
+	}
+	zoneA := map[string]string{"az": "zone-a"}
+	zoneB := map[string]string{"az": "zone-b"}
+
+	require.Equal(t, "gauge", registry.kinds["driver.balancer.endpoints"])
+	require.Equal(t, []string{"az"}, registry.labelNames["driver.balancer.endpoints"])
+
+	update(
+		endpoint.New("node1:2135", endpoint.WithLocation("zone-a")),
+		endpoint.New("node2:2135", endpoint.WithLocation("zone-a")),
+		endpoint.New("node3:2135", endpoint.WithLocation("zone-b")),
+	)
+	require.Equal(t, float64(2), registry.value("driver.balancer.endpoints", zoneA))
+	require.Equal(t, float64(1), registry.value("driver.balancer.endpoints", zoneB))
+
+	update(endpoint.New("node1:2135", endpoint.WithLocation("zone-a")))
+	require.Equal(t, float64(1), registry.value("driver.balancer.endpoints", zoneA))
+	require.Zero(t, registry.value("driver.balancer.endpoints", zoneB))
+
+	update()
+	require.Zero(t, registry.value("driver.balancer.endpoints", zoneA))
+}
+
 type recordingRegistry struct {
 	mu         sync.Mutex
 	kinds      map[string]string
@@ -133,6 +166,20 @@ func (r *recordingRegistry) value(path string, labels map[string]string) float64
 	return r.values[r.key(path, labels)]
 }
 
+func (r *recordingRegistry) series(path string) map[string]float64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	series := make(map[string]float64)
+	for key, value := range r.values {
+		if key == path || strings.HasPrefix(key, path+",") {
+			series[key] = value
+		}
+	}
+
+	return series
+}
+
 type recordingCounter struct {
 	registry *recordingRegistry
 	path     string
@@ -178,11 +225,15 @@ func (v recordingGaugeVec) With(labels map[string]string) Gauge {
 type recordingConfig struct {
 	registry *recordingRegistry
 	system   string
-	details  trace.Details
+	details  trace.Detailer
 }
 
 func (c recordingConfig) Details() trace.Details {
-	return c.details
+	if c.details == nil {
+		return 0
+	}
+
+	return c.details.Details()
 }
 
 func (c recordingConfig) WithSystem(system string) Config {

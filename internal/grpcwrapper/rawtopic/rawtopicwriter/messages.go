@@ -324,7 +324,7 @@ func (r *WriteResult) GetAcks() (res traceAck) {
 			res.SeqNoMax = ack.SeqNo
 		}
 
-		if ack.MessageWriteStatus.WrittenOffset < res.SeqNoMin {
+		if ack.MessageWriteStatus.WrittenOffset < res.WrittenOffsetMin {
 			res.WrittenOffsetMin = ack.MessageWriteStatus.WrittenOffset
 		} else if ack.MessageWriteStatus.WrittenOffset > res.WrittenOffsetMax {
 			res.WrittenOffsetMax = ack.MessageWriteStatus.WrittenOffset

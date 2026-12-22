@@ -8,6 +8,7 @@ import (
 	"io"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ydb-platform/ydb-go-genproto/Ydb_Query_V1"
@@ -15,13 +16,16 @@ import (
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Issue"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Query"
 
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/arrow"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/result"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/querytimestamp"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/stack"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/stats"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/types"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xiter"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xsync"
 	"github.com/ydb-platform/ydb-go-sdk/v3/query"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
@@ -35,29 +39,61 @@ var (
 
 type (
 	materializedResult struct {
-		resultSets []result.Set
-		idx        int
+		resultSets      []result.Set
+		idx             int
+		commitTimestamp *query.VirtualTimestamp
+		closeArrow      func()
 	}
 	streamResult struct {
-		stream         Ydb_Query_V1.QueryService_ExecuteQueryClient
-		lastErr        error
-		onClose        func()
-		lastPart       *Ydb_Query.ExecuteQueryResponsePart
-		resultSetIndex int64
-		trace          *trace.Query
-		statsCallback  func(queryStats stats.QueryStats)
-		issuesCallback func(issues []*Ydb_Issue.IssueMessage)
-		onNextPartErr  []func(err error)
-		onTxMeta       []func(txMeta *Ydb_Query.TransactionMeta)
-		closeTimeout   time.Duration
+		stream                   Ydb_Query_V1.QueryService_ExecuteQueryClient
+		lastErr                  xsync.Value[error]
+		onClose                  func()
+		lastPart                 *Ydb_Query.ExecuteQueryResponsePart
+		lastWirePart             *wirePart
+		databaseIdentity         *querytimestamp.Identity
+		pendingTimestamp         atomic.Pointer[Ydb.VirtualTimestamp]
+		commitTimestamp          atomic.Pointer[query.VirtualTimestamp]
+		commitTimestampCallbacks []func(*query.VirtualTimestamp)
+		resultSetIndex           int64
+		trace                    *trace.Query
+		statsCallback            func(queryStats stats.QueryStats)
+		issuesCallback           func(issues []*Ydb_Issue.IssueMessage)
+		onNextPartErr            []func(err error)
+		onTxMeta                 []func(txMeta *Ydb_Query.TransactionMeta)
+		closeTimeout             time.Duration
 		// streamCancel cancels the gRPC context that backs stream.Recv(). It
 		// is wired up by execute() to point at the executeCtx CancelFunc and
 		// invoked on demand from nextPart so that a Recv blocked on the wire
 		// can be unblocked when the caller's ctx is cancelled mid-flight.
-		streamCancel context.CancelFunc
+		streamCancel       context.CancelFunc
+		arrowDecoder       arrow.Decoder
+		arrowBatches       []arrow.Batch
+		retainArrowBatches bool
 	}
 	resultOption func(s *streamResult)
 )
+
+func (r *streamResult) CommitTimestamp() *query.VirtualTimestamp {
+	return r.commitTimestamp.Load()
+}
+
+func (r *materializedResult) CommitTimestamp() *query.VirtualTimestamp {
+	return r.commitTimestamp
+}
+
+func withStreamResultIdentity(identity *querytimestamp.Identity) resultOption {
+	return func(r *streamResult) {
+		r.databaseIdentity = identity
+	}
+}
+
+func withStreamResultCommitTimestampCallback(callback func(*query.VirtualTimestamp)) resultOption {
+	return func(r *streamResult) {
+		if callback != nil {
+			r.commitTimestampCallbacks = append(r.commitTimestampCallbacks, callback)
+		}
+	}
+}
 
 func rangeResultSets(ctx context.Context, r result.Result) xiter.Seq2[result.Set, error] {
 	return func(yield func(result.Set, error) bool) {
@@ -85,6 +121,10 @@ func (r *streamResult) ResultSets(ctx context.Context) xiter.Seq2[result.Set, er
 }
 
 func (r *materializedResult) Close(ctx context.Context) error {
+	if r.closeArrow != nil {
+		r.closeArrow()
+	}
+
 	return nil
 }
 
@@ -98,6 +138,12 @@ func (r *materializedResult) NextResultSet(ctx context.Context) (result.Set, err
 	}()
 
 	return r.resultSets[r.idx], nil
+}
+
+func withArrowDecoder(decoder arrow.Decoder) resultOption {
+	return func(s *streamResult) {
+		s.arrowDecoder = decoder
+	}
 }
 
 func withStreamResultTrace(t *trace.Query) resultOption {
@@ -208,7 +254,7 @@ func newResult(
 		return nil, xerrors.WithStackTrace(r.notifyNextPartErr(ctx, err))
 	}
 
-	part, err := r.nextPart(ctx)
+	part, wire, err := r.nextPart(ctx)
 	if err != nil {
 		if xerrors.Is(err, io.EOF) {
 			return nil, io.EOF
@@ -217,18 +263,31 @@ func newResult(
 		return nil, xerrors.WithStackTrace(err)
 	}
 
-	r.lastPart = part
+	r.lastPart, r.lastWirePart = part, wire
 
 	return &r, nil
 }
 
+func (r *streamResult) rememberError(ctx context.Context, err error) {
+	if err == nil || ctx.Err() != nil {
+		return
+	}
+	r.lastErr.Change(func(previous error) error {
+		// Close and iteration can observe the terminal RPC error and EOF concurrently.
+		if previous != nil && errors.Is(err, io.EOF) {
+			return previous
+		}
+
+		return err
+	})
+}
+
+//nolint:funlen // Keep response-part lifetime and stream error handling in one place.
 func (r *streamResult) nextPart(ctx context.Context) (
-	part *Ydb_Query.ExecuteQueryResponsePart, finishErr error,
+	part *Ydb_Query.ExecuteQueryResponsePart, wire *wirePart, finishErr error,
 ) {
 	defer func() {
-		if finishErr != nil && ctx.Err() == nil {
-			r.lastErr = finishErr
-		}
+		r.rememberError(ctx, finishErr)
 	}()
 
 	if r.trace != nil {
@@ -243,11 +302,11 @@ func (r *streamResult) nextPart(ctx context.Context) (
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		_ = r.notifyNextPartErr(ctx, ctxErr)
 
-		return nil, ctxErr
+		return nil, nil, ctxErr
 	}
 
-	if r.lastErr != nil {
-		return nil, r.lastErr
+	if err := r.lastErr.Get(); err != nil {
+		return nil, nil, err
 	}
 
 	// Forward ctx cancellation to the gRPC stream context so a Recv blocked
@@ -263,23 +322,26 @@ func (r *streamResult) nextPart(ctx context.Context) (
 		defer stop()
 	}
 
-	part, err := nextPart(r.stream)
+	if !r.retainArrowBatches {
+		r.releaseArrowBatches()
+	}
+	part, wire, err := recvQueryPart(r.stream)
 	if part != nil {
 		issues := part.GetIssues()
 		if r.issuesCallback != nil && len(issues) > 0 {
 			r.issuesCallback(issues)
 		}
 	}
+	r.captureCommitTimestamp(part, err)
 	if err != nil {
 		err = r.notifyNextPartErr(ctx, err)
 
 		if xerrors.Is(err, io.EOF) {
-			return nil, io.EOF
+			return nil, nil, io.EOF
 		}
 
-		return nil, xerrors.WithStackTrace(err)
+		return nil, nil, xerrors.WithStackTrace(err)
 	}
-
 	if txMeta := part.GetTxMeta(); txMeta != nil {
 		for _, f := range r.onTxMeta {
 			f(txMeta)
@@ -290,13 +352,34 @@ func (r *streamResult) nextPart(ctx context.Context) (
 		r.statsCallback(stats.FromQueryStats(part.GetExecStats()))
 	}
 
-	return part, nil
+	return part, wire, nil
+}
+
+func (r *streamResult) captureCommitTimestamp(part *Ydb_Query.ExecuteQueryResponsePart, err error) {
+	if err != nil {
+		// Close and row iteration can both observe the end of the stream.
+		pending := r.pendingTimestamp.Swap(nil)
+		if xerrors.Is(err, io.EOF) && pending != nil {
+			timestamp := querytimestamp.FromYDB(pending, r.databaseIdentity)
+			r.commitTimestamp.Store(timestamp)
+			for _, callback := range r.commitTimestampCallbacks {
+				callback(timestamp)
+			}
+		}
+
+		return
+	}
+	if part.GetStatus() == Ydb.StatusIds_SUCCESS {
+		r.pendingTimestamp.Store(part.GetCommitTimestamp())
+	} else {
+		r.pendingTimestamp.Store(nil)
+	}
 }
 
 func nextPart(stream Ydb_Query_V1.QueryService_ExecuteQueryClient) (
 	part *Ydb_Query.ExecuteQueryResponsePart, err error,
 ) {
-	part, err = stream.Recv()
+	part, _, err = recvQueryPart(stream)
 	if err != nil {
 		if xerrors.Is(err, io.EOF) {
 			return nil, io.EOF
@@ -308,12 +391,20 @@ func nextPart(stream Ydb_Query_V1.QueryService_ExecuteQueryClient) (
 	return part, nil
 }
 
+func (r *streamResult) canSkipDrain() bool {
+	if prefetch, ok := r.stream.(*asyncPrefetchExecuteQueryStream); ok {
+		// Transport completion can leave statistics or an error in the prefetch queue.
+		return prefetch.terminalRead.Load() || prefetch.executeCtx.Err() != nil
+	}
+
+	return r.stream != nil && r.stream.Context().Err() != nil
+}
+
 func (r *streamResult) Close(ctx context.Context) (finalErr error) {
 	defer r.onClose()
+	defer r.releaseArrowBatches()
 
-	if r.stream != nil && r.stream.Context().Err() != nil {
-		// Stream already torn down (EOF, per-call ctx cancel, or prior Close).
-		// onClose runs via defer; nothing left to drain.
+	if r.canSkipDrain() {
 		return nil
 	}
 
@@ -340,7 +431,7 @@ func (r *streamResult) Close(ctx context.Context) (finalErr error) {
 			return r.notifyNextPartErr(ctx, ctxErr)
 		}
 
-		_, err := r.nextPart(ctx)
+		_, _, err := r.nextPart(ctx)
 		if err != nil {
 			if xerrors.Is(err, io.EOF) {
 				return nil
@@ -357,9 +448,7 @@ func (r *streamResult) Close(ctx context.Context) (finalErr error) {
 
 func (r *streamResult) nextResultSet(ctx context.Context) (_ *resultSet, finishErr error) {
 	defer func() {
-		if finishErr != nil && ctx.Err() == nil {
-			r.lastErr = finishErr
-		}
+		r.rememberError(ctx, finishErr)
 	}()
 
 	nextResultSetIndex := r.resultSetIndex + 1
@@ -372,13 +461,16 @@ func (r *streamResult) nextResultSet(ctx context.Context) (_ *resultSet, finishE
 			r.resultSetIndex = resultSetIndex
 			rs := newResultSet(r.nextPartFunc(ctx, nextResultSetIndex), r.lastPart)
 			rs.notifyError = r.notifyNextPartErr
+			rs.decodeArrow = r.decodeArrowBatches
+			rs.wirePart = r.lastWirePart
+			rs.wireSource = r
 
 			return rs, nil
 		}
 		if r.stream == nil {
 			return nil, io.EOF
 		}
-		part, err := r.nextPart(ctx)
+		part, wire, err := r.nextPart(ctx)
 		if err != nil {
 			if xerrors.Is(err, io.EOF) {
 				return nil, io.EOF
@@ -396,7 +488,7 @@ func (r *streamResult) nextResultSet(ctx context.Context) (_ *resultSet, finishE
 				part.GetResultSetIndex(), r.resultSetIndex, errWrongNextResultSetIndex,
 			))
 		}
-		r.lastPart = part
+		r.lastPart, r.lastWirePart = part, wire
 		r.resultSetIndex = part.GetResultSetIndex()
 	}
 }
@@ -413,7 +505,7 @@ func (r *streamResult) nextPartFunc(
 		if r.stream == nil {
 			return nil, io.EOF
 		}
-		part, err := r.nextPart(ctx)
+		part, wire, err := r.nextPart(ctx)
 		if err != nil {
 			if xerrors.Is(err, io.EOF) {
 				return nil, io.EOF
@@ -421,7 +513,7 @@ func (r *streamResult) nextPartFunc(
 
 			return nil, xerrors.WithStackTrace(err)
 		}
-		r.lastPart = part
+		r.lastPart, r.lastWirePart = part, wire
 		if part.GetResultSetIndex() > nextResultSetIndex {
 			return nil, xerrors.WithStackTrace(fmt.Errorf(
 				"result set (index=%d) receive part (index=%d) for next result set: %w (%w)",
@@ -517,7 +609,9 @@ func exactlyOneResultSetFromResult(ctx context.Context, r result.Result) (rs res
 	return MaterializedResultSet(rs.Index(), rs.Columns(), rs.ColumnTypes(), rows), nil
 }
 
+//nolint:funlen // Group result sets and transfer Arrow batch ownership together.
 func resultToMaterializedResult(ctx context.Context, r *streamResult) (result.Result, error) {
+	r.retainArrowBatches = true
 	type resultSet struct {
 		rows    []query.Row
 		columns []*Ydb.Column
@@ -532,13 +626,29 @@ func resultToMaterializedResult(ctx context.Context, r *streamResult) (result.Re
 			rs.columns = r.lastPart.GetResultSet().GetColumns()
 		}
 
-		for i := range r.lastPart.GetResultSet().GetRows() {
-			rs.rows = append(rs.rows, NewRow(rs.columns, r.lastPart.GetResultSet().GetRows()[i]))
+		if r.lastPart.GetResultSet().GetFormat() == Ydb.ResultSet_FORMAT_ARROW {
+			batches, err := r.decodeArrowBatches(ctx, rs.columns, r.lastPart.GetResultSet())
+			if err != nil {
+				return nil, xerrors.WithStackTrace(r.notifyNextPartErr(ctx, err))
+			}
+			for _, data := range batches {
+				for i := range data.rows {
+					rs.rows = append(rs.rows, &data.rows[i])
+				}
+			}
+		} else if r.lastWirePart != nil {
+			for i := 0; i < r.lastWirePart.RowCount(); i++ {
+				rs.rows = append(rs.rows, r.lastWirePart.row(i, rs.columns))
+			}
+		} else {
+			for i := range r.lastPart.GetResultSet().GetRows() {
+				rs.rows = append(rs.rows, NewRow(rs.columns, r.lastPart.GetResultSet().GetRows()[i]))
+			}
 		}
 		resultSetByIndex[curIndex] = rs
 
 		var err error
-		r.lastPart, err = r.nextPart(ctx)
+		r.lastPart, r.lastWirePart, err = r.nextPart(ctx)
 		if err != nil {
 			if xerrors.Is(err, io.EOF) {
 				break
@@ -565,6 +675,8 @@ func resultToMaterializedResult(ctx context.Context, r *streamResult) (result.Re
 	})
 
 	return &materializedResult{
-		resultSets: resultSets,
+		resultSets:      resultSets,
+		commitTimestamp: r.CommitTimestamp(),
+		closeArrow:      r.takeArrowBatches(),
 	}, nil
 }
