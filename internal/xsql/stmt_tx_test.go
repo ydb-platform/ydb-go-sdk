@@ -108,8 +108,9 @@ func forEachStmtCall(
 				if err != nil {
 					return err
 				}
+				defer func() { _ = rows.Close() }()
 
-				return rows.Close()
+				return rows.Err()
 			},
 		} {
 			t.Run(engine.String()+"/"+name, func(t *testing.T) {
