@@ -7,10 +7,11 @@ metadata, commits, transactional reads and writes, and autoscaling settings.
 From the repository root, with a local YDB instance:
 
 ```sh
-go run ./examples/ydb_tech/topic
+bash examples/ydb_tech/topic/run.sh
 ```
 
 `YDB_CONNECTION_STRING` defaults to `grpc://localhost:2136/local`.
 Topics have unique names and are removed on completion. The run has a two-minute deadline.
-The client offset scenario uses an in-memory store; replace it with persistent storage
-when offsets must survive a process restart.
+The client offset scenario stores the next offset for each topic and partition
+in a separate YDB table. The example creates temporary tables for offsets and
+interrupted batch processing and drops them during cleanup.
