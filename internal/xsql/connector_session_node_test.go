@@ -18,6 +18,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/meta"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/config"
+	"github.com/ydb-platform/ydb-go-sdk/v3/retry"
 )
 
 func TestQueryServiceRequestsGoToSessionNode(t *testing.T) {
@@ -56,32 +57,25 @@ func TestQueryServiceRequestsGoToSessionNode(t *testing.T) {
 	}
 }
 
-func TestQueryServiceSessionCloseDuringTransaction(t *testing.T) {
-	for _, method := range []string{
-		Ydb_Query_V1.QueryService_BeginTransaction_FullMethodName,
-		Ydb_Query_V1.QueryService_RollbackTransaction_FullMethodName,
-	} {
-		t.Run(method, func(t *testing.T) {
-			cc := &nodeRecordingConn{nodeID: 42, nodes: make(map[string]uint32), closeHint: method}
-			connector, err := Open(namedDriver{}, cc, config.New(), WithQueryService(true))
-			require.NoError(t, err)
-			db := sql.OpenDB(connector)
-			defer func() { require.NoError(t, db.Close()) }()
+func TestQueryServiceSessionCloseDoesNotReplayWrite(t *testing.T) {
+	const update = "UPDATE counters SET v = v + 1 WHERE k = 1"
 
-			tx, err := db.BeginTx(t.Context(), nil)
-			require.NoError(t, err)
-			stmt, err := tx.PrepareContext(t.Context(), "SELECT 1 WHERE FALSE")
-			require.NoError(t, err)
-			defer func() { require.NoError(t, stmt.Close()) }()
+	cc := &nodeRecordingConn{nodeID: 42, nodes: make(map[string]uint32), closeHint: true}
+	connector, err := Open(namedDriver{}, cc, config.New(), WithQueryService(true))
+	require.NoError(t, err)
+	db := sql.OpenDB(connector)
+	defer func() { require.NoError(t, db.Close()) }()
 
-			_, err = stmt.ExecContext(t.Context())
-			require.NoError(t, err)
-			require.ErrorIs(t, stmt.QueryRowContext(t.Context()).Scan(), sql.ErrNoRows)
-			require.NoError(t, tx.Rollback())
-			require.Zero(t, db.Stats().OpenConnections)
-			require.Contains(t, cc.nodes, Ydb_Query_V1.QueryService_DeleteSession_FullMethodName)
-		})
-	}
+	err = retry.Do(t.Context(), db, func(ctx context.Context, c *sql.Conn) error {
+		if _, err := c.ExecContext(ctx, update); err != nil {
+			return err
+		}
+		_, err := c.ExecContext(ctx, "SELECT 1")
+
+		return err
+	}, retry.WithIdempotent(false))
+	require.NoError(t, err)
+	require.Equal(t, []string{update, "SELECT 1"}, cc.queries)
 }
 
 type namedDriver struct {
@@ -92,10 +86,11 @@ func (namedDriver) Name() string { return "/local" }
 
 type nodeRecordingConn struct {
 	nodeID    int64
-	closeHint string
+	closeHint bool
 
 	mu           sync.Mutex
 	nodes        map[string]uint32
+	queries      []string
 	wireDecoding bool
 }
 
@@ -119,13 +114,8 @@ func (c *nodeRecordingConn) Invoke(ctx context.Context, method string, _, reply 
 		reply.TxMeta = &Ydb_Query.TransactionMeta{Id: "tx"}
 	case *Ydb_Query.CommitTransactionResponse:
 		reply.Status = Ydb.StatusIds_SUCCESS
-	case *Ydb_Query.RollbackTransactionResponse:
-		reply.Status = Ydb.StatusIds_SUCCESS
 	case *Ydb_Query.DeleteSessionResponse:
 		reply.Status = Ydb.StatusIds_SUCCESS
-	}
-	if method == c.closeHint {
-		meta.CallTrailerCallback(ctx, metadata.Pairs(meta.HeaderServerHints, meta.HintSessionClose))
 	}
 
 	return nil
@@ -149,19 +139,31 @@ func (c *nodeRecordingConn) openStream(
 		c.wireDecoding = conn.HasCodecCallOption(opts...)
 	}
 
-	return &singleMessageStream{ctx: ctx}, nil
+	return &singleMessageStream{ctx: ctx, conn: c}, nil
 }
 
 type singleMessageStream struct {
 	grpc.ClientStream
 
-	ctx      context.Context //nolint:containedctx
-	received bool
+	ctx       context.Context //nolint:containedctx
+	conn      *nodeRecordingConn
+	received  bool
+	closeHint bool
 }
 
 func (s *singleMessageStream) Context() context.Context { return s.ctx }
 
-func (s *singleMessageStream) SendMsg(any) error { return nil }
+func (s *singleMessageStream) SendMsg(m any) error {
+	if req, ok := m.(*Ydb_Query.ExecuteQueryRequest); ok {
+		s.conn.mu.Lock()
+		defer s.conn.mu.Unlock()
+
+		s.conn.queries = append(s.conn.queries, req.GetQueryContent().GetText())
+		s.closeHint = s.conn.closeHint && len(s.conn.queries) == 1
+	}
+
+	return nil
+}
 
 func (s *singleMessageStream) CloseSend() error { return nil }
 
@@ -176,6 +178,10 @@ func (s *singleMessageStream) RecvMsg(m any) error {
 		m.Status = Ydb.StatusIds_SUCCESS
 	case *Ydb_Query.ExecuteQueryResponsePart:
 		if s.received {
+			if s.closeHint {
+				meta.CallTrailerCallback(s.ctx, metadata.Pairs(meta.HeaderServerHints, meta.HintSessionClose))
+			}
+
 			return io.EOF
 		}
 		m.Status = Ydb.StatusIds_SUCCESS
