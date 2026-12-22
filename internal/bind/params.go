@@ -81,8 +81,9 @@ func wrapWithNulls(valid bool, val value.Value, t types.Type) value.Value {
 	return value.NullValue(t)
 }
 
-func isSQLNullGeneric(t reflect.Type) bool {
-	return t.PkgPath() == sqlPackagePath && strings.HasPrefix(t.Name(), "Null[")
+func isSQLNullGeneric(rv reflect.Value) bool {
+	return rv.Kind() == reflect.Struct && strings.HasPrefix(rv.Type().String(), "sql.Null[") &&
+		rv.FieldByName("V").IsValid() && rv.FieldByName("Valid").Kind() == reflect.Bool
 }
 
 func asSQLNullGeneric(rv reflect.Value, inCollection bool) (value.Value, error) {
@@ -112,31 +113,35 @@ func asSQLNullGeneric(rv reflect.Value, inCollection bool) (value.Value, error) 
 	return value.NullValue(typ), nil
 }
 
-func nilValuerValue(t reflect.Type) value.Value {
+func sqlNullPointerValue(p reflect.Value) value.Value {
+	t := p.Type().Elem()
 	if t.PkgPath() != sqlPackagePath {
 		return value.LiteralNullValue()
 	}
 
-	zero := reflect.Zero(t).Interface()
-	if _, ok := zero.(sql.NullByte); ok {
-		return value.NullValue(types.Uint8)
+	rv := p.Elem()
+	if !rv.IsValid() {
+		rv = reflect.Zero(t)
 	}
-	if v, ok := asSQLNull(zero); ok {
+	if b, ok := rv.Interface().(sql.NullByte); ok {
+		return wrapWithNulls(b.Valid, value.Uint8Value(b.Byte), types.Uint8)
+	}
+	if v, ok := asSQLNull(rv.Interface()); ok {
 		return v
 	}
-	if isSQLNullGeneric(t) {
-		inner := reflect.ValueOf(zero).FieldByName("V")
+	if isSQLNullGeneric(rv) {
+		inner := rv.FieldByName("V")
 		switch inner.Interface().(type) {
 		case time.Time, uuid.UUID, []byte:
-		case driver.Valuer:
+		case driver.Valuer, json.Marshaler:
 			return value.LiteralNullValue()
 		default:
 			if reflectBaseTypes[inner.Kind()] == nil {
 				return value.LiteralNullValue()
 			}
 		}
-		if typ, err := toType(inner.Interface()); err == nil {
-			return value.NullValue(typ)
+		if v, err := asSQLNullGeneric(rv, false); err == nil {
+			return v
 		}
 	}
 
@@ -317,7 +322,7 @@ func convertValue(v any, inCollection bool) (_ value.Value, err error) {
 		return nullValue, nil
 	}
 
-	if rv := reflect.ValueOf(v); rv.Kind() == reflect.Struct && isSQLNullGeneric(rv.Type()) {
+	if rv := reflect.ValueOf(v); isSQLNullGeneric(rv) {
 		if val, err := asSQLNullGeneric(rv, inCollection); err == nil || errors.Is(err, errNilValuerInCollection) {
 			return val, err
 		}
@@ -330,7 +335,7 @@ func convertValue(v any, inCollection bool) (_ value.Value, err error) {
 				return nil, xerrors.WithStackTrace(errNilValuerInCollection)
 			}
 
-			return nilValuerValue(rv.Type().Elem()), nil
+			return sqlNullPointerValue(rv), nil
 		}
 
 		v, err = valuer.Value()
@@ -485,14 +490,17 @@ func convertValue(v any, inCollection bool) (_ value.Value, err error) {
 			}
 
 			if hasNull {
-				null := nilValuerValue(elem.Elem())
-				if itemType != nil {
+				null := sqlNullPointerValue(reflect.Zero(elem))
+				_, typed := null.Type().(types.Optional)
+				if !typed && itemType != nil {
 					null = value.NullValue(itemType)
 				}
 				for i, item := range list {
 					switch {
 					case item == nil || types.Equal(item.Type(), types.Void{}):
 						list[i] = null
+					case typed:
+						list[i] = sqlNullPointerValue(v.Index(i))
 					case types.Equal(item.Type(), itemType):
 						list[i] = value.OptionalValue(item)
 					default:

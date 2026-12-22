@@ -64,6 +64,27 @@ func TestDatabaseSQLAutoDeclareNullableArguments(t *testing.T) {
 	}
 }
 
+func TestDatabaseSQLDeclaredNullableList(t *testing.T) {
+	for _, queryService := range []bool{true, false} {
+		t.Run(fmt.Sprintf("QueryService=%v", queryService), func(t *testing.T) {
+			scope := newScope(t)
+			db := scope.SQLDriver(ydb.WithQueryService(queryService))
+			for _, items := range [][]*sql.NullByte{
+				{{Byte: 42, Valid: true}, nil, {}},
+				{nil, {}},
+			} {
+				var nulls uint64
+				row := db.QueryRowContext(scope.Ctx, `
+					DECLARE $items AS List<Uint8?>;
+					SELECT ListLength(ListFilter($items, ($item) -> { RETURN $item IS NULL; }))
+				`, sql.Named("items", items))
+				scope.Require.NoError(row.Scan(&nulls))
+				scope.Require.Equal(uint64(2), nulls)
+			}
+		})
+	}
+}
+
 func TestRegressionCloud109307(t *testing.T) {
 	var (
 		ctx   = xtest.Context(t)

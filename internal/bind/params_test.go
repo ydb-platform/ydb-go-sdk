@@ -1184,13 +1184,33 @@ func TestToValueNilValuer(t *testing.T) {
 			dst:  value.ListValue(value.TextValue("a")),
 		},
 		{
-			name: "list with nil pointer",
+			name: "byte list without nil pointers",
+			src:  []*sql.NullByte{{Byte: 42, Valid: true}},
+			dst:  value.ListValue(value.Int64Value(42)),
+		},
+		{
+			name: "byte list with nil pointer",
 			src:  []*sql.NullByte{{Byte: 42, Valid: true}, nil, {}},
 			dst: value.ListValue(
-				value.OptionalValue(value.Int64Value(42)),
-				value.NullValue(types.Int64),
-				value.NullValue(types.Int64),
+				value.OptionalValue(value.Uint8Value(42)),
+				value.NullValue(types.Uint8),
+				value.NullValue(types.Uint8),
 			),
+		},
+		{
+			name: "int32 list with nil pointer",
+			src:  []*sql.NullInt32{nil, {Int32: 42, Valid: true}},
+			dst:  value.ListValue(value.NullValue(types.Int32), value.OptionalValue(value.Int32Value(42))),
+		},
+		{
+			name: "generic int32 list with nil pointer",
+			src:  []*sql.Null[int32]{{V: 42, Valid: true}, nil},
+			dst:  value.ListValue(value.OptionalValue(value.Int32Value(42)), value.NullValue(types.Int32)),
+		},
+		{
+			name: "UUID list with nil pointer",
+			src:  []*sql.Null[uuid.UUID]{nil, {V: uuid.UUID{1}, Valid: true}},
+			dst:  value.ListValue(value.NullValue(types.UUID), value.OptionalValue(value.Uuid(uuid.UUID{1}))),
 		},
 		{
 			name: "struct field",
