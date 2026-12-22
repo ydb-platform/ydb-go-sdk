@@ -59,6 +59,7 @@ type (
 		cancelAttach   context.CancelFunc
 
 		registerCloseCancel func(context.CancelFunc) func()
+		attachWaitCtx       context.Context //nolint:containedctx
 	}
 )
 
@@ -164,6 +165,14 @@ func WithRegisterCloseCancel(register func(context.CancelFunc) func()) Option {
 	}
 }
 
+// withAttachWaitContext stops waiting for the first AttachSession response when ctx is done.
+// The attached session does not depend on ctx.
+func withAttachWaitContext(ctx context.Context) Option {
+	return func(c *sessionCore) {
+		c.attachWaitCtx = ctx
+	}
+}
+
 func Open(
 	ctx context.Context, client Ydb_Query_V1.QueryServiceClient, opts ...Option,
 ) (_ *sessionCore, finalErr error) {
@@ -237,6 +246,15 @@ func (core *sessionCore) attach(ctx context.Context) (finalErr error) {
 			cancelAttach()
 		}
 	}()
+
+	if waitCtx := core.attachWaitCtx; waitCtx != nil {
+		stop := context.AfterFunc(waitCtx, cancelAttach)
+		defer func() {
+			if !stop() && (finalErr == nil || xerrors.IsContextError(finalErr)) {
+				finalErr = xerrors.WithStackTrace(waitCtx.Err())
+			}
+		}()
+	}
 
 	attachStream, err := core.Client.AttachSession(attachCtx, &Ydb_Query.AttachSessionRequest{
 		SessionId: core.id,

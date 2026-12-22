@@ -787,6 +787,7 @@ func CreateSession(ctx context.Context, client Ydb_Query_V1.QueryServiceClient, 
 		s, err := createSession(createCtx, client,
 			WithDeleteTimeout(cfg.SessionDeleteTimeout()),
 			WithTrace(cfg.Trace()),
+			withAttachWaitContext(ctx),
 		)
 		if err != nil {
 			// Do not fail the request on an internal session creation timeout while
