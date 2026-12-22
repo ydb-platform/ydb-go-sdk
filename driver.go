@@ -632,8 +632,7 @@ func (d *Driver) connect(ctx context.Context) error {
 			append(
 				// prepend common params from root config
 				[]topicoptions.TopicOption{
-					topicoptions.WithOperationTimeout(d.config.OperationTimeout()),
-					topicoptions.WithOperationCancelAfter(d.config.OperationCancelAfter()),
+					internalTopic.With(d.config.Common),
 					internalTopic.WithGrpcMessageSize(d.config.GrpcMaxMessageSize()),
 				},
 				d.topicOptions...,

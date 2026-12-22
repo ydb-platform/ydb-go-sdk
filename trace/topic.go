@@ -111,6 +111,15 @@ type (
 		OnReaderReadMessages func(TopicReaderReadMessagesStartInfo) func(TopicReaderReadMessagesDoneInfo)
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnReaderUnknownGrpcMessage func(OnReadUnknownGrpcMessageInfo)
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnReaderReceivedMessages func(TopicReaderMessagesInfo)
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnReaderDeliveredMessages func(TopicReaderMessagesInfo)
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnReaderReceivedBytes func(TopicReaderReceivedBytesInfo)
+		// OnReaderSessionError reports a listener session failure that leads to a retry or stop.
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnReaderSessionError func(TopicReaderSessionErrorInfo)
 
 		// TopicWriterStreamLifeCycleEvents
 
@@ -145,6 +154,16 @@ type (
 		OnWriterReceiveGRPCMessage func(TopicWriterReceiveGRPCMessageInfo)
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnWriterReadUnknownGrpcMessage func(TopicOnWriterReadUnknownGrpcMessageInfo)
+		// OnWriterAcceptedMessages reports queue admission for single writers using the topic proxy.
+		//
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnWriterAcceptedMessages func(TopicWriterAcceptedMessagesInfo)
+		// OnWriterWrittenMessages runs synchronously when a single writer using the proxy matches acknowledgements,
+		// including transactional acknowledgements. A waiting Write, Flush, or Close can return before the hook completes.
+		// To request shutdown, signal the writer's owner and return.
+		//
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnWriterWrittenMessages func(TopicWriterWrittenMessagesInfo)
 
 		// TopicListenerEvents
 
@@ -310,6 +329,67 @@ type (
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicReaderReceiveDataResponseDoneInfo struct {
 		Error error
+	}
+
+	// TopicReaderInfo identifies a pull reader or a listener.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicReaderInfo struct {
+		Consumer   string
+		ReaderName string
+		Listener   bool
+	}
+
+	// TopicReaderMessagesInfo reports messages accepted into the reader queue or delivered to the application.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicReaderMessagesInfo struct {
+		Reader        TopicReaderInfo
+		Topic         string
+		MessagesCount int
+	}
+
+	// TopicReaderReceivedBytesInfo reports the size of a read response, including data the SDK discards.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicReaderReceivedBytesInfo struct {
+		Reader    TopicReaderInfo
+		BytesSize int
+	}
+
+	// TopicReaderSessionErrorInfo reports a session failure and whether the SDK retries or stops.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicReaderSessionErrorInfo struct {
+		Reader TopicReaderInfo
+		Retry  bool
+		Error  error
+	}
+
+	// TopicWriterInfo identifies a single writer using the topic proxy, including transactional writers.
+	// Direct writers and multiwriters do not emit these events.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicWriterInfo struct {
+		Topic      string
+		WriterName string
+	}
+
+	// TopicWriterAcceptedMessagesInfo reports messages a writer accepted into its queue in single-writer mode.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicWriterAcceptedMessagesInfo struct {
+		Writer        TopicWriterInfo
+		MessagesCount int
+		BytesSize     int64
+	}
+
+	// TopicWriterWrittenMessagesInfo reports queued messages acknowledged by the server in single-writer mode.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicWriterWrittenMessagesInfo struct {
+		Writer        TopicWriterInfo
+		MessagesCount int
 	}
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals

@@ -134,7 +134,7 @@ func TestDiscoveryPollErrorRecovery(t *testing.T) {
 	d := newDiscoveryTest(t, interval, "A")
 	unavailable := status.Error(codes.Unavailable, "discovery unavailable")
 	first := d.next("A")
-	banned := connByNodeID(d.balancer, 1)
+	banned := d.balancer.connections().connByNodeID[1]
 	d.balancer.ban(t.Context(), banned, unavailable)
 	first.reply <- discoveryReply{err: status.Error(codes.DeadlineExceeded, "server deadline")}
 
@@ -253,8 +253,8 @@ func TestDiscoveryPollDeadlineKeepsSnapshot(t *testing.T) {
 	)
 	poll := d.next("A")
 	connections := d.balancer.connections()
-	first := connByNodeID(d.balancer, 1)
-	second := connByNodeID(d.balancer, 2)
+	first := connections.connByNodeID[1]
+	second := connections.connByNodeID[2]
 	require.NotNil(t, first)
 	require.NotNil(t, second)
 	first.InFlight.Store(3)
@@ -269,7 +269,7 @@ func TestDiscoveryPollDeadlineKeepsSnapshot(t *testing.T) {
 		d.expire(poll, deadlines, time.Minute)
 		poll = d.next("A")
 		require.Same(t, connections, d.balancer.connections())
-		require.Same(t, first, connByNodeID(d.balancer, 1))
+		require.Same(t, first, d.balancer.connections().connByNodeID[1])
 		require.Same(t, first, connections.Next())
 		require.False(t, first.banned.Load())
 		require.Equal(t, previousState, first.State())
@@ -290,7 +290,7 @@ func TestDiscoveryPollClosesDroppedConnections(t *testing.T) {
 	const interval = 4 * time.Second
 	d := newDiscoveryTest(t, interval, "A")
 	poll := d.next("A")
-	dropped := connByNodeID(d.balancer, 1)
+	dropped := d.balancer.connections().connByNodeID[1]
 	require.NotNil(t, dropped)
 
 	d.clock.Advance(time.Second)
@@ -303,7 +303,7 @@ func TestDiscoveryPollClosesDroppedConnections(t *testing.T) {
 	poll.reply <- discoveryReply{hash: "C", node: 1}
 	d.next("C")
 	require.Equal(t, []uint32{1}, activeNodeIDs(d.balancer))
-	require.NotSame(t, dropped.Conn, connByNodeID(d.balancer, 1).Conn)
+	require.NotSame(t, dropped.Conn, d.balancer.connections().connByNodeID[1].Conn)
 }
 
 func TestDiscoveryFullDeadlineAndClose(t *testing.T) {

@@ -9,6 +9,8 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xstring"
 )
 
+const unknownErrorLabel = "unknown"
+
 func errorBrief(err error) string {
 	if err == nil {
 		return "OK"
@@ -56,5 +58,5 @@ func errorBrief(err error) string {
 		return ydbErr.Name()
 	}
 
-	return "unknown"
+	return unknownErrorLabel
 }

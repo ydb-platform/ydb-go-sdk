@@ -703,6 +703,74 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
+	if h1, h2 := lhs.OnReaderReceivedMessages, rhs.OnReaderReceivedMessages; h1 != nil || h2 != nil {
+		ret.OnReaderReceivedMessages = func(t trace.TopicReaderMessagesInfo) {
+			if options.panicCallback != nil {
+				defer func() {
+					if e := recover(); e != nil {
+						options.panicCallback(e)
+					}
+				}()
+			}
+			if h1 != nil {
+				h1(t)
+			}
+			if h2 != nil {
+				h2(t)
+			}
+		}
+	}
+	if h1, h2 := lhs.OnReaderDeliveredMessages, rhs.OnReaderDeliveredMessages; h1 != nil || h2 != nil {
+		ret.OnReaderDeliveredMessages = func(t trace.TopicReaderMessagesInfo) {
+			if options.panicCallback != nil {
+				defer func() {
+					if e := recover(); e != nil {
+						options.panicCallback(e)
+					}
+				}()
+			}
+			if h1 != nil {
+				h1(t)
+			}
+			if h2 != nil {
+				h2(t)
+			}
+		}
+	}
+	if h1, h2 := lhs.OnReaderReceivedBytes, rhs.OnReaderReceivedBytes; h1 != nil || h2 != nil {
+		ret.OnReaderReceivedBytes = func(t trace.TopicReaderReceivedBytesInfo) {
+			if options.panicCallback != nil {
+				defer func() {
+					if e := recover(); e != nil {
+						options.panicCallback(e)
+					}
+				}()
+			}
+			if h1 != nil {
+				h1(t)
+			}
+			if h2 != nil {
+				h2(t)
+			}
+		}
+	}
+	if h1, h2 := lhs.OnReaderSessionError, rhs.OnReaderSessionError; h1 != nil || h2 != nil {
+		ret.OnReaderSessionError = func(t trace.TopicReaderSessionErrorInfo) {
+			if options.panicCallback != nil {
+				defer func() {
+					if e := recover(); e != nil {
+						options.panicCallback(e)
+					}
+				}()
+			}
+			if h1 != nil {
+				h1(t)
+			}
+			if h2 != nil {
+				h2(t)
+			}
+		}
+	}
 	if h1, h2 := lhs.OnWriterReconnect, rhs.OnWriterReconnect; h1 != nil || h2 != nil {
 		ret.OnWriterReconnect = func(t trace.TopicWriterReconnectStartInfo) func(trace.TopicWriterReconnectConnectedInfo) func(trace.TopicWriterReconnectDoneInfo) {
 			if options.panicCallback != nil {
@@ -1003,6 +1071,40 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 	}
 	if h1, h2 := lhs.OnWriterReadUnknownGrpcMessage, rhs.OnWriterReadUnknownGrpcMessage; h1 != nil || h2 != nil {
 		ret.OnWriterReadUnknownGrpcMessage = func(t trace.TopicOnWriterReadUnknownGrpcMessageInfo) {
+			if options.panicCallback != nil {
+				defer func() {
+					if e := recover(); e != nil {
+						options.panicCallback(e)
+					}
+				}()
+			}
+			if h1 != nil {
+				h1(t)
+			}
+			if h2 != nil {
+				h2(t)
+			}
+		}
+	}
+	if h1, h2 := lhs.OnWriterAcceptedMessages, rhs.OnWriterAcceptedMessages; h1 != nil || h2 != nil {
+		ret.OnWriterAcceptedMessages = func(t trace.TopicWriterAcceptedMessagesInfo) {
+			if options.panicCallback != nil {
+				defer func() {
+					if e := recover(); e != nil {
+						options.panicCallback(e)
+					}
+				}()
+			}
+			if h1 != nil {
+				h1(t)
+			}
+			if h2 != nil {
+				h2(t)
+			}
+		}
+	}
+	if h1, h2 := lhs.OnWriterWrittenMessages, rhs.OnWriterWrittenMessages; h1 != nil || h2 != nil {
+		ret.OnWriterWrittenMessages = func(t trace.TopicWriterWrittenMessagesInfo) {
 			if options.panicCallback != nil {
 				defer func() {
 					if e := recover(); e != nil {
@@ -1621,6 +1723,34 @@ func onReaderUnknownGrpcMessage(t *trace.Topic, o trace.OnReadUnknownGrpcMessage
 	}
 	fn(o)
 }
+func onReaderReceivedMessages(t *trace.Topic, t1 trace.TopicReaderMessagesInfo) {
+	fn := t.OnReaderReceivedMessages
+	if fn == nil {
+		return
+	}
+	fn(t1)
+}
+func onReaderDeliveredMessages(t *trace.Topic, t1 trace.TopicReaderMessagesInfo) {
+	fn := t.OnReaderDeliveredMessages
+	if fn == nil {
+		return
+	}
+	fn(t1)
+}
+func onReaderReceivedBytes(t *trace.Topic, t1 trace.TopicReaderReceivedBytesInfo) {
+	fn := t.OnReaderReceivedBytes
+	if fn == nil {
+		return
+	}
+	fn(t1)
+}
+func onReaderSessionError(t *trace.Topic, t1 trace.TopicReaderSessionErrorInfo) {
+	fn := t.OnReaderSessionError
+	if fn == nil {
+		return
+	}
+	fn(t1)
+}
 func onWriterReconnect(t *trace.Topic, t1 trace.TopicWriterReconnectStartInfo) func(trace.TopicWriterReconnectConnectedInfo) func(trace.TopicWriterReconnectDoneInfo) {
 	fn := t.OnWriterReconnect
 	if fn == nil {
@@ -1761,6 +1891,20 @@ func onWriterReceiveGRPCMessage(t *trace.Topic, t1 trace.TopicWriterReceiveGRPCM
 }
 func onWriterReadUnknownGrpcMessage(t *trace.Topic, t1 trace.TopicOnWriterReadUnknownGrpcMessageInfo) {
 	fn := t.OnWriterReadUnknownGrpcMessage
+	if fn == nil {
+		return
+	}
+	fn(t1)
+}
+func onWriterAcceptedMessages(t *trace.Topic, t1 trace.TopicWriterAcceptedMessagesInfo) {
+	fn := t.OnWriterAcceptedMessages
+	if fn == nil {
+		return
+	}
+	fn(t1)
+}
+func onWriterWrittenMessages(t *trace.Topic, t1 trace.TopicWriterWrittenMessagesInfo) {
+	fn := t.OnWriterWrittenMessages
 	if fn == nil {
 		return
 	}
@@ -2215,6 +2359,37 @@ func TopicOnReaderUnknownGrpcMessage(t *trace.Topic, c *context.Context, readerC
 	onReaderUnknownGrpcMessage(t, p)
 }
 // Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+func TopicOnReaderReceivedMessages(t *trace.Topic, reader trace.TopicReaderInfo, topic string, messagesCount int) {
+	var p trace.TopicReaderMessagesInfo
+	p.Reader = reader
+	p.Topic = topic
+	p.MessagesCount = messagesCount
+	onReaderReceivedMessages(t, p)
+}
+// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+func TopicOnReaderDeliveredMessages(t *trace.Topic, reader trace.TopicReaderInfo, topic string, messagesCount int) {
+	var p trace.TopicReaderMessagesInfo
+	p.Reader = reader
+	p.Topic = topic
+	p.MessagesCount = messagesCount
+	onReaderDeliveredMessages(t, p)
+}
+// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+func TopicOnReaderReceivedBytes(t *trace.Topic, reader trace.TopicReaderInfo, bytesSize int) {
+	var p trace.TopicReaderReceivedBytesInfo
+	p.Reader = reader
+	p.BytesSize = bytesSize
+	onReaderReceivedBytes(t, p)
+}
+// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+func TopicOnReaderSessionError(t *trace.Topic, reader trace.TopicReaderInfo, retry bool, e error) {
+	var p trace.TopicReaderSessionErrorInfo
+	p.Reader = reader
+	p.Retry = retry
+	p.Error = e
+	onReaderSessionError(t, p)
+}
+// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 func TopicOnWriterReconnect(t *trace.Topic, c *context.Context, writerInstanceID string, topic string, producerID string, attempt int) func(connectionResult error) func(error) {
 	var p trace.TopicWriterReconnectStartInfo
 	p.Context = c
@@ -2367,6 +2542,21 @@ func TopicOnWriterReadUnknownGrpcMessage(t *trace.Topic, c *context.Context, wri
 	p.SessionID = sessionID
 	p.Error = e
 	onWriterReadUnknownGrpcMessage(t, p)
+}
+// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+func TopicOnWriterAcceptedMessages(t *trace.Topic, writer trace.TopicWriterInfo, messagesCount int, bytesSize int64) {
+	var p trace.TopicWriterAcceptedMessagesInfo
+	p.Writer = writer
+	p.MessagesCount = messagesCount
+	p.BytesSize = bytesSize
+	onWriterAcceptedMessages(t, p)
+}
+// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+func TopicOnWriterWrittenMessages(t *trace.Topic, writer trace.TopicWriterInfo, messagesCount int) {
+	var p trace.TopicWriterWrittenMessagesInfo
+	p.Writer = writer
+	p.MessagesCount = messagesCount
+	onWriterWrittenMessages(t, p)
 }
 // Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 func TopicOnListenerStart(t *trace.Topic, c *context.Context, listenerID string, consumer string, e error) {

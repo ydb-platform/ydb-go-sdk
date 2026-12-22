@@ -93,14 +93,3 @@ type mockBindings = bind.Bindings
 func newMockBindings() mockBindings {
 	return bind.Bindings{bind.NumericArgs{}}
 }
-
-// mockProcessor for testing Stmt methods
-type mockProcessor struct{}
-
-func (m *mockProcessor) Exec(ctx context.Context, sql string, p *params.Params) (driver.Result, error) {
-	return nil, nil //nolint:nilnil // valid for test mock
-}
-
-func (m *mockProcessor) Query(ctx context.Context, sql string, p *params.Params) (common.Rows, error) {
-	return nil, nil //nolint:nilnil // valid for test mock
-}

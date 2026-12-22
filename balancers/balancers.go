@@ -30,8 +30,9 @@ func SingleConn() policy.Policy {
 // updates: healthy active endpoints are retained when possible. If an active
 // endpoint is banned, the balancer tries to replace it from the last discovery response.
 //
-// Replaced endpoints and endpoints selected by [WithNodeID] can retain channels
-// outside the active set until a later discovery update. The limit is intentionally soft.
+// [WithNodeID] can select an endpoint outside the active set. The driver
+// creates a gRPC channel on first use and retains it while discovery lists
+// the endpoint. The number of channels can therefore exceed the limit.
 // Zero disables the limit. Negative values are treated as zero.
 func WithMaxConnections(p policy.Policy, maxConnections int) policy.Policy {
 	return policy.WithMaxConnections(p, maxConnections)
