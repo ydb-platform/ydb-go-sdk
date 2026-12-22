@@ -137,6 +137,11 @@ composed pipeline wins immediately. `balancers.WithNodeID` still bypasses these 
 
 ### RPC selection, load and bans
 
+For node pins, `connByNodeID` intentionally keeps the [last address in discovery order](../../internal/balancer/connections_state_test.go#L68-L93) for each `NodeID`.
+A `NodeID` identifies one `ydbd` process. When it advertises both TLS and plaintext ports, discovery
+[keeps only the port matching the driver's TLS mode](../../internal/discovery/discovery_test.go#L236-L270).
+A second gRPC connection to another port would reach the same session owner and provide no failover if that process stops.
+
 1. `balancers.WithNodeID` tries the requested unbanned node first, bypassing policy and P2C. If unavailable, it falls back to normal selection. Internal callers can request a strict pin with `endpoint.WithFallback(false)`, which returns `ErrNoEndpoints` when the node is missing or banned.
 2. `connectionsState.Refresh` selects the best priority group with unbanned candidates. If every node in the active set is banned, the entire active set remains available as a fallback. An empty set returns `ErrNoEndpoints`.
 3. With multiple candidates, power of two choices (P2C) samples two distinct endpoint keys at random and picks the one with fewer in-flight RPCs. A stream counts until it finishes.

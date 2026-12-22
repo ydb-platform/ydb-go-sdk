@@ -120,11 +120,25 @@ func (core *sessionCore) checkCloseHint(md metadata.MD) {
 	}
 }
 
+func (core *sessionCore) withNodeID(ctx context.Context) context.Context {
+	return balancerContext.WithNodeID(ctx, core.NodeID())
+}
+
 type Option func(*sessionCore)
 
 func WithConn(cc grpc.ClientConnInterface) Option {
 	return func(c *sessionCore) {
-		c.cc = cc
+		if cc != nil {
+			c.cc = conn.WithContextModifier(cc, func(ctx context.Context) context.Context {
+				return meta.WithTrailerCallback(c.withNodeID(ctx), c.checkCloseHint)
+			})
+		}
+	}
+}
+
+func withSQLConn(cc grpc.ClientConnInterface) Option {
+	return func(c *sessionCore) {
+		c.cc = conn.WithContextModifier(cc, c.withNodeID)
 	}
 }
 
@@ -198,11 +212,7 @@ func Open(
 	}
 
 	if core.cc != nil {
-		core.Client = Ydb_Query_V1.NewQueryServiceClient(
-			conn.WithContextModifier(core.cc, func(ctx context.Context) context.Context {
-				return meta.WithTrailerCallback(balancerContext.WithNodeID(ctx, core.NodeID()), core.checkCloseHint)
-			}),
-		)
+		core.Client = Ydb_Query_V1.NewQueryServiceClient(core.cc)
 		if core.protoWireDecoding {
 			core.Client = WireQueryClient(core.Client)
 		}
