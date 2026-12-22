@@ -24,6 +24,7 @@ type mockConnector struct {
 	execErr           error
 	commitErr         error
 	defaultIdempotent bool
+	connClosed        chan struct{} // closed by mockConn.Close, if not nil
 }
 
 var _ driver.Connector = &mockConnector{}
@@ -39,9 +40,10 @@ func (m *mockConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	m.conns++
 
 	return &mockConn{
-		t:        m.t,
-		queryErr: m.queryErr,
-		execErr:  m.execErr,
+		t:          m.t,
+		queryErr:   m.queryErr,
+		execErr:    m.execErr,
+		connClosed: m.connClosed,
 	}, nil
 }
 
@@ -78,10 +80,11 @@ func (idempotentRetryableError) BackoffType() backoff.Type {
 }
 
 type mockConn struct {
-	t        testing.TB
-	queryErr error
-	execErr  error
-	closed   bool
+	t          testing.TB
+	queryErr   error
+	execErr    error
+	closed     bool
+	connClosed chan struct{}
 }
 
 var (
@@ -114,6 +117,9 @@ func (m *mockConn) PrepareContext(ctx context.Context, sql string) (driver.Stmt,
 func (m *mockConn) Close() error {
 	m.t.Log(stack.Record(0))
 	m.closed = true
+	if m.connClosed != nil {
+		close(m.connClosed)
+	}
 
 	return nil
 }
@@ -422,8 +428,9 @@ func TestTxDoneErrorReturnsContextError(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 
 		m := &mockConnector{
-			t:         t,
-			commitErr: sql.ErrTxDone,
+			t:          t,
+			commitErr:  sql.ErrTxDone,
+			connClosed: make(chan struct{}),
 		}
 		db := sql.OpenDB(m)
 
@@ -432,7 +439,8 @@ func TestTxDoneErrorReturnsContextError(t *testing.T) {
 			func(ctx context.Context, tx *sql.Tx) (int, error) {
 				attempts++
 				cancel()
-				time.Sleep(10 * time.Millisecond)
+				// database/sql rolls back and closes the connection in a separate goroutine
+				<-m.connClosed
 
 				return 42, nil
 			},
@@ -447,8 +455,9 @@ func TestTxDoneErrorReturnsContextError(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 
 		m := &mockConnector{
-			t:         t,
-			commitErr: sql.ErrTxDone,
+			t:          t,
+			commitErr:  sql.ErrTxDone,
+			connClosed: make(chan struct{}),
 		}
 		db := sql.OpenDB(m)
 
@@ -457,7 +466,8 @@ func TestTxDoneErrorReturnsContextError(t *testing.T) {
 			func(ctx context.Context, tx *sql.Tx) error {
 				attempts++
 				cancel()
-				time.Sleep(10 * time.Millisecond)
+				// database/sql rolls back and closes the connection in a separate goroutine
+				<-m.connClosed
 
 				return nil
 			},
