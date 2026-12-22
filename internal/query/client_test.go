@@ -83,7 +83,7 @@ func TestCreateSessionDoesNotRetryNonRetryableErrorAfterAttemptContextDeadline(t
 		}),
 	)
 
-	_, err := CreateSession(t.Context(), client, cfg)
+	_, err := CreateSession(t.Context(), client, nil, cfg)
 
 	require.True(t, xerrors.IsOperationError(err, Ydb.StatusIds_BAD_REQUEST))
 }

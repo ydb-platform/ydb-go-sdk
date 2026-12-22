@@ -129,7 +129,7 @@ func (c *Connector) Connect(ctx context.Context) (_ driver.Conn, finalErr error)
 		if c.queryConfig.ProtoWireDecoding() {
 			client = internalQuery.WireQueryClient(client)
 		}
-		s, err := internalQuery.CreateSession(ctx, client, c.queryConfig)
+		s, err := internalQuery.CreateSession(ctx, client, c.balancer, c.queryConfig)
 		defer func() {
 			onDone(s, finalErr)
 		}()

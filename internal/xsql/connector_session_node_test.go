@@ -1,0 +1,134 @@
+package xsql
+
+import (
+	"context"
+	"database/sql"
+	"io"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"github.com/ydb-platform/ydb-go-genproto/Ydb_Query_V1"
+	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
+	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Query"
+	"google.golang.org/grpc"
+
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/config"
+)
+
+func TestQueryServiceRequestsGoToSessionNode(t *testing.T) {
+	const nodeID = 42
+
+	for _, tt := range []struct {
+		name string
+		opts []config.Option
+	}{
+		{name: "default"},
+		{name: "proto wire decoding", opts: []config.Option{config.WithProtoWireDecoding(true)}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cc := &nodeRecordingConn{nodeID: nodeID, nodes: make(map[string]uint32)}
+			connector, err := Open(namedDriver{}, cc, config.New(tt.opts...), WithQueryService(true))
+			require.NoError(t, err)
+
+			db := sql.OpenDB(connector)
+			tx, err := db.BeginTx(t.Context(), nil)
+			require.NoError(t, err)
+			_, err = tx.ExecContext(t.Context(), "SELECT 1")
+			require.NoError(t, err)
+			require.NoError(t, tx.Commit())
+			require.NoError(t, db.Close())
+
+			require.Equal(t, map[string]uint32{
+				Ydb_Query_V1.QueryService_CreateSession_FullMethodName:     0,
+				Ydb_Query_V1.QueryService_AttachSession_FullMethodName:     nodeID,
+				Ydb_Query_V1.QueryService_BeginTransaction_FullMethodName:  nodeID,
+				Ydb_Query_V1.QueryService_ExecuteQuery_FullMethodName:      nodeID,
+				Ydb_Query_V1.QueryService_CommitTransaction_FullMethodName: nodeID,
+				Ydb_Query_V1.QueryService_DeleteSession_FullMethodName:     nodeID,
+			}, cc.nodes)
+		})
+	}
+}
+
+type namedDriver struct {
+	ydbDriver
+}
+
+func (namedDriver) Name() string { return "/local" }
+
+type nodeRecordingConn struct {
+	nodeID int64
+
+	mu    sync.Mutex
+	nodes map[string]uint32
+}
+
+func (c *nodeRecordingConn) record(ctx context.Context, method string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.nodes[method], _ = endpoint.ContextNodeID(ctx)
+}
+
+func (c *nodeRecordingConn) Invoke(ctx context.Context, method string, _, reply any, _ ...grpc.CallOption) error {
+	c.record(ctx, method)
+
+	switch reply := reply.(type) {
+	case *Ydb_Query.CreateSessionResponse:
+		reply.Status = Ydb.StatusIds_SUCCESS
+		reply.SessionId = "test"
+		reply.NodeId = c.nodeID
+	case *Ydb_Query.BeginTransactionResponse:
+		reply.Status = Ydb.StatusIds_SUCCESS
+		reply.TxMeta = &Ydb_Query.TransactionMeta{Id: "tx"}
+	case *Ydb_Query.CommitTransactionResponse:
+		reply.Status = Ydb.StatusIds_SUCCESS
+	case *Ydb_Query.DeleteSessionResponse:
+		reply.Status = Ydb.StatusIds_SUCCESS
+	}
+
+	return nil
+}
+
+func (c *nodeRecordingConn) NewStream(
+	ctx context.Context, _ *grpc.StreamDesc, method string, _ ...grpc.CallOption,
+) (grpc.ClientStream, error) {
+	c.record(ctx, method)
+
+	return &singleMessageStream{ctx: ctx}, nil
+}
+
+type singleMessageStream struct {
+	grpc.ClientStream
+
+	ctx      context.Context //nolint:containedctx
+	received bool
+}
+
+func (s *singleMessageStream) Context() context.Context { return s.ctx }
+
+func (s *singleMessageStream) SendMsg(any) error { return nil }
+
+func (s *singleMessageStream) CloseSend() error { return nil }
+
+func (s *singleMessageStream) RecvMsg(m any) error {
+	switch m := m.(type) {
+	case *Ydb_Query.SessionState:
+		if s.received {
+			<-s.ctx.Done()
+
+			return s.ctx.Err()
+		}
+		m.Status = Ydb.StatusIds_SUCCESS
+	case *Ydb_Query.ExecuteQueryResponsePart:
+		if s.received {
+			return io.EOF
+		}
+		m.Status = Ydb.StatusIds_SUCCESS
+	}
+	s.received = true
+
+	return nil
+}
