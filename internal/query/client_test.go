@@ -21,6 +21,7 @@ import (
 	grpcStatus "google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/anypb"
 
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/mock"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/pool"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/options"
@@ -65,8 +66,9 @@ func TestCreateSessionDoesNotRetryNonRetryableErrorAfterAttemptContextDeadline(t
 
 	nonRetryableErr := xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_BAD_REQUEST))
 	ctrl := gomock.NewController(t)
-	client := NewMockQueryServiceClient(ctrl)
-	client.EXPECT().CreateSession(gomock.Any(), gomock.Any()).Return(nil, nonRetryableErr)
+	cc := mock.NewMockClientConnInterface(ctrl)
+	cc.EXPECT().Invoke(gomock.Any(), Ydb_Query_V1.QueryService_CreateSession_FullMethodName,
+		gomock.Any(), gomock.Any(), gomock.Any()).Return(nonRetryableErr)
 
 	cfg := config.New(
 		config.WithSessionCreateTimeout(createSessionTimeout),
@@ -83,7 +85,7 @@ func TestCreateSessionDoesNotRetryNonRetryableErrorAfterAttemptContextDeadline(t
 		}),
 	)
 
-	_, err := CreateSession(t.Context(), client, cfg)
+	_, err := CreateSession(t.Context(), cc, cfg)
 
 	require.True(t, xerrors.IsOperationError(err, Ydb.StatusIds_BAD_REQUEST))
 }
@@ -108,7 +110,7 @@ func TestClient(t *testing.T) {
 				Status: Ydb.StatusIds_SUCCESS,
 			}, nil)
 			attached := 0
-			s, err := createSession(ctx, client, WithTrace(
+			s, err := createSession(ctx, context.Background(), client, WithTrace(
 				&trace.Query{
 					OnSessionAttach: func(info trace.QuerySessionAttachStartInfo) func(info trace.QuerySessionAttachDoneInfo) {
 						return func(info trace.QuerySessionAttachDoneInfo) {
@@ -136,7 +138,7 @@ func TestClient(t *testing.T) {
 				ctrl := gomock.NewController(t)
 				client := NewMockQueryServiceClient(ctrl)
 				client.EXPECT().CreateSession(gomock.Any(), gomock.Any()).Return(nil, grpcStatus.Error(grpcCodes.Unavailable, ""))
-				_, err := createSession(ctx, client)
+				_, err := createSession(ctx, context.Background(), client)
 				require.Error(t, err)
 				require.True(t, xerrors.IsTransportError(err, grpcCodes.Unavailable))
 			})
@@ -149,7 +151,7 @@ func TestClient(t *testing.T) {
 				}, nil)
 				client.EXPECT().AttachSession(gomock.Any(), gomock.Any()).Return(nil, grpcStatus.Error(grpcCodes.Unavailable, ""))
 				client.EXPECT().DeleteSession(gomock.Any(), gomock.Any()).Return(nil, grpcStatus.Error(grpcCodes.Unavailable, ""))
-				_, err := createSession(ctx, client)
+				_, err := createSession(ctx, context.Background(), client)
 				require.Error(t, err)
 				require.True(t, xerrors.IsTransportError(err, grpcCodes.Unavailable))
 			})
@@ -167,7 +169,7 @@ func TestClient(t *testing.T) {
 				client.EXPECT().DeleteSession(gomock.Any(), gomock.Any()).Return(&Ydb_Query.DeleteSessionResponse{
 					Status: Ydb.StatusIds_SUCCESS,
 				}, nil)
-				_, err := createSession(ctx, client)
+				_, err := createSession(ctx, context.Background(), client)
 				require.Error(t, err)
 				require.True(t, xerrors.IsTransportError(err, grpcCodes.Unavailable))
 			})
@@ -179,7 +181,7 @@ func TestClient(t *testing.T) {
 				client.EXPECT().CreateSession(gomock.Any(), gomock.Any()).Return(nil,
 					xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_UNAVAILABLE)),
 				)
-				_, err := createSession(ctx, client)
+				_, err := createSession(ctx, context.Background(), client)
 				require.Error(t, err)
 				require.True(t, xerrors.IsOperationError(err, Ydb.StatusIds_UNAVAILABLE))
 			})
@@ -199,7 +201,7 @@ func TestClient(t *testing.T) {
 				client.EXPECT().DeleteSession(gomock.Any(), gomock.Any()).Return(&Ydb_Query.DeleteSessionResponse{
 					Status: Ydb.StatusIds_SUCCESS,
 				}, nil)
-				_, err := createSession(ctx, client)
+				_, err := createSession(ctx, context.Background(), client)
 				require.Error(t, err)
 				require.True(t, xerrors.IsOperationError(err, Ydb.StatusIds_UNAVAILABLE))
 			})

@@ -21,6 +21,7 @@ import (
 	grpcStatus "google.golang.org/grpc/status"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/mock"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	xtest "github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
@@ -151,15 +152,10 @@ func TestCreateSessionDeletesSessionOnCanceledAttach(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	client := NewMockQueryServiceClient(gomock.NewController(t))
-	client.EXPECT().CreateSession(gomock.Any(), gomock.Any()).Return(&Ydb_Query.CreateSessionResponse{
-		Status:    Ydb.StatusIds_SUCCESS,
-		SessionId: "123",
-	}, nil)
-	client.EXPECT().AttachSession(gomock.Any(), gomock.Any()).DoAndReturn(
-		func(context.Context, *Ydb_Query.AttachSessionRequest, ...grpc.CallOption) (
-			Ydb_Query_V1.QueryService_AttachSessionClient, error,
-		) {
+	cc := newSessionConn(gomock.NewController(t))
+	cc.EXPECT().NewStream(gomock.Any(), gomock.Any(),
+		Ydb_Query_V1.QueryService_AttachSession_FullMethodName, gomock.Any()).DoAndReturn(
+		func(context.Context, *grpc.StreamDesc, string, ...grpc.CallOption) (grpc.ClientStream, error) {
 			cancel()
 
 			return nil, context.Canceled
@@ -168,15 +164,14 @@ func TestCreateSessionDeletesSessionOnCanceledAttach(t *testing.T) {
 
 	returned := make(chan struct{})
 	deleted := make(chan error, 1)
-	client.EXPECT().DeleteSession(gomock.Any(), &Ydb_Query.DeleteSessionRequest{SessionId: "123"}).DoAndReturn(
-		func(ctx context.Context, _ *Ydb_Query.DeleteSessionRequest, _ ...grpc.CallOption) (
-			*Ydb_Query.DeleteSessionResponse, error,
-		) {
+	cc.EXPECT().Invoke(gomock.Any(), Ydb_Query_V1.QueryService_DeleteSession_FullMethodName,
+		&Ydb_Query.DeleteSessionRequest{SessionId: "123"}, gomock.Any(), gomock.Any()).DoAndReturn(
+		func(ctx context.Context, _ string, _, _ any, _ ...grpc.CallOption) error {
 			if _, ok := ctx.Deadline(); !ok {
 				err := errors.New("DeleteSession has no deadline")
 				deleted <- err
 
-				return nil, err
+				return err
 			}
 			select {
 			case <-returned:
@@ -184,11 +179,11 @@ func TestCreateSessionDeletesSessionOnCanceledAttach(t *testing.T) {
 			}
 			deleted <- ctx.Err()
 
-			return &Ydb_Query.DeleteSessionResponse{}, nil
+			return nil
 		},
 	)
 
-	_, err := CreateSession(ctx, client, config.New())
+	_, err := CreateSession(ctx, cc, config.New())
 	close(returned)
 	require.ErrorIs(t, err, context.Canceled)
 	select {
@@ -202,24 +197,24 @@ func TestCreateSessionDeletesSessionOnCanceledAttach(t *testing.T) {
 func TestCreateSessionAttachWaitContext(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
-		response func(attachCtx context.Context) (*Ydb_Query.SessionState, error)
+		response func(attachCtx context.Context) error
 		check    func(err error) bool
 	}{
 		{
 			name: "canceled before the response is accepted",
-			response: func(attachCtx context.Context) (*Ydb_Query.SessionState, error) {
+			response: func(attachCtx context.Context) error {
 				<-attachCtx.Done()
 
-				return &Ydb_Query.SessionState{Status: Ydb.StatusIds_SUCCESS}, nil
+				return nil
 			},
 			check: xerrors.IsContextError,
 		},
 		{
 			name: "transport error is preserved",
-			response: func(context.Context) (*Ydb_Query.SessionState, error) {
+			response: func(context.Context) error {
 				err := xerrors.Transport(grpcStatus.Error(grpcCodes.PermissionDenied, ""))
 
-				return nil, xerrors.Join(context.Canceled, err)
+				return xerrors.Join(context.Canceled, err)
 			},
 			check: func(err error) bool {
 				return xerrors.IsTransportError(err, grpcCodes.PermissionDenied) && !xerrors.IsContextError(err)
@@ -227,8 +222,8 @@ func TestCreateSessionAttachWaitContext(t *testing.T) {
 		},
 		{
 			name: "server error is preserved",
-			response: func(context.Context) (*Ydb_Query.SessionState, error) {
-				return nil, xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_UNAUTHORIZED))
+			response: func(context.Context) error {
+				return xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_UNAUTHORIZED))
 			},
 			check: func(err error) bool {
 				return xerrors.IsOperationError(err, Ydb.StatusIds_UNAUTHORIZED)
@@ -239,14 +234,13 @@ func TestCreateSessionAttachWaitContext(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 
-			client, attachCtx := attachSessionClient(t, func(attachCtx context.Context) (*Ydb_Query.SessionState, error) {
+			_, attachCtx, err := createSessionWithAttach(ctx, t, func(attachCtx context.Context) error {
 				cancel()
 
 				return tt.response(attachCtx)
 			})
-			_, err := CreateSession(ctx, client, config.New())
 			require.True(t, tt.check(err), "unexpected error: %v", err)
-			require.Error(t, (*attachCtx).Err())
+			require.Error(t, attachCtx.Err())
 		})
 	}
 }
@@ -256,24 +250,23 @@ func TestCreateSessionAttachWaitContextRace(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 
-		client, attachCtx := attachSessionClient(t, func(context.Context) (*Ydb_Query.SessionState, error) {
+		s, attachCtx, err := createSessionWithAttach(ctx, t, func(context.Context) error {
 			go cancel()
 
-			return &Ydb_Query.SessionState{Status: Ydb.StatusIds_SUCCESS}, nil
+			return nil
 		})
-		s, err := CreateSession(ctx, client, config.New())
 		if err != nil {
 			require.ErrorIs(t, err, context.Canceled)
-			require.Error(t, (*attachCtx).Err())
+			require.Error(t, attachCtx.Err())
 
 			return
 		}
 
 		<-ctx.Done()
-		require.NoError(t, (*attachCtx).Err(), "an attached session must not depend on the wait context")
+		require.NoError(t, attachCtx.Err(), "an attached session must not depend on the wait context")
 		require.True(t, s.IsAlive())
 		require.NoError(t, s.Close(t.Context()))
-		require.Error(t, (*attachCtx).Err())
+		require.Error(t, attachCtx.Err())
 	}, xtest.StopAfter(time.Second))
 }
 
@@ -649,42 +642,53 @@ func TestSessionCoreSessionShutdownHintClosesSession(t *testing.T) {
 	})
 }
 
-// attachSessionClient returns a client whose attach stream responds with first once
-// and then waits for cancellation, and a pointer to the context of that stream.
-func attachSessionClient(
-	t testing.TB, first func(attachCtx context.Context) (*Ydb_Query.SessionState, error),
-) (*MockQueryServiceClient, *context.Context) {
-	t.Helper()
-
-	attachCtx := new(context.Context)
-	ctrl := gomock.NewController(t)
-	client := NewMockQueryServiceClient(ctrl)
-	client.EXPECT().CreateSession(gomock.Any(), gomock.Any()).Return(&Ydb_Query.CreateSessionResponse{
+func newSessionConn(ctrl *gomock.Controller) *mock.MockClientConnInterface {
+	cc := mock.NewMockClientConnInterface(ctrl)
+	cc.EXPECT().Invoke(gomock.Any(), Ydb_Query_V1.QueryService_CreateSession_FullMethodName,
+		gomock.Any(), gomock.Any(), gomock.Any()).SetArg(3, Ydb_Query.CreateSessionResponse{
 		Status:    Ydb.StatusIds_SUCCESS,
 		SessionId: "123",
-	}, nil)
-	client.EXPECT().DeleteSession(gomock.Any(), gomock.Any()).Return(&Ydb_Query.DeleteSessionResponse{}, nil).AnyTimes()
+	})
 
-	attachStream := NewMockQueryService_AttachSessionClient(ctrl)
-	stubAttachStreamContext(attachStream)
+	return cc
+}
+
+func createSessionWithAttach(
+	ctx context.Context, t testing.TB, first func(context.Context) error,
+) (*Session, context.Context, error) {
+	t.Helper()
+
+	ctrl := gomock.NewController(t)
+	cc := newSessionConn(ctrl)
+	cc.EXPECT().Invoke(gomock.Any(), Ydb_Query_V1.QueryService_DeleteSession_FullMethodName,
+		gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+
+	var attachCtx context.Context
+	stream := mock.NewMockClientStream(ctrl)
+	stream.EXPECT().SendMsg(&Ydb_Query.AttachSessionRequest{SessionId: "123"}).Return(nil)
+	stream.EXPECT().CloseSend().Return(nil)
 	gomock.InOrder(
-		attachStream.EXPECT().Recv().DoAndReturn(func() (*Ydb_Query.SessionState, error) {
-			return first(*attachCtx)
-		}),
-		attachStream.EXPECT().Recv().DoAndReturn(func() (*Ydb_Query.SessionState, error) {
-			<-(*attachCtx).Done()
+		stream.EXPECT().RecvMsg(gomock.Any()).DoAndReturn(func(msg any) error {
+			msg.(*Ydb_Query.SessionState).Status = Ydb.StatusIds_SUCCESS
 
-			return nil, (*attachCtx).Err()
+			return first(attachCtx)
+		}),
+		stream.EXPECT().RecvMsg(gomock.Any()).DoAndReturn(func(any) error {
+			<-attachCtx.Done()
+
+			return attachCtx.Err()
 		}).AnyTimes(),
 	)
-	client.EXPECT().AttachSession(gomock.Any(), gomock.Any()).DoAndReturn(
-		func(ctx context.Context, _ *Ydb_Query.AttachSessionRequest, _ ...grpc.CallOption) (
-			Ydb_Query_V1.QueryService_AttachSessionClient, error,
-		) {
-			*attachCtx = ctx
+	cc.EXPECT().NewStream(gomock.Any(), gomock.Any(),
+		Ydb_Query_V1.QueryService_AttachSession_FullMethodName, gomock.Any()).DoAndReturn(
+		func(ctx context.Context, _ *grpc.StreamDesc, _ string, _ ...grpc.CallOption) (grpc.ClientStream, error) {
+			attachCtx = ctx
 
-			return attachStream, nil
-		})
+			return stream, nil
+		},
+	)
 
-	return client, attachCtx
+	s, err := CreateSession(ctx, cc, config.New())
+
+	return s, attachCtx, err
 }

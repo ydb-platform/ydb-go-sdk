@@ -2,6 +2,8 @@ package test
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
 	"net/url"
 	"strconv"
 	"testing"
@@ -76,5 +78,76 @@ func TestImplicitExecuteQueryRoutesAroundOperationErrors(t *testing.T) {
 			require.EqualValues(t, 3, unhealthy.ExecuteQueryCalls())
 			require.EqualValues(t, 1, healthy.ExecuteQueryCalls())
 		})
+	}
+}
+
+func TestSQLExecuteQueryRoutesToSessionNode(t *testing.T) {
+	const entryID, ownerID = 1, 42
+
+	for _, wire := range []bool{false, true} {
+		for _, discovered := range []bool{true, false} {
+			t.Run(fmt.Sprintf("wire=%v/ownerDiscovered=%v", wire, discovered), func(t *testing.T) {
+				owner := mock.Server(t, mock.WithClusterNodes(ownerID))
+				addr, err := url.Parse(owner.ConnString())
+				require.NoError(t, err)
+				port, err := strconv.ParseUint(addr.Port(), 10, 32)
+				require.NoError(t, err)
+
+				entry := mock.Server(t,
+					mock.WithClusterNodes(ownerID),
+					mock.WithListEndpoints(func(
+						_ context.Context, _ *Ydb_Discovery.ListEndpointsRequest, res *Ydb_Discovery.ListEndpointsResult,
+					) error {
+						res.Endpoints[0].NodeId = entryID
+						if discovered {
+							res.Endpoints = append(res.Endpoints, &Ydb_Discovery.EndpointInfo{
+								Address: addr.Hostname(),
+								Port:    uint32(port),
+								NodeId:  ownerID,
+							})
+						}
+
+						return nil
+					}),
+				)
+
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				preferEntry := balancers.PreferWithFallback(balancers.RandomChoice(), func(e balancers.Endpoint) bool {
+					return e.NodeID() == entryID
+				})
+				driver, err := ydb.Open(ctx, entry.ConnString(),
+					ydb.WithAnonymousCredentials(),
+					ydb.WithQueryProtoWireDecoding(wire),
+					ydb.WithBalancer(balancers.WithMaxConnections(preferEntry, 1)),
+				)
+				require.NoError(t, err)
+				defer func() { require.NoError(t, driver.Close(ctx)) }()
+
+				connector, err := ydb.Connector(driver, ydb.WithQueryService(true))
+				require.NoError(t, err)
+				db := sql.OpenDB(connector)
+				defer func() { require.NoError(t, db.Close()) }()
+				db.SetMaxOpenConns(1)
+
+				var value int
+				require.NoError(t, db.QueryRowContext(ctx, "SELECT 42").Scan(&value))
+				require.Equal(t, 42, value)
+
+				tx, err := db.BeginTx(ctx, nil)
+				require.NoError(t, err)
+				_, err = tx.ExecContext(ctx, "SELECT 1")
+				require.NoError(t, err)
+				require.NoError(t, tx.Rollback())
+
+				if discovered {
+					require.EqualValues(t, 2, owner.ExecuteQueryCalls())
+					require.Zero(t, entry.ExecuteQueryCalls())
+				} else {
+					require.EqualValues(t, 2, entry.ExecuteQueryCalls())
+					require.Zero(t, owner.ExecuteQueryCalls())
+				}
+			})
+		}
 	}
 }

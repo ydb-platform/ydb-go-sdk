@@ -1,3 +1,27 @@
+## v3.160.0
+
+### Features
+
+* Added counters for accepted messages, uncompressed payload bytes, and acknowledged messages for single topic writers using the proxy, including transactional writers. Direct writes and multiwriters omit these counters. See [METRICS.md](METRICS.md).
+
+## v3.159.13
+
+### Bug fixes
+
+* Fixed a `fingerprint mismatch` linker error when building the topic writer tests
+
+## v3.159.12
+
+### Bug fixes
+
+* Fixed `database/sql` prepared statements being bound to the connection or the transaction at the time of preparation: a statement prepared before a transaction was executed outside of it by `sql.Tx.StmtContext`, and a statement first prepared on a connection by `sql.Tx.StmtContext` kept using the finished transaction. Statements prepared on a `sql.Conn` now participate in the active transaction on that connection even when executed directly.
+
+## v3.159.11
+
+### Bug fixes
+
+* Fixed `database/sql` over the Query Service sending requests of a session to an arbitrary node instead of the session node
+
 ## v3.159.10
 * Fixed `traceparent` header of gRPC requests to carry the actual sampled flag of the span: spans of tracing adapters implementing `IsSampled() bool` are propagated with trace flags `00` when not sampled
 

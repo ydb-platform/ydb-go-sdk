@@ -119,23 +119,19 @@ func (s *Session) QueryRow(ctx context.Context, q string, opts ...options.Execut
 }
 
 func createSession(
-	ctx context.Context, client Ydb_Query_V1.QueryServiceClient, opts ...Option,
+	ctx, waitCtx context.Context, client Ydb_Query_V1.QueryServiceClient, opts ...Option,
 ) (*Session, error) {
-	core, err := Open(ctx, context.Background(), client, opts...)
+	core, err := Open(ctx, waitCtx, client, opts...)
 	if err != nil {
 		return nil, xerrors.WithStackTrace(err)
 	}
 
-	return newSession(core), nil
-}
-
-func newSession(core *sessionCore) *Session {
 	return &Session{
 		Core:                     core,
 		trace:                    core.Trace,
 		client:                   core.Client,
 		streamResultCloseTimeout: core.deleteTimeout,
-	}
+	}, nil
 }
 
 func (s *Session) Begin(

@@ -1,4 +1,4 @@
-package topicclientinternal_test
+package topicmock_test
 
 import (
 	"bytes"
