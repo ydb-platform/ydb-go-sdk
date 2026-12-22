@@ -200,8 +200,9 @@ func TestConnIsDoneAfterExecThatServerMightHaveExecuted(t *testing.T) {
 				if err != nil {
 					return err
 				}
+				defer func() { _ = stmt.Close() }()
 
-				return stmt.Close()
+				return nil
 			},
 		},
 		{
