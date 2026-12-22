@@ -13,6 +13,7 @@ import (
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Query"
 	"google.golang.org/grpc"
 
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/config"
 )
@@ -22,14 +23,14 @@ func TestQueryServiceRequestsGoToSessionNode(t *testing.T) {
 
 	for _, tt := range []struct {
 		name string
-		opts []config.Option
+		wire bool
 	}{
-		{name: "default"},
-		{name: "proto wire decoding", opts: []config.Option{config.WithProtoWireDecoding(true)}},
+		{name: "standard decoding"},
+		{name: "wire decoding", wire: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cc := &nodeRecordingConn{nodeID: nodeID, nodes: make(map[string]uint32)}
-			connector, err := Open(namedDriver{}, cc, config.New(tt.opts...), WithQueryService(true))
+			connector, err := Open(namedDriver{}, cc, config.New(config.WithProtoWireDecoding(tt.wire)), WithQueryService(true))
 			require.NoError(t, err)
 
 			db := sql.OpenDB(connector)
@@ -48,6 +49,7 @@ func TestQueryServiceRequestsGoToSessionNode(t *testing.T) {
 				Ydb_Query_V1.QueryService_CommitTransaction_FullMethodName: nodeID,
 				Ydb_Query_V1.QueryService_DeleteSession_FullMethodName:     nodeID,
 			}, cc.nodes)
+			require.Equal(t, tt.wire, cc.wireDecoding, "binding the session to its node must preserve row decoding")
 		})
 	}
 }
@@ -61,8 +63,9 @@ func (namedDriver) Name() string { return "/local" }
 type nodeRecordingConn struct {
 	nodeID int64
 
-	mu    sync.Mutex
-	nodes map[string]uint32
+	mu           sync.Mutex
+	nodes        map[string]uint32
+	wireDecoding bool
 }
 
 func (c *nodeRecordingConn) record(ctx context.Context, method string) {
@@ -93,9 +96,22 @@ func (c *nodeRecordingConn) Invoke(ctx context.Context, method string, _, reply 
 }
 
 func (c *nodeRecordingConn) NewStream(
-	ctx context.Context, _ *grpc.StreamDesc, method string, _ ...grpc.CallOption,
+	ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption,
 ) (grpc.ClientStream, error) {
 	c.record(ctx, method)
+
+	return conn.FallbackCodecStreamInterceptor(ctx, desc, nil, method, c.openStream, opts...)
+}
+
+func (c *nodeRecordingConn) openStream(
+	ctx context.Context, _ *grpc.StreamDesc, _ *grpc.ClientConn, method string, opts ...grpc.CallOption,
+) (grpc.ClientStream, error) {
+	if method == Ydb_Query_V1.QueryService_ExecuteQuery_FullMethodName {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+
+		c.wireDecoding = conn.HasCodecCallOption(opts...)
+	}
 
 	return &singleMessageStream{ctx: ctx}, nil
 }
