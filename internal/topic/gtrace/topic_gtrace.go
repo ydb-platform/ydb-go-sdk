@@ -1120,6 +1120,40 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
+	if h1, h2 := lhs.OnWriterAcceptedMessages, rhs.OnWriterAcceptedMessages; h1 != nil || h2 != nil {
+		ret.OnWriterAcceptedMessages = func(t trace.TopicWriterAcceptedMessagesInfo) {
+			if options.panicCallback != nil {
+				defer func() {
+					if e := recover(); e != nil {
+						options.panicCallback(e)
+					}
+				}()
+			}
+			if h1 != nil {
+				h1(t)
+			}
+			if h2 != nil {
+				h2(t)
+			}
+		}
+	}
+	if h1, h2 := lhs.OnWriterWrittenMessages, rhs.OnWriterWrittenMessages; h1 != nil || h2 != nil {
+		ret.OnWriterWrittenMessages = func(t trace.TopicWriterWrittenMessagesInfo) {
+			if options.panicCallback != nil {
+				defer func() {
+					if e := recover(); e != nil {
+						options.panicCallback(e)
+					}
+				}()
+			}
+			if h1 != nil {
+				h1(t)
+			}
+			if h2 != nil {
+				h2(t)
+			}
+		}
+	}
 	if h1, h2 := lhs.OnListenerStart, rhs.OnListenerStart; h1 != nil || h2 != nil {
 		ret.OnListenerStart = func(t trace.TopicListenerStartInfo) {
 			if options.panicCallback != nil {
@@ -1910,6 +1944,20 @@ func onWriterReadUnknownGrpcMessage(t *trace.Topic, t1 trace.TopicOnWriterReadUn
 	}
 	fn(t1)
 }
+func onWriterAcceptedMessages(t *trace.Topic, t1 trace.TopicWriterAcceptedMessagesInfo) {
+	fn := t.OnWriterAcceptedMessages
+	if fn == nil {
+		return
+	}
+	fn(t1)
+}
+func onWriterWrittenMessages(t *trace.Topic, t1 trace.TopicWriterWrittenMessagesInfo) {
+	fn := t.OnWriterWrittenMessages
+	if fn == nil {
+		return
+	}
+	fn(t1)
+}
 func onListenerStart(t *trace.Topic, t1 trace.TopicListenerStartInfo) {
 	fn := t.OnListenerStart
 	if fn == nil {
@@ -2560,6 +2608,21 @@ func TopicOnWriterReadUnknownGrpcMessage(t *trace.Topic, c *context.Context, wri
 	p.SessionID = sessionID
 	p.Error = e
 	onWriterReadUnknownGrpcMessage(t, p)
+}
+// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+func TopicOnWriterAcceptedMessages(t *trace.Topic, writer trace.TopicWriterInfo, messagesCount int, bytesSize int64) {
+	var p trace.TopicWriterAcceptedMessagesInfo
+	p.Writer = writer
+	p.MessagesCount = messagesCount
+	p.BytesSize = bytesSize
+	onWriterAcceptedMessages(t, p)
+}
+// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+func TopicOnWriterWrittenMessages(t *trace.Topic, writer trace.TopicWriterInfo, messagesCount int) {
+	var p trace.TopicWriterWrittenMessagesInfo
+	p.Writer = writer
+	p.MessagesCount = messagesCount
+	onWriterWrittenMessages(t, p)
 }
 // Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 func TopicOnListenerStart(t *trace.Topic, c *context.Context, listenerID string, consumer string, e error) {

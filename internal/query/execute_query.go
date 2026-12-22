@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/durationpb"
 
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/params"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/arrow"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/options"
@@ -61,19 +62,13 @@ func executeQueryScriptRequest(q string, cfg executeScriptConfig) (
 	}
 
 	request := &Ydb_Query.ExecuteScriptRequest{
-		OperationParams: &Ydb_Operations.OperationParams{
-			OperationMode:    0,
-			OperationTimeout: nil,
-			CancelAfter:      nil,
-			Labels:           nil,
-			ReportCostInfo:   0,
-		},
-		ExecMode:      Ydb_Query.ExecMode(cfg.ExecMode()),
-		ScriptContent: queryQueryContent(Ydb_Query.Syntax(cfg.Syntax()), q),
-		Parameters:    params,
-		StatsMode:     Ydb_Query.StatsMode(cfg.StatsMode()),
-		ResultsTtl:    durationpb.New(cfg.ResultsTTL()),
-		PoolId:        cfg.ResourcePool(),
+		OperationParams: cfg.OperationParams(),
+		ExecMode:        Ydb_Query.ExecMode(cfg.ExecMode()),
+		ScriptContent:   queryQueryContent(Ydb_Query.Syntax(cfg.Syntax()), q),
+		Parameters:      params,
+		StatsMode:       Ydb_Query.StatsMode(cfg.StatsMode()),
+		ResultsTtl:      durationpb.New(cfg.ResultsTTL()),
+		PoolId:          cfg.ResourcePool(),
 	}
 
 	return request, cfg.CallOptions(), nil
@@ -132,6 +127,10 @@ func execute(
 	}
 
 	executeCtx, executeCancel := xcontext.WithCancel(xcontext.ValueOnly(ctx))
+	// An implicit query creates its session on the chosen node, so a retry can use another node's capacity.
+	if sessionID == "" {
+		executeCtx = balancer.BanOnOperationError(executeCtx, Ydb.StatusIds_OVERLOADED, Ydb.StatusIds_UNAVAILABLE)
+	}
 
 	// AfterFunc propagates parent cancellation to executeCtx during ExecuteQuery,
 	// ensuring the gRPC call honors ctx's lifetime (e.g. user cancel, deadline).

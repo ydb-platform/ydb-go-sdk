@@ -69,6 +69,7 @@ var (
 type WriterReconnectorConfig struct {
 	WritersCommonConfig
 
+	WriterName                   string
 	MaxMessageSize               int
 	MaxQueueLen                  int
 	Common                       config.Common
@@ -255,6 +256,10 @@ func newWriterReconnectorStopped(
 
 	res.queue.OnAckReceived = res.onAckReceived
 	res.queue.AckCallback = res.cfg.OnAckReceivedCallback
+	if !cfg.MultiMode && !cfg.directWriteEnabled {
+		res.queue.tracer = cfg.Tracer
+		res.queue.writer = trace.TopicWriterInfo{Topic: cfg.topic, WriterName: cfg.WriterName}
+	}
 
 	for codec, encoder := range cfg.AdditionalEncoders {
 		res.encodersMap.AddSharedEncoder(codec, encoder)
@@ -391,13 +396,17 @@ func (w *WriterReconnector) writeCommon(
 	semaphoreWeight *int64,
 	preserveAssignedFields bool,
 ) (resErr error) {
-	if err := w.checkMessages(messages); err != nil {
+	uncompressedSize, err := w.checkMessages(messages)
+	if err != nil {
 		return err
 	}
 
 	waiter, err := w.addMessageToInternalQueueWithLock(messages, semaphoreWeight, preserveAssignedFields)
 	if err != nil {
 		return err
+	}
+	if w.queue.tracer != nil {
+		gtrace.TopicOnWriterAcceptedMessages(w.queue.tracer, w.queue.writer, len(messages), uncompressedSize)
 	}
 	defer func() {
 		if resErr != nil {
@@ -442,15 +451,17 @@ func (w *WriterReconnector) addMessageToInternalQueueWithLock(
 	return waiter, err
 }
 
-func (w *WriterReconnector) checkMessages(messages []messageWithDataContent) error {
+func (w *WriterReconnector) checkMessages(messages []messageWithDataContent) (int64, error) {
+	var uncompressedSize int64
 	for i := range messages {
 		size := messages[i].BufUncompressedSize
 		if size > w.cfg.MaxMessageSize {
-			return xerrors.WithStackTrace(fmt.Errorf("message size bytes %v: %w", size, errLargeMessage))
+			return 0, xerrors.WithStackTrace(fmt.Errorf("message size bytes %v: %w", size, errLargeMessage))
 		}
+		uncompressedSize += int64(size)
 	}
 
-	return nil
+	return uncompressedSize, nil
 }
 
 func (w *WriterReconnector) createMessagesWithContent(messages []PublicMessage) ([]messageWithDataContent, error) {

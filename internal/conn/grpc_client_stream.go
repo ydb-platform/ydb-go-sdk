@@ -91,13 +91,7 @@ func (s *grpcClientStream) SendMsg(m any) (err error) {
 		}
 
 		if s.sentMark.canRetry() {
-			return xerrors.WithStackTrace(xerrors.Retryable(
-				xerrors.Join(
-					s.requestCtx.Err(),
-					xerrors.Transport(err, xerrors.WithTraceID(s.traceID)),
-				),
-				xerrors.WithName("SendMsg"),
-			))
+			return beforeSendError(err, s.requestCtx.Err(), s.traceID, "SendMsg")
 		}
 
 		return xerrors.WithStackTrace(xerrors.Join(
@@ -144,13 +138,7 @@ func (s *grpcClientStream) RecvMsg(m any) (err error) {
 		}
 
 		if s.sentMark.canRetry() {
-			return xerrors.WithStackTrace(xerrors.Retryable(
-				xerrors.Join(
-					s.requestCtx.Err(),
-					xerrors.Transport(err, xerrors.WithTraceID(s.traceID)),
-				),
-				xerrors.WithName("RecvMsg"),
-			))
+			return beforeSendError(err, s.requestCtx.Err(), s.traceID, "RecvMsg")
 		}
 
 		return xerrors.WithStackTrace(xerrors.Join(

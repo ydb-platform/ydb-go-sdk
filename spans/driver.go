@@ -16,7 +16,16 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
-func traceparent(traceID string, spanID string) string {
+func traceparent(parent Span) (string, bool) {
+	spanID, valid := parent.ID()
+	if !valid {
+		return "", false
+	}
+	traceID, valid := parent.TraceID()
+	if !valid {
+		return "", false
+	}
+
 	b := xstring.Buffer()
 	defer b.Free()
 
@@ -24,9 +33,13 @@ func traceparent(traceID string, spanID string) string {
 	b.WriteString(traceID)
 	b.WriteByte('-')
 	b.WriteString(spanID)
-	b.WriteString("-01")
+	if isSampled(parent) {
+		b.WriteString("-01")
+	} else {
+		b.WriteString("-00")
+	}
 
-	return b.String()
+	return b.String(), true
 }
 
 // driver makes driver with publishing traces
@@ -69,12 +82,10 @@ func driver(adapter Adapter) trace.Driver { //nolint:gocyclo,funlen
 			if clientSpan := clientSpanFromContext(safeContextPtr(info.Context)); clientSpan != nil {
 				annotateNetworkPeer(clientSpan, info.Endpoint)
 			}
-			if id, valid := parent.ID(); valid {
-				if traceID, valid := parent.TraceID(); valid {
-					withContextPtr(info.Context, func(c context.Context) context.Context {
-						return meta.WithTraceParent(c, traceparent(traceID, id))
-					})
-				}
+			if tp, ok := traceparent(parent); ok {
+				withContextPtr(info.Context, func(c context.Context) context.Context {
+					return meta.WithTraceParent(c, tp)
+				})
 			}
 
 			return func(info trace.DriverConnInvokeDoneInfo) {
@@ -101,12 +112,10 @@ func driver(adapter Adapter) trace.Driver { //nolint:gocyclo,funlen
 			if clientSpan := clientSpanFromContext(safeContextPtr(info.Context)); clientSpan != nil {
 				annotateNetworkPeer(clientSpan, info.Endpoint)
 			}
-			if id, valid := parent.ID(); valid {
-				if traceID, valid := parent.TraceID(); valid {
-					withContextPtr(info.Context, func(c context.Context) context.Context {
-						return meta.WithTraceParent(c, traceparent(traceID, id))
-					})
-				}
+			if tp, ok := traceparent(parent); ok {
+				withContextPtr(info.Context, func(c context.Context) context.Context {
+					return meta.WithTraceParent(c, tp)
+				})
 			}
 
 			return func(info trace.DriverConnNewStreamDoneInfo) {
@@ -445,6 +454,18 @@ func setSpanAttributes(s Span, attrs ...KeyValue) {
 	if setter, ok := s.(spanAttributesSetter); ok {
 		setter.SetAttributes(attrs...)
 	}
+}
+
+type sampledSpan interface {
+	IsSampled() bool
+}
+
+func isSampled(s Span) bool {
+	if sampled, ok := s.(sampledSpan); ok {
+		return sampled.IsSampled()
+	}
+
+	return true
 }
 
 type grpcStreamMsgCountersKey struct{}

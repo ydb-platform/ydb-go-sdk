@@ -98,7 +98,7 @@ func (c *Conn) acquireRPCChannel(
 		return nil, xerrors.WithStackTrace(traceErr)
 	}
 
-	return nil, beforeSendError(err, traceID, operationName)
+	return nil, beforeSendError(err, nil, traceID, operationName)
 }
 
 // The call never reaches gRPC, so run its per-call callbacks here.
@@ -119,11 +119,13 @@ func finishBeforeRPC(ctx context.Context, opts []grpc.CallOption, err error) err
 	return err
 }
 
-func beforeSendError(err error, traceID, operationName string) error {
-	return xerrors.WithStackTrace(xerrors.Retryable(
-		xerrors.Transport(err, xerrors.WithTraceID(traceID)),
-		xerrors.WithName(operationName),
-	))
+func beforeSendError(err, ctxErr error, traceID, operationName string) error {
+	err = xerrors.Join(ctxErr, xerrors.Transport(err, xerrors.WithTraceID(traceID)))
+	if !xerrors.IsNonRetryableTransportError(err) {
+		err = xerrors.Retryable(err, xerrors.WithName(operationName))
+	}
+
+	return xerrors.WithStackTrace(err)
 }
 
 func replyWrapper(reply any) (opID string, issues []trace.Issue) {
@@ -188,7 +190,7 @@ func invoke(
 		}
 
 		if sentMark.canRetry() {
-			return opID, issues, beforeSendError(err, traceID, "Invoke")
+			return opID, issues, beforeSendError(err, nil, traceID, "Invoke")
 		}
 
 		return opID, issues, xerrors.WithStackTrace(xerrors.Transport(err,
@@ -328,7 +330,7 @@ func (c *Conn) NewStream(
 		}
 
 		if sentMark.canRetry() {
-			return nil, beforeSendError(err, traceID, "NewStream")
+			return nil, beforeSendError(err, nil, traceID, "NewStream")
 		}
 
 		return nil, xerrors.WithStackTrace(xerrors.Transport(err,
