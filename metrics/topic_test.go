@@ -794,6 +794,50 @@ func TestTopicSessionErrorLabels(t *testing.T) {
 	}
 }
 
+func TestTopicPartitionSessionGaugeSharesReaderNameWithCounters(t *testing.T) {
+	const readerName = "orders-reader"
+	for _, listener := range []bool{false, true} {
+		t.Run(map[bool]string{false: "pull", true: "listener"}[listener], func(t *testing.T) {
+			ctx := t.Context()
+			registry := newRecordingRegistry()
+			server := &topicSessionServer{breakFirst: make(chan struct{})}
+			counted := make(chan struct{}, 2)
+			db, err := ydb.Open(ctx, topicmock.GrpcMockTopicConnString(fixenv.New(t), server),
+				WithTraces(recordingConfig{registry: registry, details: trace.TopicReaderMessageEvents |
+					trace.TopicReaderPartitionEvents | trace.TopicListenerStreamEvents}),
+				// Composed after the metrics hook, so it runs once the counter is updated.
+				ydb.WithTraceTopic(trace.Topic{OnReaderReceivedMessages: func(trace.TopicReaderMessagesInfo) {
+					counted <- struct{}{}
+				}}),
+			)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close(context.Background()) })
+			labels := map[string]string{
+				"endpoint": db.Endpoint(), "database": db.Name(), "topic": "/local/orders",
+				"consumer": "workers", "reader_name": readerName,
+			}
+			value := func(name string) float64 { return registry.value("ydb.topic.reader."+name, labels) }
+
+			read, closeReader := startTopicSessionReader(t, db, listener, readerName)
+			read()
+			xtest.Receive(t, counted, "first message counted")
+			require.Equal(t, float64(1), value("partition_session.count"))
+			require.Equal(t, float64(1), value("received.messages"))
+
+			close(server.breakFirst)
+			read()
+			xtest.Receive(t, counted, "second message counted")
+			require.Equal(t, float64(1), value("partition_session.count"), "the lost stream ends its session")
+			require.Equal(t, float64(2), value("received.messages"))
+
+			require.NoError(t, closeReader(ctx))
+			require.Equal(t, map[string]float64{
+				registry.key("ydb.topic.reader.partition_session.count", labels): 0,
+			}, registry.series("ydb.topic.reader.partition_session.count"))
+		})
+	}
+}
+
 func TestTopicPartitionSessionGaugeDuringConcurrentClose(t *testing.T) {
 	const metricName = "ydb.topic.reader.partition_session.count"
 	for _, listener := range []bool{false, true} {
@@ -1201,50 +1245,6 @@ func sendTopicTestInit(stream Ydb_Topic_V1.TopicService_StreamReadServer) error 
 			InitResponse: &Ydb_Topic.StreamReadMessage_InitResponse{SessionId: "test"},
 		},
 	})
-}
-
-func TestTopicPartitionSessionGaugeSharesReaderNameWithCounters(t *testing.T) {
-	const readerName = "orders-reader"
-	for _, listener := range []bool{false, true} {
-		t.Run(map[bool]string{false: "pull", true: "listener"}[listener], func(t *testing.T) {
-			ctx := t.Context()
-			registry := newRecordingRegistry()
-			server := &topicSessionServer{breakFirst: make(chan struct{})}
-			counted := make(chan struct{}, 2)
-			db, err := ydb.Open(ctx, topicmock.GrpcMockTopicConnString(fixenv.New(t), server),
-				WithTraces(recordingConfig{registry: registry, details: trace.TopicReaderMessageEvents |
-					trace.TopicReaderPartitionEvents | trace.TopicListenerStreamEvents}),
-				// Composed after the metrics hook, so it runs once the counter is updated.
-				ydb.WithTraceTopic(trace.Topic{OnReaderReceivedMessages: func(trace.TopicReaderMessagesInfo) {
-					counted <- struct{}{}
-				}}),
-			)
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = db.Close(context.Background()) })
-			labels := map[string]string{
-				"endpoint": db.Endpoint(), "database": db.Name(), "topic": "/local/orders",
-				"consumer": "workers", "reader_name": readerName,
-			}
-			value := func(name string) float64 { return registry.value("ydb.topic.reader."+name, labels) }
-
-			read, closeReader := startTopicSessionReader(t, db, listener, readerName)
-			read()
-			xtest.Receive(t, counted, "first message counted")
-			require.Equal(t, float64(1), value("partition_session.count"))
-			require.Equal(t, float64(1), value("received.messages"))
-
-			close(server.breakFirst)
-			read()
-			xtest.Receive(t, counted, "second message counted")
-			require.Equal(t, float64(1), value("partition_session.count"), "the lost stream ends its session")
-			require.Equal(t, float64(2), value("received.messages"))
-
-			require.NoError(t, closeReader(ctx))
-			require.Equal(t, map[string]float64{
-				registry.key("ydb.topic.reader.partition_session.count", labels): 0,
-			}, registry.series("ydb.topic.reader.partition_session.count"))
-		})
-	}
 }
 
 func startTopicSessionReader(
