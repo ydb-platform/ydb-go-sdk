@@ -2,6 +2,7 @@ package topiclistenerinternal
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 
@@ -107,7 +108,7 @@ func TestListenerReportsEachPartitionSessionOnce(t *testing.T) {
 	}
 }
 
-func TestListenerCloseReportsSessionsTogetherAfterCancellation(t *testing.T) {
+func TestListenerWorkerErrorReportsSessionsTogetherAfterCancellation(t *testing.T) {
 	e := fixenv.New(t)
 	listener := StreamListener(e)
 	ctx := listener.background.Context()
@@ -116,31 +117,80 @@ func TestListenerCloseReportsSessionsTogetherAfterCancellation(t *testing.T) {
 		delta    int
 		canceled bool
 	}
-	var updates []update
+	updates := make(chan update, 4)
 	listener.sessions.TrackActive(&trace.Topic{
 		OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
-			updates = append(updates, update{info.Topic, info.Delta, ctx.Err() != nil})
+			updates <- update{info.Topic, info.Delta, ctx.Err() != nil}
+		},
+	}, listener.cfg.TopicReaderInfo)
+
+	handler := EventHandlerMock(e)
+	gomock.InOrder(
+		handler.EXPECT().OnStartPartitionSessionRequest(gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, event *PublicEventStartPartitionSession) error {
+				event.Confirm()
+
+				return nil
+			}),
+		handler.EXPECT().OnStartPartitionSessionRequest(gomock.Any(), gomock.Any()).
+			Return(errors.New("application rejected the second partition")),
+	)
+
+	start := createTestStartPartitionRequest()
+	require.NoError(t, listener.routeMessage(ctx, start))
+	xtest.Receive(t, listener.hasNewMessagesToSend, "first start acknowledgement")
+
+	rejected := createTestStartPartitionRequest()
+	rejected.PartitionSession.PartitionID++
+	rejected.PartitionSession.PartitionSessionID++
+	require.NoError(t, listener.routeMessage(ctx, rejected))
+	xtest.WaitChannelClosed(t, ctx.Done())
+
+	require.NoError(t, listener.Close(sf.Context(e), ErrUserCloseTopic))
+	require.Len(t, updates, 3, "Close must publish one update for both ended sessions")
+	require.Equal(t, update{topic: "test-topic", delta: 1}, <-updates)
+	require.Equal(t, update{topic: "test-topic", delta: 1}, <-updates)
+	require.Equal(t, update{topic: "test-topic", delta: -2, canceled: true}, <-updates)
+}
+
+func TestListenerCloseWaitsForWorkerSessionEnd(t *testing.T) {
+	e := fixenv.New(t)
+	listener := StreamListener(e)
+	var cancelWorker context.CancelFunc
+	listener.tracer.OnPartitionWorkerStart = func(info trace.TopicPartitionWorkerStartInfo) {
+		*info.Context, cancelWorker = context.WithCancel(*info.Context)
+	}
+
+	started, allowHandlerReturn := make(chan struct{}), make(chan struct{})
+	reporting, allowReportReturn := make(chan struct{}), make(chan struct{})
+	releaseHandler := sync.OnceFunc(func() { close(allowHandlerReturn) })
+	releaseReport := sync.OnceFunc(func() { close(allowReportReturn) })
+	defer releaseHandler()
+	defer releaseReport()
+	listener.sessions.TrackActive(&trace.Topic{
+		OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
+			if info.Delta < 0 {
+				close(reporting)
+				<-allowReportReturn
+			}
 		},
 	}, listener.cfg.TopicReaderInfo)
 	EventHandlerMock(e).EXPECT().OnStartPartitionSessionRequest(gomock.Any(), gomock.Any()).
-		DoAndReturn(func(_ context.Context, event *PublicEventStartPartitionSession) error {
-			event.Confirm()
+		DoAndReturn(func(ctx context.Context, _ *PublicEventStartPartitionSession) error {
+			close(started)
+			<-allowHandlerReturn
 
-			return nil
-		}).Times(2)
+			return ctx.Err()
+		})
 
-	for _, id := range []int64{100, 101} {
-		start := createTestStartPartitionRequest()
-		start.PartitionSession.PartitionSessionID = rawtopicreader.PartitionSessionID(id)
-		start.PartitionSession.PartitionID = id
-		require.NoError(t, listener.routeMessage(ctx, start))
-		xtest.Receive(t, listener.hasNewMessagesToSend, "start acknowledgement")
-	}
+	require.NoError(t, listener.routeMessage(listener.background.Context(), createTestStartPartitionRequest()))
+	xtest.WaitChannelClosed(t, started)
+	cancelWorker()
+	xtest.WaitChannelClosed(t, reporting)
+	releaseHandler()
 
+	ctx := xtest.ContextWithCommonTimeout(t.Context(), t)
+	require.ErrorIs(t, listener.Close(ctx, ErrUserCloseTopic), context.DeadlineExceeded)
+	releaseReport()
 	require.NoError(t, listener.Close(sf.Context(e), ErrUserCloseTopic))
-	require.Equal(t, []update{
-		{topic: "test-topic", delta: 1},
-		{topic: "test-topic", delta: 1},
-		{topic: "test-topic", delta: -2, canceled: true},
-	}, updates)
 }

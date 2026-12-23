@@ -228,7 +228,7 @@ func (r *readerReconnector) Commit(
 	return err
 }
 
-func (r *readerReconnector) CloseWithError(ctx context.Context, reason error) error {
+func (r *readerReconnector) close(ctx context.Context, reason error) error {
 	var closeErr error
 	r.closeOnce.Do(func() {
 		closeErr = r.background.Close(ctx, reason)
@@ -264,7 +264,14 @@ func (r *readerReconnector) CloseWithError(ctx context.Context, reason error) er
 	return closeErr
 }
 
-func (r *readerReconnector) waitForSessionUpdates(ctx context.Context) error {
+func (r *readerReconnector) CloseWithError(ctx context.Context, reason error) error {
+	if err := r.close(ctx, reason); err != nil {
+		return err
+	}
+	if r.tracer.OnReaderPartitionSessionsChanged == nil {
+		return nil
+	}
+
 	// A timed-out Close may leave a reconnect attempt retiring a late stream.
 	connecting := xsync.WithRLock(&r.m, func() empty.Chan { return r.streamConnectionInProgress })
 	select {
@@ -354,7 +361,7 @@ func (r *readerReconnector) reconnectionLoop(ctx context.Context) {
 					return
 				}
 			} else {
-				_ = r.CloseWithError(ctx, stopRetryReason)
+				_ = r.close(ctx, stopRetryReason)
 				logCtx := r.logContext
 				gtrace.TopicOnReaderReconnect(r.tracer, &logCtx, request.reason)(stopRetryReason)
 
@@ -428,7 +435,7 @@ func (r *readerReconnector) reconnect(ctx context.Context, reason error, oldRead
 		})
 	default:
 		// unretriable error
-		_ = r.CloseWithError(ctx, err)
+		_ = r.close(ctx, err)
 	}
 
 	r.m.WithLock(func() {
@@ -586,7 +593,7 @@ func (r *readerReconnector) stream(ctx context.Context) (batchedStreamReader, er
 
 func (r *readerReconnector) handlePanic() {
 	if p := recover(); p != nil {
-		_ = r.CloseWithError(context.Background(), xerrors.WithStackTrace(fmt.Errorf("handled panic: %v", p)))
+		_ = r.close(context.Background(), xerrors.WithStackTrace(fmt.Errorf("handled panic: %v", p)))
 	}
 }
 

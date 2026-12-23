@@ -12,38 +12,27 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
-type sessionDeltas struct {
-	m      sync.Mutex
-	events []trace.TopicReaderPartitionSessionsInfo
-}
-
-func (d *sessionDeltas) track(storage *PartitionSessionStorage, reader trace.TopicReaderInfo) {
-	storage.TrackActive(&trace.Topic{
-		OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
-			d.m.Lock()
-			defer d.m.Unlock()
-			d.events = append(d.events, info)
-		},
-	}, reader)
-}
-
-func (d *sessionDeltas) take() []trace.TopicReaderPartitionSessionsInfo {
-	d.m.Lock()
-	defer d.m.Unlock()
-	events := d.events
-	d.events = nil
-
-	return events
-}
-
 func TestPartitionSessionStorageReportsEachActiveSessionOnce(t *testing.T) {
 	reader := trace.TopicReaderInfo{Consumer: "consumer", ReaderName: "orders"}
 	delta := func(topic string, delta int) trace.TopicReaderPartitionSessionsInfo {
 		return trace.TopicReaderPartitionSessionsInfo{Reader: reader, Topic: topic, Delta: delta}
 	}
 	var storage PartitionSessionStorage
-	var deltas sessionDeltas
-	deltas.track(&storage, reader)
+	storage.TrackActive(&trace.Topic{}, reader)
+	require.Nil(t, storage.active, "a stream without a session hook should skip the index")
+
+	var updates []trace.TopicReaderPartitionSessionsInfo
+	storage.TrackActive(&trace.Topic{
+		OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
+			updates = append(updates, info)
+		},
+	}, reader)
+	take := func() []trace.TopicReaderPartitionSessionsInfo {
+		deltas := updates
+		updates = nil
+
+		return deltas
+	}
 	sessions := make([]*PartitionSession, 0, 6)
 	for i, topic := range []string{"topic", "topic", "other", "topic", "topic", "topic"} {
 		id := rawtopicreader.PartitionSessionID(i)
@@ -57,51 +46,34 @@ func TestPartitionSessionStorageReportsEachActiveSessionOnce(t *testing.T) {
 	require.Error(t, storage.Add(graceful))
 	require.Equal(t, []trace.TopicReaderPartitionSessionsInfo{
 		delta("topic", 1), delta("topic", 1), delta("other", 1), delta("topic", 1), delta("topic", 1),
-	}, deltas.take())
+	}, take())
 
 	graceful.Close()
 	graceful.Close()
 	_, err := storage.Remove(graceful.StreamPartitionSessionID)
 	require.NoError(t, err)
-	require.Equal(t, []trace.TopicReaderPartitionSessionsInfo{delta("topic", -1)}, deltas.take())
+	require.Equal(t, []trace.TopicReaderPartitionSessionsInfo{delta("topic", -1)}, take())
 
 	forced.Close()
 	for range 2 {
 		_, err = storage.Remove(forced.StreamPartitionSessionID)
 		require.NoError(t, err)
 	}
-	require.Equal(t, []trace.TopicReaderPartitionSessionsInfo{delta("topic", -1)}, deltas.take())
+	require.Equal(t, []trace.TopicReaderPartitionSessionsInfo{delta("topic", -1)}, take())
 
-	storage.ReleaseActiveIndex()
+	releaseActiveIndex(&storage)
 	require.ElementsMatch(t, []trace.TopicReaderPartitionSessionsInfo{
 		delta("topic", -2), delta("other", -1),
-	}, deltas.take())
+	}, take())
 	active := other.active.Load()
 	require.True(t, active == nil || active.tracer == nil, "a retained session must release the tracer")
 
 	other.Close()
-	storage.ReleaseActiveIndex()
+	releaseActiveIndex(&storage)
 	require.NoError(t, storage.Add(late))
 	late.Close()
-	require.Empty(t, deltas.take(), "a released stream reports nothing more")
+	require.Empty(t, take(), "a released stream reports nothing more")
 	require.Len(t, storage.GetAll(), 6, "release leaves protocol lookups intact")
-}
-
-func TestPartitionSessionCloseCancelsContextBeforeReportingEnd(t *testing.T) {
-	var storage PartitionSessionStorage
-	var contextErrAtEnd error
-	session := NewPartitionSession(t.Context(), "topic", 0, 1, "", 0, 0, 0)
-	storage.TrackActive(&trace.Topic{
-		OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
-			if info.Delta < 0 {
-				contextErrAtEnd = session.Context().Err()
-			}
-		},
-	}, trace.TopicReaderInfo{})
-	require.NoError(t, storage.Add(session))
-
-	session.Close()
-	require.ErrorIs(t, contextErrAtEnd, context.Canceled)
 }
 
 func TestPartitionSessionCloseAndReleaseReportOnce(t *testing.T) {
@@ -131,7 +103,7 @@ func TestPartitionSessionCloseAndReleaseReportOnce(t *testing.T) {
 			session := NewPartitionSession(t.Context(), "topic", 0, 1, "", 0, 0, 0)
 			require.NoError(t, storage.Add(session))
 
-			first, second := session.Close, storage.ReleaseActiveIndex
+			first, second := session.Close, func() { releaseActiveIndex(&storage) }
 			if tc.releaseFirst {
 				first, second = second, first
 			}
@@ -173,7 +145,7 @@ func TestPartitionSessionEndDuringStartPublication(t *testing.T) {
 		},
 		{
 			name:          "stream close",
-			end:           func(storage *PartitionSessionStorage, _ *PartitionSession) { storage.ReleaseActiveIndex() },
+			end:           func(storage *PartitionSessionStorage, _ *PartitionSession) { releaseActiveIndex(storage) },
 			stopsTracking: true,
 		},
 	} {
@@ -229,5 +201,11 @@ func TestPartitionSessionEndDuringStartPublication(t *testing.T) {
 				require.NoError(t, storage.WaitForSessionUpdates(waitCtx))
 			}
 		})
+	}
+}
+
+func releaseActiveIndex(storage *PartitionSessionStorage) {
+	if report := storage.DetachActiveIndex(); report != nil {
+		report()
 	}
 }

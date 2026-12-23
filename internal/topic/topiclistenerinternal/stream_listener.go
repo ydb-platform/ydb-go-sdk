@@ -149,11 +149,9 @@ func (l *streamListener) Close(ctx context.Context, reason error) error {
 // the caller context to bound its own wait, while cleanup continues until callbacks
 // and internal workers stop. After all resources are closed, finishClose records the
 // final error and closes done so concurrent Close and WaitStop calls can proceed.
-func (l *streamListener) finishClose(cleanupCtx context.Context, reason error, done empty.Chan, workersToClose int) {
-	var reportSessionEnds func()
-	if l.sessions != nil {
-		reportSessionEnds = l.sessions.DetachActiveIndex()
-	}
+func (l *streamListener) finishClose(
+	cleanupCtx context.Context, reason error, reportSessionEnds func(), workersToClose int,
+) {
 	logCtx := cleanupCtx
 	closeDone := gtrace.TopicOnListenerClose(l.tracer, &logCtx, l.listenerID, l.sessionID, reason)
 
@@ -162,9 +160,13 @@ func (l *streamListener) finishClose(cleanupCtx context.Context, reason error, d
 	if l.streamClose != nil {
 		l.streamClose(reason)
 	}
-	if err := l.background.CloseWithCallback(cleanupCtx, reason, reportSessionEnds); err != nil &&
+	if err := l.background.Close(cleanupCtx, reason); err != nil &&
 		!errors.Is(err, background.ErrAlreadyClosed) {
 		resErrors = append(resErrors, err)
+	}
+
+	if reportSessionEnds != nil {
+		reportSessionEnds()
 	}
 
 	// Canceling the listener also stops each partition worker. Its callback
@@ -182,6 +184,7 @@ func (l *streamListener) finishClose(cleanupCtx context.Context, reason error, d
 		for _, session := range l.sessions.GetAll() {
 			session.Close()
 		}
+		_ = l.sessions.WaitForSessionUpdates(cleanupCtx)
 	}
 
 	var shutdownErr error
@@ -190,7 +193,7 @@ func (l *streamListener) finishClose(cleanupCtx context.Context, reason error, d
 		shutdownErr = l.shutdownErr
 	})
 	closeDone(workersToClose, shutdownErr)
-	close(done)
+	close(l.shutdownDone)
 }
 
 // goClose starts shutdown exactly once and returns the channel shared by all
@@ -203,7 +206,9 @@ func (l *streamListener) goClose(ctx context.Context, reason error) empty.Chan {
 		if l.closing.CompareAndSwap(false, true) {
 			l.shutdownDone = make(empty.Chan)
 			cleanupCtx := xcontext.ValueOnly(ctx)
-			go l.finishClose(cleanupCtx, reason, l.shutdownDone, len(l.workers))
+			// Detach before a worker can publish an individual session end during shutdown.
+			reportSessionEnds := l.sessions.DetachActiveIndex()
+			go l.finishClose(cleanupCtx, reason, reportSessionEnds, len(l.workers))
 		}
 
 		return l.shutdownDone
@@ -211,9 +216,7 @@ func (l *streamListener) goClose(ctx context.Context, reason error) empty.Chan {
 }
 
 func (l *streamListener) startBackground() {
-	if l.tracer.OnReaderPartitionSessionsChanged != nil {
-		l.sessions.TrackActive(l.tracer, l.cfg.TopicReaderInfo)
-	}
+	l.sessions.TrackActive(l.tracer, l.cfg.TopicReaderInfo)
 	l.background.Start("stream listener send loop", l.sendMessagesLoop)
 	l.background.Start("stream listener receiver", l.receiveMessagesLoop)
 	l.syncCommitter.Start()

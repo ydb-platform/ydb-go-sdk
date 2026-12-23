@@ -38,20 +38,15 @@ func (c *PartitionSessionStorage) initNeedLock() {
 
 // TrackActive reports active sessions to OnReaderPartitionSessionsChanged. Call it before the storage is shared.
 func (c *PartitionSessionStorage) TrackActive(tracer *trace.Topic, reader trace.TopicReaderInfo) {
-	c.active = &activeSessions{tracer: tracer, reader: reader, counts: make(map[string]int)}
-}
-
-// ReleaseActiveIndex reports the sessions that are still active as ended and stops tracking.
-func (c *PartitionSessionStorage) ReleaseActiveIndex() {
-	if report := c.DetachActiveIndex(); report != nil {
-		report()
+	if tracer.OnReaderPartitionSessionsChanged != nil {
+		c.active = &activeSessions{tracer: tracer, reader: reader, counts: make(map[string]int)}
 	}
 }
 
 // DetachActiveIndex stops tracking immediately. The returned callback, if non-nil,
 // reports the remaining sessions as ended and must be called once.
 func (c *PartitionSessionStorage) DetachActiveIndex() func() {
-	if c.active == nil {
+	if c == nil || c.active == nil {
 		return nil
 	}
 

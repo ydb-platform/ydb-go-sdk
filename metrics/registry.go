@@ -43,8 +43,7 @@ type RegistryWithDescriptors interface {
 // not implement RegistryWithGaugeDescriptors continue to use Registry.GaugeVec.
 // With on the returned vector may receive a subset of the declared label names.
 // An omitted name means the attribute is absent, not an empty string.
-// This capability is intentionally additive so existing Registry and Config
-// implementations remain valid.
+// Topic metrics use gauge descriptors when their counters also use descriptors.
 //
 // Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
 type RegistryWithGaugeDescriptors interface {
