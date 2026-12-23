@@ -872,8 +872,6 @@ func TestQueue_WaitLastWrittenSharesAck(t *testing.T) {
 	require.NoError(t, q.WaitLastWritten(t.Context()))
 }
 
-const queueWaitTestTimeout = 5 * time.Second
-
 // Done is called by Wait after obtaining the message's ack channel.
 type queueWaitContext struct {
 	context.Context //nolint:containedctx // Decorate Done to synchronize the test with Wait.
@@ -925,18 +923,6 @@ func requireAckChannelOpen(t *testing.T, acked empty.Chan) {
 	case <-acked:
 		t.Fatal("unacknowledged message notification was closed")
 	default:
-	}
-}
-
-func waitQueueResult(t *testing.T, done <-chan error) error {
-	t.Helper()
-	select {
-	case err := <-done:
-		return err
-	case <-time.After(queueWaitTestTimeout):
-		t.Fatal("timed out waiting for queue operation")
-
-		return nil
 	}
 }
 
