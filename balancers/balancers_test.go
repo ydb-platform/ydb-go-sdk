@@ -220,7 +220,7 @@ func TestWithMaxConnections(t *testing.T) {
 		endpoint.New("local", endpoint.WithLocation("local")),
 		endpoint.New("remote", endpoint.WithLocation("remote")),
 	}))
-	require.Equal(t, 2, WithMaxConnections(base, 2).MaxConnections())
+	require.Zero(t, WithMaxConnections(base, -1).MaxConnections())
 }
 
 func requireSamePolicySemantics(

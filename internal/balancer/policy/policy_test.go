@@ -90,6 +90,10 @@ func TestPolicyMaxConnections(t *testing.T) {
 	valid := WithMaxConnections(invalid, 2)
 	require.NoError(t, Validate(valid))
 	require.Equal(t, "SingleConn{MaxConnections=2}", valid.String())
+	unlimited := WithMaxConnections(valid, -1)
+	require.NoError(t, Validate(unlimited))
+	require.Equal(t, SingleConn(), unlimited)
+	require.Equal(t, 2, valid.MaxConnections())
 }
 
 func TestApplyPreference(t *testing.T) {

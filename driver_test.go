@@ -15,7 +15,7 @@ import (
 
 func TestOpen(t *testing.T) {
 	t.Run("invalid connection limit", func(t *testing.T) {
-		for _, limit := range []int{-1, 0, 1} {
+		for _, limit := range []int{-2, 0, 1} {
 			p := balancers.WithMaxConnections(balancers.RandomChoice(), limit)
 			for _, opt := range []ydb.Option{ydb.WithBalancer(p), ydb.With(config.WithBalancer(p))} {
 				db, err := ydb.Open(t.Context(), "grpc://localhost:2136/local", opt, ydb.WithTraceDriver(trace.Driver{

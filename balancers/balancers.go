@@ -34,8 +34,9 @@ func SingleConn() policy.Policy {
 // creates a gRPC channel on first use and retains it while discovery lists
 // the endpoint. The number of channels can therefore exceed the limit.
 //
-// ydb.Open returns an error if maxConnections is less than 2.
-// For one connection use [SingleConn]. For no limit omit WithMaxConnections.
+// Pass -1 to remove any limit previously set on p.
+// For all other values below 2, ydb.Open returns an error.
+// For one connection use [SingleConn].
 func WithMaxConnections(p policy.Policy, maxConnections int) policy.Policy {
 	return policy.WithMaxConnections(p, maxConnections)
 }

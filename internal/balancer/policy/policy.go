@@ -60,16 +60,20 @@ func SingleConn() Policy {
 
 // WithMaxConnections returns a policy with a soft limit on its active connection set.
 func WithMaxConnections(policy Policy, maxConnections int) Policy {
-	policy.maxConnections = &maxConnections
+	if maxConnections == -1 {
+		policy.maxConnections = nil
+	} else {
+		policy.maxConnections = &maxConnections
+	}
 
 	return policy
 }
 
-var errInvalidLimit = errors.New("balancers.WithMaxConnections requires a limit of at least 2")
+var errInvalidLimit = errors.New("balancers.WithMaxConnections requires -1 (unlimited) or a limit of at least 2")
 
 func Validate(p Policy) error {
 	if p.maxConnections != nil && *p.maxConnections < 2 {
-		return fmt.Errorf("%w, got %d. Use balancers.SingleConn() for one connection or omit the limit for no restriction",
+		return fmt.Errorf("%w, got %d. Use balancers.SingleConn() for one connection",
 			errInvalidLimit, *p.maxConnections)
 	}
 
