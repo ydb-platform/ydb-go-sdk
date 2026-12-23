@@ -102,6 +102,7 @@ func NewReader(
 	reader := newReaderReconnector(
 		cfg.BaseContext,
 		readerID,
+		cfg.TopicReaderInfo,
 		readerConnector,
 		cfg.OperationTimeout(),
 		cfg.RetrySettings,
