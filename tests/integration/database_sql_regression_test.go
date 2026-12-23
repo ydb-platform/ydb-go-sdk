@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -26,6 +27,48 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/table"
 	"github.com/ydb-platform/ydb-go-sdk/v3/types"
 )
+
+func TestDatabaseSQLAutoDeclareNullableArguments(t *testing.T) {
+	for _, queryService := range []bool{true, false} {
+		t.Run(fmt.Sprintf("QueryService=%v", queryService), func(t *testing.T) {
+			scope := newScope(t)
+			db := scope.SQLDriver(
+				ydb.WithAutoDeclare(),
+				ydb.WithQueryService(queryService),
+			)
+
+			var isNull bool
+			row := db.QueryRowContext(scope.Ctx, `SELECT $null_byte IS NULL`,
+				sql.Named("null_byte", (*sql.NullByte)(nil)),
+			)
+			scope.Require.NoError(row.Scan(&isNull))
+			scope.Require.True(isNull)
+
+			row = db.QueryRowContext(scope.Ctx, `SELECT $custom IS NULL`, sql.Named("custom", (*nilValuer)(nil)))
+			scope.Require.ErrorContains(row.Err(), "unsupported type for NULL")
+		})
+	}
+}
+
+func TestDatabaseSQLDeclaredNullableArgument(t *testing.T) {
+	for _, queryService := range []bool{true, false} {
+		t.Run(fmt.Sprintf("QueryService=%v", queryService), func(t *testing.T) {
+			scope := newScope(t)
+			db := scope.SQLDriver(ydb.WithQueryService(queryService))
+
+			var bothNull bool
+			row := db.QueryRowContext(scope.Ctx, `
+				DECLARE $x AS String?;
+				DECLARE $j AS Json?;
+				SELECT $x IS NULL AND $j IS NULL`,
+				sql.Named("x", (*sql.Null[sql.RawBytes])(nil)),
+				sql.Named("j", (*sql.Null[json.RawMessage])(nil)),
+			)
+			scope.Require.NoError(row.Scan(&bothNull))
+			scope.Require.True(bothNull)
+		})
+	}
+}
 
 func TestRegressionCloud109307(t *testing.T) {
 	var (
@@ -442,4 +485,10 @@ type testValuer struct {
 
 func (v *testValuer) Value() (driver.Value, error) {
 	return v.value, nil
+}
+
+type nilValuer string
+
+func (v nilValuer) Value() (driver.Value, error) {
+	return string(v), nil
 }

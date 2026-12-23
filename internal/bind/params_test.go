@@ -4,7 +4,9 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"testing"
 	"time"
@@ -43,6 +45,22 @@ type (
 
 func (v testValuer) Value() (driver.Value, error) {
 	return v.value, nil
+}
+
+// testEmbeddedValuer gets Value from the embedded pointer.
+type testEmbeddedValuer struct {
+	*sql.NullString
+}
+
+// testPointerValuer declares Value on the pointer receiver and handles nil by itself.
+type testPointerValuer struct{}
+
+func (v *testPointerValuer) Value() (driver.Value, error) {
+	if v == nil {
+		return "nil", nil
+	}
+
+	return "not nil", nil
 }
 
 // testJSONMarshaler is a struct with a private json.RawMessage field that
@@ -1120,6 +1138,73 @@ func TestYdbParam(t *testing.T) {
 	}
 }
 
+func TestToValueNilValuer(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		src  any
+		dst  value.Value
+	}{
+		{
+			name: "value receiver, not nil",
+			src:  &testValuer{value: "a"},
+			dst:  value.TextValue("a"),
+		},
+		{
+			name: "Value returns nil",
+			src:  testValuer{},
+			dst:  value.VoidValue(),
+		},
+		{
+			name: "pointer receiver",
+			src:  (*testPointerValuer)(nil),
+			dst:  value.TextValue("nil"),
+		},
+		{
+			name: "non-nil NullByte",
+			src:  &sql.NullByte{Byte: 42, Valid: true},
+			dst:  value.Int64Value(42),
+		},
+		{
+			name: "list without nil pointers",
+			src:  []*sql.NullString{{String: "a", Valid: true}},
+			dst:  value.ListValue(value.TextValue("a")),
+		},
+		{
+			name: "nullable list by value",
+			src:  []sql.NullString{{String: "a", Valid: true}, {}},
+			dst:  value.ListValue(value.OptionalValue(value.TextValue("a")), value.NullValue(types.Text)),
+		},
+		{
+			name: "byte list without nil pointers",
+			src:  []*sql.NullByte{{Byte: 42, Valid: true}},
+			dst:  value.ListValue(value.Int64Value(42)),
+		},
+		{
+			name: "wide int list without nil pointers",
+			src:  []*sql.Null[int]{{V: math.MaxInt, Valid: true}},
+			dst:  value.ListValue(value.Int64Value(math.MaxInt)),
+		},
+		{
+			name: "pointer receiver in list",
+			src:  []*testPointerValuer{nil},
+			dst:  value.ListValue(value.TextValue("nil")),
+		},
+		{
+			name: "struct field",
+			src: struct {
+				A *sql.NullString `sql:"a"`
+			}{},
+			dst: value.StructValue(value.StructValueField{Name: "a", V: value.NullValue(types.Text)}),
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dst, err := toValue(tt.src)
+			require.NoError(t, err)
+			require.Equal(t, tt.dst, dst)
+		})
+	}
+}
+
 func TestArgsToParams(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
@@ -1560,6 +1645,51 @@ func TestSQLNullTypes(t *testing.T) {
 			src:      sql.Null[uuid.UUID]{V: uuid.UUID{}, Valid: false},
 			expected: value.NullValue(types.UUID),
 		},
+		{
+			name:     "NullBool nil pointer",
+			src:      (*sql.NullBool)(nil),
+			expected: value.NullValue(types.Bool),
+		},
+		{
+			name:     "NullByte nil pointer",
+			src:      (*sql.NullByte)(nil),
+			expected: value.NullValue(types.Uint8),
+		},
+		{
+			name:     "sql.Null[sql.RawBytes] nil pointer",
+			src:      (*sql.Null[sql.RawBytes])(nil),
+			expected: value.NullValue(types.Bytes),
+		},
+		{
+			name:     "sql.Null[int32] nil pointer",
+			src:      (*sql.Null[int32])(nil),
+			expected: value.NullValue(types.Int32),
+		},
+		{
+			name:     "NullInt64 nil pointer",
+			src:      (*sql.NullInt64)(nil),
+			expected: value.NullValue(types.Int64),
+		},
+		{
+			name:     "NullString nil pointer",
+			src:      (*sql.NullString)(nil),
+			expected: value.NullValue(types.Text),
+		},
+		{
+			name:     "NullTime nil pointer",
+			src:      (*sql.NullTime)(nil),
+			expected: value.NullValue(types.Timestamp),
+		},
+		{
+			name:     "sql.Null[uuid.UUID] nil pointer",
+			src:      (*sql.Null[uuid.UUID])(nil),
+			expected: value.NullValue(types.UUID),
+		},
+		{
+			name:     "sql.Null[testJSONMarshaler] nil pointer",
+			src:      (*sql.Null[testJSONMarshaler])(nil),
+			expected: value.NullValue(types.JSON),
+		},
 	}
 
 	for _, tt := range tests {
@@ -1570,4 +1700,72 @@ func TestSQLNullTypes(t *testing.T) {
 			require.Equal(t, tt.expected.Yql(), result.Yql())
 		})
 	}
+}
+
+func TestUnsupportedNullType(t *testing.T) {
+	for _, src := range []any{
+		(*testValuer)(nil),
+		(*testEmbeddedValuer)(nil),
+		sql.Null[any]{},
+		(*sql.Null[any])(nil),
+		(*sql.Null[uuid.NullUUID])(nil),
+		(*sql.Null[testErrorValuer])(nil),
+		sql.Null[any]{V: (*testValuer)(nil), Valid: true},
+	} {
+		_, err := toValue(src)
+		require.ErrorIs(t, err, errUnsupportedType, "%T", src)
+	}
+}
+
+func TestSQLNullListUnsupportedValue(t *testing.T) {
+	_, err := toValue([]*sql.Null[[]any]{{V: []any{"x"}, Valid: true}, nil})
+	require.Error(t, err)
+
+	_, err = toValue([]*sql.Null[uint64]{{V: 1 << 63, Valid: true}, nil})
+	require.ErrorContains(t, err, "driver.Valuer error")
+}
+
+func TestNilValuerInComposite(t *testing.T) {
+	type row struct {
+		A *sql.NullString `sql:"a"`
+	}
+	s := &sql.NullString{String: "x", Valid: true}
+	for _, src := range []any{
+		[]*sql.NullString{s, nil},
+		[]*sql.NullString{nil, s},
+		[]*sql.NullByte{{Byte: 42, Valid: true}, nil, {}},
+		[]*sql.NullByte{nil, {}},
+		[]*sql.NullInt32{nil, {Int32: 42, Valid: true}},
+		[]*sql.Null[int32]{{V: 42, Valid: true}, nil},
+		[]*sql.Null[int]{{V: math.MaxInt, Valid: true}, nil},
+		[]*sql.Null[uint]{nil, {V: math.MaxInt, Valid: true}},
+		[]*sql.Null[uuid.UUID]{nil, {V: uuid.UUID{1}, Valid: true}},
+		[]*sql.Null[sql.RawBytes]{nil, {}},
+		[]*sql.Null[any]{nil, {V: "a", Valid: true}},
+		[]*sql.Null[any]{nil, {V: "a", Valid: true}, {V: true, Valid: true}},
+		[]row{{A: s}, {}},
+		[]row{{}, {A: s}},
+		[]any{s, (*sql.NullString)(nil)},
+		sql.Null[any]{V: []*sql.NullString{s, nil}, Valid: true},
+		map[string]*sql.NullString{"a": s, "z": nil},
+		[]sql.Null[any]{{V: "x", Valid: true}, {V: (*testValuer)(nil), Valid: true}},
+		[]sql.Null[any]{{V: "x", Valid: true}, {}},
+	} {
+		_, err := toValue(src)
+		require.ErrorIs(t, err, errUnsupportedType, "%T", src)
+	}
+}
+
+func TestSQLNullListValuerError(t *testing.T) {
+	valuerErr := errors.New("invalid data")
+	_, err := toValue([]*sql.Null[testErrorValuer]{{V: testErrorValuer{err: valuerErr}, Valid: true}, nil})
+	require.ErrorIs(t, err, valuerErr)
+}
+
+type testErrorValuer struct {
+	err error
+}
+
+func (v testErrorValuer) Value() (driver.Value, error) {
+	return nil, v.err
 }

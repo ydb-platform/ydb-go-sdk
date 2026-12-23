@@ -23,6 +23,7 @@ import (
 
 var (
 	errUnsupportedType         = errors.New("unsupported type")
+	errUnsupportedNull         = fmt.Errorf("%w for NULL", errUnsupportedType)
 	errUnnamedParam            = errors.New("unnamed param")
 	errMultipleQueryParameters = errors.New("only one query arg *table.QueryParameters allowed")
 )
@@ -30,6 +31,7 @@ var (
 var (
 	uuidType    = reflect.TypeFor[uuid.UUID]()
 	uuidPtrType = reflect.TypeFor[*uuid.UUID]()
+	valuerType  = reflect.TypeFor[driver.Valuer]()
 )
 
 func asUUID(v any) (value.Value, bool) {
@@ -66,7 +68,7 @@ func asSQLNull(v any) (value.Value, bool) {
 		return wrapWithNulls(x.Valid, value.TimestampValueFromTime(x.Time), types.Timestamp), true
 	}
 
-	return asSQLNullGeneric(v)
+	return nil, false
 }
 
 func wrapWithNulls(valid bool, val value.Value, t types.Type) value.Value {
@@ -77,53 +79,70 @@ func wrapWithNulls(valid bool, val value.Value, t types.Type) value.Value {
 	return value.NullValue(t)
 }
 
-func asSQLNullGeneric(v any) (value.Value, bool) {
-	if v == nil {
-		return nil, false
-	}
-
-	rv := reflect.ValueOf(v)
-	rt := rv.Type()
-
-	if rv.Kind() != reflect.Struct {
-		return nil, false
-	}
-
-	vField := rv.FieldByName("V")
-	validField := rv.FieldByName("Valid")
-
-	if !vField.IsValid() || !validField.IsValid() {
-		return nil, false
-	}
-
-	if validField.Kind() != reflect.Bool {
-		return nil, false
-	}
-
-	if !strings.HasPrefix(rt.String(), "sql.Null[") {
-		return nil, false
-	}
-
-	valid := validField.Bool()
-	if !valid {
-		nullType, err := toType(vField.Interface())
-		if err != nil {
-			return value.NullValue(types.Text), true
+func sqlNullFields(rv reflect.Value) (inner reflect.Value, valid bool) {
+	if rv.Kind() == reflect.Struct && strings.HasPrefix(rv.Type().String(), "sql.Null[") {
+		v := rv.FieldByName("V")
+		validField := rv.FieldByName("Valid")
+		if v.IsValid() && validField.Kind() == reflect.Bool {
+			return v, validField.Bool()
 		}
-
-		return value.NullValue(nullType), true
 	}
 
-	return asSQLNullValue(vField.Interface())
+	return reflect.Value{}, false
 }
 
-func asSQLNullValue(v any) (value.Value, bool) {
-	val, err := toValue(v)
-	if err != nil {
-		return nil, false
+func asSQLNullGeneric(inner any, valid, inCollection bool) (value.Value, error) {
+	if valid {
+		val, err := convertValue(inner, inCollection)
+		if err != nil {
+			return nil, err
+		}
+
+		return value.OptionalValue(val), nil
 	}
 
-	return value.OptionalValue(val), true
+	if inner == nil {
+		return nil, xerrors.WithStackTrace(errUnsupportedNull)
+	}
+
+	typ, err := toType(inner)
+	if err != nil {
+		typ = types.Text
+	}
+
+	return value.NullValue(typ), nil
+}
+
+func nilValuerValue(t reflect.Type, inCollection bool) value.Value {
+	if inCollection || t.PkgPath() != "database/sql" {
+		return nil
+	}
+
+	zero := reflect.Zero(t)
+	if _, ok := zero.Interface().(sql.NullByte); ok {
+		return value.NullValue(types.Uint8)
+	}
+	if v, ok := asSQLNull(zero.Interface()); ok {
+		return v
+	}
+	if inner, _ := sqlNullFields(zero); inner.IsValid() {
+		switch inner.Interface().(type) {
+		case time.Time, uuid.UUID:
+		case driver.Valuer:
+			return nil
+		case json.Marshaler:
+		default:
+			isBytes := inner.Kind() == reflect.Slice && inner.Type().Elem().Kind() == reflect.Uint8
+			if !isBytes && reflectBaseTypes[inner.Kind()] == nil {
+				return nil
+			}
+		}
+		if typ, err := toType(inner.Interface()); err == nil {
+			return value.NullValue(typ)
+		}
+	}
+
+	return nil
 }
 
 var reflectBaseTypes = map[reflect.Kind]reflect.Type{
@@ -286,8 +305,12 @@ func toType(v any) (_ types.Type, err error) { //nolint:funlen,gocyclo
 	}
 }
 
+func toValue(v any) (value.Value, error) {
+	return convertValue(v, false)
+}
+
 //nolint:gocyclo,funlen
-func toValue(v any) (_ value.Value, err error) {
+func convertValue(v any, inCollection bool) (_ value.Value, err error) {
 	if x, ok := asUUID(v); ok {
 		return x, nil
 	}
@@ -296,7 +319,23 @@ func toValue(v any) (_ value.Value, err error) {
 		return nullValue, nil
 	}
 
+	if inner, valid := sqlNullFields(reflect.ValueOf(v)); inner.IsValid() {
+		val, err := asSQLNullGeneric(inner.Interface(), valid, inCollection)
+		if err == nil || errors.Is(err, errUnsupportedNull) {
+			return val, err
+		}
+	}
+
 	if valuer, ok := v.(driver.Valuer); ok {
+		rv := reflect.ValueOf(valuer)
+		if rv.Kind() == reflect.Pointer && rv.IsNil() && rv.Type().Elem().Implements(valuerType) {
+			if val := nilValuerValue(rv.Type().Elem(), inCollection); val != nil {
+				return val, nil
+			}
+
+			return nil, xerrors.WithStackTrace(fmt.Errorf("%T: %w", v, errUnsupportedNull))
+		}
+
 		v, err = valuer.Value()
 		if err != nil {
 			return nil, xerrors.WithStackTrace(fmt.Errorf("driver.Valuer error: %w", err))
@@ -311,7 +350,7 @@ func toValue(v any) (_ value.Value, err error) {
 	case nil:
 		return value.VoidValue(), nil
 	case reflect.Value:
-		return toValue(x.Interface())
+		return convertValue(x.Interface(), inCollection)
 	case value.Value:
 		return x, nil
 	}
@@ -330,7 +369,7 @@ func toValue(v any) (_ value.Value, err error) {
 			return value.NullValue(tt), nil
 		}
 
-		vv, err := toValue(vv.Elem().Interface())
+		vv, err := convertValue(vv.Elem().Interface(), inCollection)
 		if err != nil {
 			return nil, xerrors.WithStackTrace(
 				fmt.Errorf("cannot parse value of %T: %w",
@@ -344,7 +383,7 @@ func toValue(v any) (_ value.Value, err error) {
 
 	switch x := v.(type) {
 	case reflect.Value:
-		return toValue(x.Interface())
+		return convertValue(x.Interface(), inCollection)
 	case value.Value:
 		return x, nil
 	case bool:
@@ -423,7 +462,7 @@ func toValue(v any) (_ value.Value, err error) {
 			list := make([]value.Value, v.Len())
 
 			for i := range list {
-				list[i], err = toValue(v.Index(i).Interface())
+				list[i], err = convertValue(v.Index(i).Interface(), true)
 				if err != nil {
 					return nil, xerrors.WithStackTrace(
 						fmt.Errorf("cannot parse item #%d of slice %T: %w",
@@ -439,13 +478,13 @@ func toValue(v any) (_ value.Value, err error) {
 			fields := make([]value.DictValueField, 0, len(v.MapKeys()))
 			iter := v.MapRange()
 			for iter.Next() {
-				kk, err := toValue(iter.Key().Interface())
+				kk, err := convertValue(iter.Key().Interface(), true)
 				if err != nil {
 					return nil, fmt.Errorf("cannot parse %v map key: %w",
 						iter.Key().Interface(), err,
 					)
 				}
-				vv, err := toValue(iter.Value().Interface())
+				vv, err := convertValue(iter.Value().Interface(), true)
 				if err != nil {
 					return nil, fmt.Errorf("cannot parse %v map value: %w",
 						iter.Value().Interface(), err,
@@ -472,7 +511,7 @@ func toValue(v any) (_ value.Value, err error) {
 						),
 					)
 				}
-				vv, err := toValue(v.Field(i).Interface())
+				vv, err := convertValue(v.Field(i).Interface(), inCollection)
 				if err != nil {
 					return nil, xerrors.WithStackTrace(
 						fmt.Errorf("cannot parse %v as values of struct: %w",
