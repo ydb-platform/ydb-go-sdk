@@ -32,7 +32,9 @@ func (ctrl *Control) ToYdbQueryTransactionControl() *Ydb_Query.TransactionContro
 	txControl := &Ydb_Query.TransactionControl{
 		CommitTx: ctrl.commit,
 	}
-	ctrl.selector.applyQueryTxSelector(txControl)
+	if ctrl.selector != nil {
+		ctrl.selector.applyQueryTxSelector(txControl)
+	}
 
 	return txControl
 }

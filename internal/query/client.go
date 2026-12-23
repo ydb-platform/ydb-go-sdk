@@ -199,6 +199,10 @@ func (c *Client) ExecuteScript(
 		),
 	}
 
+	if settings.HasTxConflict() {
+		return nil, xerrors.WithStackTrace(errConflictingTxOptions)
+	}
+
 	request, grpcOpts, err := executeQueryScriptRequest(q, settings)
 	if err != nil {
 		return op, xerrors.WithStackTrace(err)
@@ -473,13 +477,12 @@ func doTx(
 	return nil
 }
 
-// validateTxControl checks if user provided a TxControl with BeginTx but without CommitTx
 func validateTxControl(settings executeSettings) error {
-	if settings.UserProvidedTxControl() && settings.TxControl() != nil {
-		txControl, ok := settings.TxControl().(*tx.Control)
-		if ok && txControl.IsBeginTxWithoutCommit() {
-			return xerrors.WithStackTrace(query.ErrTxControlWithoutCommit)
-		}
+	if settings.HasTxConflict() {
+		return xerrors.WithStackTrace(errConflictingTxOptions)
+	}
+	if settings.TxControl().IsBeginTxWithoutCommit() {
+		return xerrors.WithStackTrace(query.ErrTxControlWithoutCommit)
 	}
 
 	return nil
@@ -536,9 +539,7 @@ func (c *Client) QueryRow(ctx context.Context, q string, opts ...options.Execute
 	return row, nil
 }
 
-func clientExec(ctx context.Context, pool sessionPool, q string, opts ...options.Execute) (finalErr error) {
-	settings := options.ExecuteSettings(opts...)
-
+func clientExec(ctx context.Context, pool sessionPool, q string, settings executeSettings) (finalErr error) {
 	if err := validateTxControl(settings); err != nil {
 		return err
 	}
@@ -574,8 +575,7 @@ func (c *Client) Exec(ctx context.Context, q string, opts ...options.Execute) (f
 	}
 	defer leave()
 
-	opts = c.withDefaultExecuteOptions(opts...)
-	settings := options.ExecuteSettings(opts...)
+	settings := options.ExecuteSettings(c.withDefaultExecuteOptions(opts...)...)
 	onDone := gtrace.QueryOnExec(c.config.Trace(), &ctx,
 		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/query.(*Client).Exec"),
 		q,
@@ -585,7 +585,7 @@ func (c *Client) Exec(ctx context.Context, q string, opts ...options.Execute) (f
 		onDone(finalErr)
 	}()
 
-	err = clientExec(ctx, c.pool(), q, opts...)
+	err = clientExec(ctx, c.pool(), q, settings)
 	if err != nil {
 		return xerrors.WithStackTrace(err)
 	}
@@ -593,11 +593,9 @@ func (c *Client) Exec(ctx context.Context, q string, opts ...options.Execute) (f
 	return nil
 }
 
-func clientQuery(ctx context.Context, pool sessionPool, q string, opts ...options.Execute) (
+func clientQuery(ctx context.Context, pool sessionPool, q string, settings executeSettings) (
 	r query.Result, err error,
 ) {
-	settings := options.ExecuteSettings(opts...)
-
 	if err := validateTxControl(settings); err != nil {
 		return nil, err
 	}
@@ -633,8 +631,7 @@ func (c *Client) Query(ctx context.Context, q string, opts ...options.Execute) (
 	}
 	defer leave()
 
-	opts = c.withDefaultExecuteOptions(opts...)
-	settings := options.ExecuteSettings(opts...)
+	settings := options.ExecuteSettings(c.withDefaultExecuteOptions(opts...)...)
 	onDone := gtrace.QueryOnQuery(c.config.Trace(), &ctx,
 		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/query.(*Client).Query"),
 		q, settings.Label(),
@@ -643,7 +640,7 @@ func (c *Client) Query(ctx context.Context, q string, opts ...options.Execute) (
 		onDone(err)
 	}()
 
-	r, err = clientQuery(ctx, c.pool(), q, opts...)
+	r, err = clientQuery(ctx, c.pool(), q, settings)
 	if err != nil {
 		return nil, xerrors.WithStackTrace(err)
 	}
@@ -745,6 +742,9 @@ func (c *Client) DoTx(ctx context.Context, op query.TxOperation, opts ...options
 		onDone(attempts, finalErr)
 	}()
 
+	if settings.HasTxConflict() {
+		return xerrors.WithStackTrace(errConflictingTxOptions)
+	}
 	if lazyTx := settings.LazyTx(); lazyTx != nil {
 		ctx = tx.WithLazyTx(ctx, *lazyTx)
 	}

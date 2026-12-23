@@ -21,6 +21,7 @@ var (
 	errWrongResultSetIndex     = errors.New("critical violation of the logic - wrong result set index")
 	errNilOption               = errors.New("nil option")
 	errExecuteOnCompletedTx    = errors.New("execute on completed transaction")
+	errConflictingTxOptions    = errors.New("conflicting transaction options")
 	errSessionClosed           = errors.New("session is closed")
 	errNodeShutdownHint        = xerrors.Wrap(errors.New("received node shutdown hint"))
 	errSessionShutdownHint     = xerrors.Wrap(errors.New("received session shutdown hint"))

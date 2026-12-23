@@ -185,6 +185,17 @@ func TestControl(t *testing.T) {
 	}
 }
 
+func TestOnlineReadOnlySettingsAreIndependent(t *testing.T) {
+	for _, opt := range []SettingsOption{WithOnlineReadOnly(), WithOnlineReadOnly(WithInconsistentReads())} {
+		var first, second Ydb_Query.TransactionSettings
+		opt.ApplyQueryTxSettingsOption(&first)
+		original := first.GetOnlineReadOnly().GetAllowInconsistentReads()
+		first.GetOnlineReadOnly().AllowInconsistentReads = !original
+		opt.ApplyQueryTxSettingsOption(&second)
+		require.Equal(t, original, second.GetOnlineReadOnly().GetAllowInconsistentReads())
+	}
+}
+
 func TestControlEqual(t *testing.T) {
 	t.Run("SameControls", func(t *testing.T) {
 		ctrl1 := SerializableReadWriteTxControl()

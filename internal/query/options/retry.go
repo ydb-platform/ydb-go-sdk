@@ -1,6 +1,10 @@
 package options
 
 import (
+	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Query"
+	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Table"
+	"google.golang.org/protobuf/proto"
+
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/tx"
 	"github.com/ydb-platform/ydb-go-sdk/v3/retry"
@@ -37,8 +41,10 @@ type (
 	doTxSettings struct {
 		doSettings
 
-		txSettings tx.Settings
-		lazyTx     *bool
+		txSettings    tx.Settings
+		txSettingsSet bool
+		txConflict    bool
+		lazyTx        *bool
 	}
 
 	RetryOptionsOption []retry.Option
@@ -115,7 +121,39 @@ func (opts RetryOptionsOption) applyDoTxOption(s *doTxSettings) {
 }
 
 func (opt doTxSettingsOption) applyDoTxOption(opts *doTxSettings) {
-	opts.txSettings = opt.txSettings
+	if !opts.txSettingsSet {
+		opts.txSettings = opt.txSettings
+		opts.txSettingsSet = true
+
+		return
+	}
+	if opts.txConflict {
+		return
+	}
+
+	settings := proto.CloneOf(opts.txSettings.ToYdbQuerySettings())
+	if !proto.Equal(settings, opt.txSettings.ToYdbQuerySettings()) {
+		opts.txConflict = true
+
+		return
+	}
+	opts.txSettings = tx.NewSettings(settingsSnapshot{settings})
+}
+
+type settingsSnapshot struct {
+	*Ydb_Query.TransactionSettings
+}
+
+func (s settingsSnapshot) ApplyQueryTxSettingsOption(settings *Ydb_Query.TransactionSettings) {
+	proto.Merge(settings, s.TransactionSettings)
+}
+
+func (settingsSnapshot) ApplyTableTxSettingsOption(*Ydb_Table.TransactionSettings) {
+	panic("query transaction settings cannot be used with Table Service")
+}
+
+func (s *doTxSettings) HasTxConflict() bool {
+	return s.txConflict
 }
 
 func (opt lazyTxOption) applyDoTxOption(opts *doTxSettings) {
