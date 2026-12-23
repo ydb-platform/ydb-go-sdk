@@ -35,7 +35,7 @@ func TestTopicReaderReconnectorReadReturnsTimeoutAfterSlowFailedInit(t *testing.
 			}},
 			readerConnectFuncAnswer{err: errors.New("unexpected retry after the budget expired")},
 		)
-		reader := newReaderReconnector(ctx, 1, connect, time.Minute,
+		reader := newReaderReconnector(ctx, 1, trace.TopicReaderInfo{}, connect, time.Minute,
 			topic.RetrySettings{StartTimeout: time.Second}, &trace.Topic{})
 		t.Cleanup(func() { _ = reader.CloseWithError(context.Background(), errReaderClosed) })
 
@@ -68,7 +68,7 @@ func TestTopicReaderReconnectorCountsOnlyEstablishedStreamTimeAsIdle(t *testing.
 			}},
 			readerConnectFuncAnswer{stream: replacement},
 		)
-		reader := newReaderReconnector(ctx, 1, connect, value.InfiniteDuration,
+		reader := newReaderReconnector(ctx, 1, trace.TopicReaderInfo{}, connect, value.InfiniteDuration,
 			topic.RetrySettings{StartTimeout: time.Minute}, &trace.Topic{})
 		t.Cleanup(func() { _ = reader.CloseWithError(context.Background(), errReaderClosed) })
 		require.NoError(t, reader.WaitInit(ctx))
@@ -122,11 +122,11 @@ func TestTopicReaderReconnectorUsesHealthyTimeBeforeStreamCloses(t *testing.T) {
 
 				connect := readerConnectFuncMock(
 					readerConnectFuncAnswer{callback: func(context.Context) (batchedStreamReader, error) {
-						return newTopicStreamReader(nil, 1, stream, newTopicStreamReaderConfig())
+						return newTopicStreamReader(nil, 1, stream, newTopicStreamReaderConfig(), nil)
 					}},
 					readerConnectFuncAnswer{err: replacementErr},
 				)
-				reader := newReaderReconnector(ctx, 1, connect, time.Second,
+				reader := newReaderReconnector(ctx, 1, trace.TopicReaderInfo{}, connect, time.Second,
 					topic.RetrySettings{StartTimeout: time.Second}, &trace.Topic{})
 				t.Cleanup(func() { _ = reader.CloseWithError(context.Background(), errReaderClosed) })
 				require.NoError(t, reader.WaitInit(ctx))
@@ -165,7 +165,7 @@ func TestTopicReaderReconnectorStartsNewRetryBudgetAfterIdle(t *testing.T) {
 			readerConnectFuncAnswer{stream: first},
 			readerConnectFuncAnswer{stream: replacement},
 		)
-		reader := newReaderReconnector(ctx, 1, connect, time.Second,
+		reader := newReaderReconnector(ctx, 1, trace.TopicReaderInfo{}, connect, time.Second,
 			topic.RetrySettings{StartTimeout: time.Second}, &trace.Topic{})
 		t.Cleanup(func() { _ = reader.CloseWithError(context.Background(), errReaderClosed) })
 		require.NoError(t, reader.WaitInit(ctx))

@@ -63,20 +63,23 @@ func TestTopicReaderReconnectorReadMessageBatch(t *testing.T) {
 		baseReader.EXPECT().CloseWithError(gomock.Any(), gomock.Any()).Return(nil)
 
 		connectCalled := 0
+		var connectionCtx context.Context
 		reader := &readerReconnector{
 			readerConnect: func(ctx context.Context) (batchedStreamReader, error) {
 				connectCalled++
 				if connectCalled > 1 {
 					return nil, errors.New("unexpected call test connect function")
 				}
+				connectionCtx = ctx
 
 				return baseReader, nil
 			},
 			retrySettings: topic.RetrySettings{
 				StartTimeout: topic.DefaultStartTimeout,
 			},
-			streamErr: errUnconnected,
-			tracer:    &trace.Topic{},
+			streamErr:      errUnconnected,
+			tracer:         &trace.Topic{},
+			connectTimeout: value.InfiniteDuration,
 		}
 		reader.initChannelsAndClock()
 		reader.start()
@@ -85,6 +88,7 @@ func TestTopicReaderReconnectorReadMessageBatch(t *testing.T) {
 		res, err := reader.ReadMessageBatch(context.Background(), opts)
 		require.NoError(t, err)
 		require.Equal(t, batch, res)
+		require.NoError(t, connectionCtx.Err(), "a successful read needs a live connection")
 	})
 
 	xtest.TestManyTimesWithName(t, "WithReConnect", func(t testing.TB) {
@@ -112,8 +116,9 @@ func TestTopicReaderReconnectorReadMessageBatch(t *testing.T) {
 			retrySettings: topic.RetrySettings{
 				StartTimeout: topic.DefaultStartTimeout,
 			},
-			streamErr: errUnconnected,
-			tracer:    &trace.Topic{},
+			streamErr:      errUnconnected,
+			tracer:         &trace.Topic{},
+			connectTimeout: value.InfiniteDuration,
 		}
 		reader.initChannelsAndClock()
 		reader.start()
@@ -154,7 +159,7 @@ func TestTopicReaderReconnectorReadMessageBatch(t *testing.T) {
 	})
 }
 
-func TestTopicReaderReconnectorReadWaitsForConnectionRetry(t *testing.T) {
+func TestTopicReaderReconnectorReadAndCommitDuringBackoff(t *testing.T) {
 	for _, scenario := range []struct {
 		name    string
 		retired bool
@@ -165,9 +170,10 @@ func TestTopicReaderReconnectorReadWaitsForConnectionRetry(t *testing.T) {
 		t.Run(scenario.name, func(t *testing.T) {
 			ctx := xtest.ContextWithCommonTimeout(t.Context(), t)
 			clock := clockwork.NewFakeClock()
+			connectErr := xerrors.Retryable(errors.New("attempt failed"))
 			reader := &readerReconnector{
 				clock:     clock,
-				streamErr: xerrors.Retryable(errors.New("attempt failed")),
+				streamErr: connectErr,
 				tracer:    &trace.Topic{},
 			}
 			controller := gomock.NewController(t)
@@ -193,6 +199,7 @@ func TestTopicReaderReconnectorReadWaitsForConnectionRetry(t *testing.T) {
 				result <- readResult{batch: batch, err: err}
 			}()
 			require.NoError(t, clock.BlockUntilContext(ctx, 1))
+			require.ErrorIs(t, reader.Commit(ctx, topicreadercommon.CommitRange{}), connectErr)
 			require.Empty(t, reader.reconnectFromBadStream, "the failed connection owns its retry request")
 
 			reader.m.WithLock(func() {
@@ -372,11 +379,12 @@ func TestTopicReaderReconnectorStart(t *testing.T) {
 	reconnector.initChannelsAndClock()
 
 	var installedContext context.Context
+	var contextErrAtClose, streamCloseReason error
 	flushErr := errors.New("commit flush failed")
 	stream := NewMockbatchedStreamReader(mc)
 	stream.EXPECT().CloseWithError(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, err error) error {
-		require.Error(t, err)
-		require.NoError(t, installedContext.Err(), "the installed stream can still flush commits during Close")
+		streamCloseReason = err
+		contextErrAtClose = installedContext.Err()
 
 		return flushErr
 	})
@@ -401,6 +409,8 @@ func TestTopicReaderReconnectorStart(t *testing.T) {
 	<-connectionRequested
 	require.NoError(t, reconnector.WaitInit(ctx))
 	require.ErrorIs(t, reconnector.CloseWithError(ctx, nil), flushErr)
+	require.ErrorIs(t, streamCloseReason, errReaderClosed)
+	require.NoError(t, contextErrAtClose, "the installed stream can still flush commits during Close")
 	require.ErrorIs(t, context.Cause(installedContext), errReaderClosed)
 }
 
@@ -669,7 +679,7 @@ func TestTopicReaderReconnectorKeepsReplacementRequest(t *testing.T) {
 					}
 				},
 			}
-			reader := newReaderReconnector(ctx, 1, connect, time.Minute,
+			reader := newReaderReconnector(ctx, 1, trace.TopicReaderInfo{}, connect, time.Minute,
 				topic.RetrySettings{StartTimeout: topic.DefaultStartTimeout}, tracer)
 			t.Cleanup(func() { _ = reader.CloseWithError(context.Background(), errReaderClosed) })
 			require.NoError(t, reader.WaitInit(ctx))
@@ -773,6 +783,7 @@ func TestTopicReaderReconnectorTracesStreamRequestWhenBudgetExpires(t *testing.T
 	stream.EXPECT().Commit(ctx, commit).Return(commitErr)
 	stream.EXPECT().CloseWithError(gomock.Any(), gomock.Any()).Return(nil)
 	result := make(chan error, 1)
+	sessionErrors := make(chan trace.TopicReaderSessionErrorInfo, 1)
 	reader := &readerReconnector{
 		clock:          clock,
 		streamErr:      errUnconnected,
@@ -780,6 +791,7 @@ func TestTopicReaderReconnectorTracesStreamRequestWhenBudgetExpires(t *testing.T
 		readerConnect:  readerConnectFuncMock(readerConnectFuncAnswer{stream: stream}),
 		retrySettings:  topic.RetrySettings{StartTimeout: time.Second},
 		tracer: &trace.Topic{
+			OnReaderSessionError: func(info trace.TopicReaderSessionErrorInfo) { sessionErrors <- info },
 			OnReaderReconnect: func(start trace.TopicReaderReconnectStartInfo) func(trace.TopicReaderReconnectDoneInfo) {
 				if !errors.Is(start.Reason, commitErr) {
 					return nil
@@ -796,10 +808,13 @@ func TestTopicReaderReconnectorTracesStreamRequestWhenBudgetExpires(t *testing.T
 	clock.Advance(2 * time.Second)
 
 	require.ErrorIs(t, reader.Commit(ctx, commit), commitErr)
-	require.ErrorIs(t, xtest.Receive(t, result, "canceled reconnect request"), context.Canceled)
+	traceErr := xtest.Receive(t, result, "rejected reconnect request")
 	_, err := reader.ReadMessageBatch(ctx, ReadMessageBatchOptions{})
 	require.ErrorIs(t, err, commitErr)
 	require.ErrorContains(t, err, "reconnection timeout")
+	require.ErrorIs(t, traceErr, err)
+	require.Len(t, sessionErrors, 1)
+	require.Equal(t, trace.TopicReaderSessionErrorInfo{Error: err}, <-sessionErrors)
 }
 
 func TestTopicReaderReconnectorTracesStaleRequestAfterTerminalInit(t *testing.T) {
@@ -882,7 +897,7 @@ func TestTopicReaderReconnectorClosesDuringTerminalInit(t *testing.T) {
 			return nil, ctx.Err()
 		}
 	}
-	reader := newReaderReconnector(ctx, 1, connect, time.Minute,
+	reader := newReaderReconnector(ctx, 1, trace.TopicReaderInfo{}, connect, time.Minute,
 		topic.RetrySettings{StartTimeout: time.Minute}, &trace.Topic{})
 	t.Cleanup(func() { _ = reader.CloseWithError(context.Background(), errReaderClosed) })
 	xtest.Receive(t, initStarted, "reader init")
@@ -902,6 +917,7 @@ func TestTopicReaderReconnectorCloseCancelsPendingInit(t *testing.T) {
 	ctx := t.Context()
 	initStarted := make(chan struct{})
 	initCanceled := make(chan error, 1)
+	var checked []error
 	connect := func(connectionCtx context.Context) (batchedStreamReader, error) {
 		close(initStarted)
 		select {
@@ -913,8 +929,15 @@ func TestTopicReaderReconnectorCloseCancelsPendingInit(t *testing.T) {
 			return nil, ctx.Err()
 		}
 	}
-	reader := newReaderReconnector(ctx, 1, connect, value.InfiniteDuration,
-		topic.RetrySettings{StartTimeout: time.Minute}, &trace.Topic{})
+	reader := newReaderReconnector(ctx, 1, trace.TopicReaderInfo{}, connect, value.InfiniteDuration,
+		topic.RetrySettings{
+			StartTimeout: time.Minute,
+			CheckError: func(args topic.PublicCheckErrorRetryArgs) topic.PublicCheckRetryResult {
+				checked = append(checked, args.Error)
+
+				return topic.PublicRetryDecisionRetry
+			},
+		}, &trace.Topic{})
 	t.Cleanup(func() { _ = reader.CloseWithError(context.Background(), errReaderClosed) })
 	xtest.Receive(t, initStarted, "reader init")
 
@@ -923,6 +946,7 @@ func TestTopicReaderReconnectorCloseCancelsPendingInit(t *testing.T) {
 	require.NoError(t, reader.CloseWithError(closeCtx, errReaderClosed))
 	require.ErrorIs(t, xtest.Receive(t, initCanceled, "init cancellation"), errReaderClosed)
 	require.ErrorIs(t, reader.WaitInit(ctx), errReaderClosed)
+	require.Empty(t, checked, "a connection interrupted by Close has no retry decision")
 }
 
 func TestTopicReaderReconnectorDiscardsInitCompletedAfterClose(t *testing.T) {
@@ -946,7 +970,7 @@ func TestTopicReaderReconnectorDiscardsInitCompletedAfterClose(t *testing.T) {
 			return func(done trace.TopicReaderReconnectDoneInfo) { traceResult <- done.Error }
 		},
 	}
-	reader := newReaderReconnector(ctx, 1, connect, time.Minute,
+	reader := newReaderReconnector(ctx, 1, trace.TopicReaderInfo{}, connect, time.Minute,
 		topic.RetrySettings{StartTimeout: time.Minute}, tracer)
 	t.Cleanup(func() { _ = reader.CloseWithError(context.Background(), errReaderClosed) })
 	connectionCtx := xtest.Receive(t, initStarted, "reader init")
@@ -963,6 +987,42 @@ func TestTopicReaderReconnectorDiscardsInitCompletedAfterClose(t *testing.T) {
 	require.ErrorIs(t, xtest.Receive(t, traceResult, "discarded init result"), errReaderClosed)
 	require.ErrorIs(t, context.Cause(connectionCtx), errReaderClosed)
 	require.ErrorIs(t, reader.WaitInit(ctx), errReaderClosed)
+}
+
+func TestTopicReaderReconnectorCloseReturnsLateStreamCleanupError(t *testing.T) {
+	ctx := xtest.ContextWithCommonTimeout(t.Context(), t)
+	cleanupErr := errors.New("late stream cleanup failed")
+	initStarted := make(chan struct{})
+	finishInit := make(chan struct{})
+	stream := NewMockbatchedStreamReader(gomock.NewController(t))
+	stream.EXPECT().CloseWithError(gomock.Any(), errReaderClosed).
+		DoAndReturn(func(ctx context.Context, _ error) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+
+			return cleanupErr
+		})
+	connect := func(context.Context) (batchedStreamReader, error) {
+		close(initStarted)
+		select {
+		case <-finishInit:
+			return stream, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	reader := newReaderReconnector(ctx, 1, trace.TopicReaderInfo{}, connect, time.Minute,
+		topic.RetrySettings{StartTimeout: time.Minute}, &trace.Topic{})
+	xtest.Receive(t, initStarted, "reader init")
+
+	closed := make(chan error, 1)
+	go func() { closed <- reader.CloseWithError(ctx, errReaderClosed) }()
+	xtest.Receive(t, reader.background.Done(), "reader cancellation")
+	close(finishInit)
+
+	require.ErrorIs(t, xtest.Receive(t, closed, "reader cleanup result"), cleanupErr)
+	require.ErrorIs(t, reader.CloseWithError(ctx, errReaderClosed), cleanupErr)
 }
 
 func TestTopicReaderReconnectorClosesDuringReconnectStartTrace(t *testing.T) {
@@ -982,7 +1042,7 @@ func TestTopicReaderReconnectorClosesDuringReconnectStartTrace(t *testing.T) {
 		},
 	}
 	connect := readerConnectFuncMock(readerConnectFuncAnswer{err: errors.New("unexpected connection attempt")})
-	reader := newReaderReconnector(ctx, 1, connect, time.Minute,
+	reader := newReaderReconnector(ctx, 1, trace.TopicReaderInfo{}, connect, time.Minute,
 		topic.RetrySettings{StartTimeout: time.Minute}, tracer)
 	xtest.Receive(t, traceStarted, "reconnect trace start")
 
@@ -1144,6 +1204,9 @@ func TestTopicReaderReconnectorStopsWhenRetryBudgetExpires(t *testing.T) {
 
 	require.ErrorIs(t, xtest.Receive(t, results, "first connection"), firstErr)
 	require.NoError(t, clock.BlockUntilContext(ctx, 1))
+	commitCtx, cancelCommit := context.WithTimeout(ctx, time.Second)
+	defer cancelCommit()
+	require.ErrorIs(t, r.Commit(commitCtx, topicreadercommon.CommitRange{}), firstErr)
 	// This backoff exceeds the idle threshold, but no stream has been established.
 	clock.Advance(2 * time.Second)
 	require.ErrorIs(t, xtest.Receive(t, results, "replacement connection"), secondErr)
