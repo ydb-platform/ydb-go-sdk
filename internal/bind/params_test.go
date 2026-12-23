@@ -1145,19 +1145,14 @@ func TestToValueNilValuer(t *testing.T) {
 		dst  value.Value
 	}{
 		{
-			name: "value receiver",
-			src:  (*testValuer)(nil),
-			dst:  value.LiteralNullValue(),
-		},
-		{
-			name: "embedded valuer",
-			src:  (*testEmbeddedValuer)(nil),
-			dst:  value.LiteralNullValue(),
-		},
-		{
 			name: "value receiver, not nil",
 			src:  &testValuer{value: "a"},
 			dst:  value.TextValue("a"),
+		},
+		{
+			name: "Value returns nil",
+			src:  testValuer{},
+			dst:  value.VoidValue(),
 		},
 		{
 			name: "pointer receiver",
@@ -1671,16 +1666,6 @@ func TestSQLNullTypes(t *testing.T) {
 			expected: value.NullValue(types.Int32),
 		},
 		{
-			name:     "sql.Null[any] invalid",
-			src:      sql.Null[any]{},
-			expected: value.LiteralNullValue(),
-		},
-		{
-			name:     "sql.Null[any] nil pointer",
-			src:      (*sql.Null[any])(nil),
-			expected: value.LiteralNullValue(),
-		},
-		{
 			name:     "NullInt64 nil pointer",
 			src:      (*sql.NullInt64)(nil),
 			expected: value.NullValue(types.Int64),
@@ -1705,16 +1690,6 @@ func TestSQLNullTypes(t *testing.T) {
 			src:      (*sql.Null[testJSONMarshaler])(nil),
 			expected: value.NullValue(types.JSON),
 		},
-		{
-			name:     "sql.Null[uuid.NullUUID] nil pointer",
-			src:      (*sql.Null[uuid.NullUUID])(nil),
-			expected: value.LiteralNullValue(),
-		},
-		{
-			name:     "sql.Null[testErrorValuer] nil pointer",
-			src:      (*sql.Null[testErrorValuer])(nil),
-			expected: value.LiteralNullValue(),
-		},
 	}
 
 	for _, tt := range tests {
@@ -1724,6 +1699,21 @@ func TestSQLNullTypes(t *testing.T) {
 			require.Equal(t, tt.expected.Type(), result.Type())
 			require.Equal(t, tt.expected.Yql(), result.Yql())
 		})
+	}
+}
+
+func TestUnsupportedNullType(t *testing.T) {
+	for _, src := range []any{
+		(*testValuer)(nil),
+		(*testEmbeddedValuer)(nil),
+		sql.Null[any]{},
+		(*sql.Null[any])(nil),
+		(*sql.Null[uuid.NullUUID])(nil),
+		(*sql.Null[testErrorValuer])(nil),
+		sql.Null[any]{V: (*testValuer)(nil), Valid: true},
+	} {
+		_, err := toValue(src)
+		require.ErrorIs(t, err, errUnsupportedType, "%T", src)
 	}
 }
 

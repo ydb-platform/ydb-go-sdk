@@ -23,7 +23,7 @@ import (
 
 var (
 	errUnsupportedType         = errors.New("unsupported type")
-	errNilValuerInCollection   = fmt.Errorf("nil driver.Valuer in collection: %w", errUnsupportedType)
+	errUnsupportedNull         = fmt.Errorf("%w for NULL", errUnsupportedType)
 	errUnnamedParam            = errors.New("unnamed param")
 	errMultipleQueryParameters = errors.New("only one query arg *table.QueryParameters allowed")
 )
@@ -79,14 +79,20 @@ func wrapWithNulls(valid bool, val value.Value, t types.Type) value.Value {
 	return value.NullValue(t)
 }
 
-func isSQLNullGeneric(rv reflect.Value) bool {
-	return rv.Kind() == reflect.Struct && strings.HasPrefix(rv.Type().String(), "sql.Null[") &&
-		rv.FieldByName("V").IsValid() && rv.FieldByName("Valid").Kind() == reflect.Bool
+func sqlNullFields(rv reflect.Value) (inner reflect.Value, valid bool) {
+	if rv.Kind() == reflect.Struct && strings.HasPrefix(rv.Type().String(), "sql.Null[") {
+		v := rv.FieldByName("V")
+		validField := rv.FieldByName("Valid")
+		if v.IsValid() && validField.Kind() == reflect.Bool {
+			return v, validField.Bool()
+		}
+	}
+
+	return reflect.Value{}, false
 }
 
-func asSQLNullGeneric(rv reflect.Value, inCollection bool) (value.Value, error) {
-	inner := rv.FieldByName("V").Interface()
-	if rv.FieldByName("Valid").Bool() {
+func asSQLNullGeneric(inner any, valid, inCollection bool) (value.Value, error) {
+	if valid {
 		val, err := convertValue(inner, inCollection)
 		if err != nil {
 			return nil, err
@@ -96,11 +102,7 @@ func asSQLNullGeneric(rv reflect.Value, inCollection bool) (value.Value, error) 
 	}
 
 	if inner == nil {
-		if inCollection {
-			return nil, xerrors.WithStackTrace(errNilValuerInCollection)
-		}
-
-		return value.LiteralNullValue(), nil
+		return nil, xerrors.WithStackTrace(errUnsupportedNull)
 	}
 
 	typ, err := toType(inner)
@@ -111,9 +113,9 @@ func asSQLNullGeneric(rv reflect.Value, inCollection bool) (value.Value, error) 
 	return value.NullValue(typ), nil
 }
 
-func nilValuerValue(t reflect.Type) value.Value {
-	if t.PkgPath() != "database/sql" {
-		return value.LiteralNullValue()
+func nilValuerValue(t reflect.Type, inCollection bool) value.Value {
+	if inCollection || t.PkgPath() != "database/sql" {
+		return nil
 	}
 
 	zero := reflect.Zero(t)
@@ -123,17 +125,16 @@ func nilValuerValue(t reflect.Type) value.Value {
 	if v, ok := asSQLNull(zero.Interface()); ok {
 		return v
 	}
-	if isSQLNullGeneric(zero) {
-		inner := zero.FieldByName("V")
+	if inner, _ := sqlNullFields(zero); inner.IsValid() {
 		switch inner.Interface().(type) {
 		case time.Time, uuid.UUID:
 		case driver.Valuer:
-			return value.LiteralNullValue()
+			return nil
 		case json.Marshaler:
 		default:
 			isBytes := inner.Kind() == reflect.Slice && inner.Type().Elem().Kind() == reflect.Uint8
 			if !isBytes && reflectBaseTypes[inner.Kind()] == nil {
-				return value.LiteralNullValue()
+				return nil
 			}
 		}
 		if typ, err := toType(inner.Interface()); err == nil {
@@ -141,7 +142,7 @@ func nilValuerValue(t reflect.Type) value.Value {
 		}
 	}
 
-	return value.LiteralNullValue()
+	return nil
 }
 
 var reflectBaseTypes = map[reflect.Kind]reflect.Type{
@@ -318,8 +319,9 @@ func convertValue(v any, inCollection bool) (_ value.Value, err error) {
 		return nullValue, nil
 	}
 
-	if rv := reflect.ValueOf(v); isSQLNullGeneric(rv) {
-		if val, err := asSQLNullGeneric(rv, inCollection); err == nil || errors.Is(err, errNilValuerInCollection) {
+	if inner, valid := sqlNullFields(reflect.ValueOf(v)); inner.IsValid() {
+		val, err := asSQLNullGeneric(inner.Interface(), valid, inCollection)
+		if err == nil || errors.Is(err, errUnsupportedNull) {
 			return val, err
 		}
 	}
@@ -327,11 +329,11 @@ func convertValue(v any, inCollection bool) (_ value.Value, err error) {
 	if valuer, ok := v.(driver.Valuer); ok {
 		rv := reflect.ValueOf(valuer)
 		if rv.Kind() == reflect.Pointer && rv.IsNil() && rv.Type().Elem().Implements(valuerType) {
-			if inCollection {
-				return nil, xerrors.WithStackTrace(errNilValuerInCollection)
+			if val := nilValuerValue(rv.Type().Elem(), inCollection); val != nil {
+				return val, nil
 			}
 
-			return nilValuerValue(rv.Type().Elem()), nil
+			return nil, xerrors.WithStackTrace(fmt.Errorf("%T: %w", v, errUnsupportedNull))
 		}
 
 		v, err = valuer.Value()

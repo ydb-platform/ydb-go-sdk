@@ -37,13 +37,15 @@ func TestDatabaseSQLAutoDeclareNullableArguments(t *testing.T) {
 				ydb.WithQueryService(queryService),
 			)
 
-			var bothNull bool
-			row := db.QueryRowContext(scope.Ctx, `SELECT $null_byte IS NULL AND $custom IS NULL`,
+			var isNull bool
+			row := db.QueryRowContext(scope.Ctx, `SELECT $null_byte IS NULL`,
 				sql.Named("null_byte", (*sql.NullByte)(nil)),
-				sql.Named("custom", (*nilValuer)(nil)),
 			)
-			scope.Require.NoError(row.Scan(&bothNull))
-			scope.Require.True(bothNull)
+			scope.Require.NoError(row.Scan(&isNull))
+			scope.Require.True(isNull)
+
+			row = db.QueryRowContext(scope.Ctx, `SELECT $custom IS NULL`, sql.Named("custom", (*nilValuer)(nil)))
+			scope.Require.ErrorContains(row.Err(), "unsupported type for NULL")
 		})
 	}
 }
