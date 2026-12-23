@@ -35,7 +35,8 @@ func SingleConn() policy.Policy {
 // the endpoint. The number of channels can therefore exceed the limit.
 //
 // Pass -1 to remove any limit previously set on p.
-// For all other values below 2, ydb.Open returns an error.
+// When creating a balancer, ydb.Open and Driver.With reject other values below 2.
+// WithSharedBalancer uses the parent's balancer and ignores the local limit.
 // For one connection use [SingleConn].
 func WithMaxConnections(p policy.Policy, maxConnections int) policy.Policy {
 	return policy.WithMaxConnections(p, maxConnections)

@@ -451,8 +451,10 @@ func driverFromOptions(ctx context.Context, opts ...Option) (_ *Driver, err erro
 		}
 	}
 	d.config = config.New(d.options...)
-	if err = policy.Validate(d.config.Balancer()); err != nil {
-		return nil, xerrors.WithStackTrace(err)
+	if d.metaBalancer.balancer == nil {
+		if err = policy.Validate(d.config.Balancer()); err != nil {
+			return nil, xerrors.WithStackTrace(err)
+		}
 	}
 
 	return d, nil
