@@ -176,6 +176,7 @@ func newTopicStreamReaderStopped(
 	res.committer = topicreadercommon.NewCommitterStopped(cfg.Trace, labeledContext, cfg.CommitMode, res.send)
 	res.committer.BufferTimeLagTrigger = cfg.CommitterBatchTimeLag
 	res.committer.BufferCountTrigger = cfg.CommitterBatchCounterTrigger
+	res.committer.TrackSentCommits = cfg.CommitMode == topicreadercommon.CommitModeAsync
 	res.freeBytes <- cfg.BufferSizeProtoBytes
 
 	res.batchTxStorage = newBatchTxStorage(cfg.Consumer)
@@ -674,6 +675,7 @@ func (r *topicStreamReaderImpl) getRestBufferBytes() int {
 
 //nolint:funlen
 func (r *topicStreamReaderImpl) readMessagesLoop(ctx context.Context) {
+	defer r.cancel()
 	ctx, cancel := xcontext.WithCancel(ctx)
 	defer cancel()
 
@@ -843,6 +845,7 @@ func (r *topicStreamReaderImpl) CloseWithError(ctx context.Context, reason error
 	}()
 
 	isFirstClose := false
+	drain := errors.Is(reason, errReaderClosed) && r.committer.TrackSentCommits
 	r.m.WithLock(func() {
 		if r.closed {
 			return
@@ -851,13 +854,22 @@ func (r *topicStreamReaderImpl) CloseWithError(ctx context.Context, reason error
 		r.closed = true
 
 		r.err = reason
-		r.cancel()
+		if !drain {
+			r.cancel()
+		}
 	})
 	if !isFirstClose {
 		return nil
 	}
 
 	closeErr = r.committer.Close(ctx, reason)
+	if drain && closeErr == nil {
+		closeErr = r.committer.WaitForSentCommits(ctx)
+		if closeErr == nil {
+			closeErr = r.ctx.Err()
+		}
+	}
+	r.cancel()
 
 	batcherErr := r.batcher.Close(reason)
 	if closeErr == nil {

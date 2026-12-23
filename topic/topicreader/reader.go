@@ -170,9 +170,8 @@ type Batch = topicreadercommon.PublicBatch
 // ReadBatchOption is type for options of read batch
 type ReadBatchOption = topicreaderinternal.PublicReadBatchOption
 
-// Close stop work with reader.
-// return when reader complete internal works, flush commit buffer. You should close the Reader after use and before
-// exit from a program for prevent lost last commits.
+// Close stops the reader, flushes buffered commits, and waits for acknowledgements
+// of contiguous commits on active partition sessions until ctx is canceled.
 func (r *Reader) Close(ctx context.Context) error {
 	// close must be non-concurrent with read and commit
 

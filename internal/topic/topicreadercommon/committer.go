@@ -3,6 +3,7 @@ package topicreadercommon
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -41,6 +42,7 @@ func (m PublicCommitMode) CommitsEnabled() bool {
 type Committer struct {
 	BufferTimeLagTrigger time.Duration // 0 mean no additional time lag
 	BufferCountTrigger   int
+	TrackSentCommits     bool
 
 	send SendMessageToServerFunc
 	mode PublicCommitMode
@@ -55,6 +57,8 @@ type Committer struct {
 	waiters  []commitWaiter
 	commits  CommitRanges
 	requests []*commitRequest
+	sent     CommitRanges
+	sendErr  error
 }
 
 func NewCommitterStopped(
@@ -85,6 +89,37 @@ func (c *Committer) Start() {
 
 func (c *Committer) Close(ctx context.Context, err error) error {
 	return c.backgroundWorker.Close(ctx, err)
+}
+
+// WaitForSentCommits waits for the contiguous prefix sent by Close and earlier flushes.
+func (c *Committer) WaitForSentCommits(ctx context.Context) error {
+	var sent []CommitRange
+	c.m.WithLock(func() {
+		sent = slices.Clone(c.sent.Ranges)
+	})
+
+	for _, commit := range sent {
+		session := commit.PartitionSession
+		offset := session.CommittedOffset()
+		if session.Context().Err() != nil || offset < commit.CommitOffsetStart || offset >= commit.CommitOffsetEnd {
+			continue
+		}
+
+		waiter := newCommitWaiter(session, commit.CommitOffsetEnd)
+		c.m.WithLock(func() {
+			c.addWaiterNeedLock(waiter)
+		})
+		if err := c.waitCommitAck(ctx, waiter); err != nil && !errors.Is(err, ErrPublicCommitSessionToExpiredSession) {
+			return err
+		}
+	}
+
+	var sendErr error
+	c.m.WithLock(func() {
+		sendErr = c.sendErr
+	})
+
+	return sendErr
 }
 
 func (c *Committer) Commit(ctx context.Context, commitRange CommitRange) error {
@@ -224,6 +259,15 @@ func (c *Committer) Flush() error {
 		c.commits = NewCommitRangesWithCapacity(commits.Len() * 2) //nolint:mnd
 		requests = c.requests
 		c.requests = nil
+		if c.TrackSentCommits && commits.Len() > 0 {
+			c.sent.AppendCommitRanges(commits.Ranges)
+			c.sent.Ranges = slices.DeleteFunc(c.sent.Ranges, func(commit CommitRange) bool {
+				session := commit.PartitionSession
+
+				return session.Context().Err() != nil || commit.CommitOffsetEnd <= session.CommittedOffset()
+			})
+			c.sent.Optimize()
+		}
 	})
 
 	if commits.Len() == 0 {
@@ -239,6 +283,11 @@ func (c *Committer) Flush() error {
 		&commits,
 	)
 	err := c.send(commits.ToRawMessage())
+	if c.TrackSentCommits {
+		c.m.WithLock(func() {
+			c.sendErr = err
+		})
+	}
 	onDone(err)
 	for _, request := range requests {
 		request.finishSend(err)
