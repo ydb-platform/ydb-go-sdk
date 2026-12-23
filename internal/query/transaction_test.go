@@ -558,6 +558,12 @@ func TestTransactionOnBeforeCommitWithError(t *testing.T) {
 	require.ErrorIs(t, err, expectedErr)
 }
 
+func TestTransactionRejectsIsolation(t *testing.T) {
+	tx := &Transaction{s: SessionOverGrpcMock(fixenv.New(t))}
+	_, err := tx.executeSettings(query.SnapshotRO)
+	require.ErrorIs(t, err, ErrOptionNotForTxExecute)
+}
+
 func TestTransactionExecuteSettingsWithTxControl(t *testing.T) {
 	compatSession := func(e fixenv.Env) *Session {
 		s := SessionOverGrpcMock(e)

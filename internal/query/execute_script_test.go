@@ -17,6 +17,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xsync"
 	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
+	"github.com/ydb-platform/ydb-go-sdk/v3/query"
 )
 
 func TestClientExecuteScriptOperationParams(t *testing.T) {
@@ -57,4 +58,12 @@ func TestClientExecuteScriptOperationParams(t *testing.T) {
 	require.Equal(t, 3*time.Second, params.GetCancelAfter().AsDuration())
 	// the server rejects a script execution request with the sync operation mode
 	require.Equal(t, Ydb_Operations.OperationParams_ASYNC, params.GetOperationMode())
+}
+
+func TestExecuteScriptRejectsIsolation(t *testing.T) {
+	c := testClient(t, NewMockQueryServiceClient(gomock.NewController(t)))
+	defer func() { _ = c.Close(t.Context()) }()
+
+	_, err := c.ExecuteScript(t.Context(), "SELECT 1", time.Hour, query.SnapshotRO)
+	require.ErrorIs(t, err, errScriptIsolation)
 }

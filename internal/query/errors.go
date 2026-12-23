@@ -19,6 +19,7 @@ var (
 	errClosedClient            = xerrors.Wrap(errors.New("query client closed early"))
 	errWrongNextResultSetIndex = errors.New("wrong result set index")
 	errWrongResultSetIndex     = errors.New("critical violation of the logic - wrong result set index")
+	errScriptIsolation         = errors.New("ExecuteScript does not support transaction isolation")
 	errNilOption               = errors.New("nil option")
 	errExecuteOnCompletedTx    = errors.New("execute on completed transaction")
 	errConflictingTxOptions    = errors.New("conflicting transaction options")

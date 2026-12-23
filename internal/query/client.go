@@ -188,6 +188,13 @@ func (c *Client) ExecuteScript(
 	}
 	defer leave()
 
+	for _, opt := range opts {
+		switch opt.(type) {
+		case options.Isolation, *options.Isolation:
+			return nil, xerrors.WithStackTrace(errScriptIsolation)
+		}
+	}
+
 	settings := &executeScriptSettings{
 		executeSettings: options.ExecuteSettings(opts...),
 		ttl:             ttl,

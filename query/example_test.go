@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3"
-	baseTx "github.com/ydb-platform/ydb-go-sdk/v3/internal/tx"
 	"github.com/ydb-platform/ydb-go-sdk/v3/query"
 )
 
@@ -108,6 +107,7 @@ func Example_queryRow() {
 	// Do retry operation on errors with best effort
 	row, err := db.Query().QueryRow(ctx, // context manage exiting from Do
 		`SELECT 42 as id, "my string" as myStr`,
+		query.SnapshotRO,
 		query.WithIdempotent(),
 	)
 	if err != nil {
@@ -402,9 +402,7 @@ func Example_retryWithTx() {
 			return nil
 		},
 		query.WithIdempotent(),
-		query.WithTxSettings(query.TxSettings(
-			query.WithSnapshotReadOnly(),
-		)),
+		query.SnapshotRO,
 	)
 	if err != nil {
 		fmt.Printf("unexpected error: %v", err)
@@ -436,7 +434,6 @@ func Example_retryWithLazyTx() {
 			if err != nil {
 				return err // for auto-retry with driver
 			}
-			fmt.Printf("txID: expected %q, actual %q", baseTx.LazyTxID, tx.ID())
 			defer func() { _ = res.Close(ctx) }() // cleanup resources
 			// for loop with ResultSets available with Go version 1.23+
 			for rs, err := range res.ResultSets(ctx) {
@@ -460,9 +457,7 @@ func Example_retryWithLazyTx() {
 			return nil
 		},
 		query.WithIdempotent(),
-		query.WithTxSettings(query.TxSettings(
-			query.WithSnapshotReadOnly(),
-		)),
+		query.SnapshotRO,
 	)
 	if err != nil {
 		fmt.Printf("unexpected error: %v", err)

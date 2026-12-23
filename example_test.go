@@ -42,6 +42,7 @@ func Example_query() {
 				Param("$str").Text("my string").
 				Build(),
 		),
+		query.SnapshotRO,
 		query.WithIdempotent(),
 	)
 	if err != nil {
@@ -57,7 +58,7 @@ func Example_query() {
 				panic(err)
 			}
 			type myStruct struct {
-				ID  uint64 `sql:"id"`
+				ID  uint64 `sql:"myId"`
 				Str string `sql:"myStr"`
 			}
 			var s myStruct

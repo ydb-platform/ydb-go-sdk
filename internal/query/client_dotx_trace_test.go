@@ -17,12 +17,16 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
-func stubDoTxExecuteQuery(t *testing.T, ctrl *gomock.Controller, client *MockQueryServiceClient) {
+func stubDoTxExecuteQuery(
+	t *testing.T, ctrl *gomock.Controller, client *MockQueryServiceClient, request gomock.Matcher,
+) {
 	t.Helper()
 
 	stream := newExecuteQueryStreamMock(ctrl)
 	stream.EXPECT().Recv().DoAndReturn(func() (*Ydb_Query.ExecuteQueryResponsePart, error) {
-		client.EXPECT().CommitTransaction(gomock.Any(), gomock.Any()).Return(&Ydb_Query.CommitTransactionResponse{
+		client.EXPECT().CommitTransaction(gomock.Any(), gomock.Cond(func(v any) bool {
+			return v.(*Ydb_Query.CommitTransactionRequest).GetTxId() == "tx-1"
+		})).Return(&Ydb_Query.CommitTransactionResponse{
 			Status: Ydb.StatusIds_SUCCESS,
 		}, nil)
 
@@ -34,7 +38,7 @@ func stubDoTxExecuteQuery(t *testing.T, ctrl *gomock.Controller, client *MockQue
 		}, nil
 	})
 	stream.EXPECT().Recv().Return(nil, io.EOF)
-	client.EXPECT().ExecuteQuery(gomock.Any(), gomock.Any()).Return(stream, nil)
+	client.EXPECT().ExecuteQuery(gomock.Any(), request).Return(stream, nil)
 }
 
 func stubDoExecuteQuery(t *testing.T, ctrl *gomock.Controller, client *MockQueryServiceClient) {
@@ -74,7 +78,7 @@ func TestClient_DoTx_CallLevelTrace(t *testing.T) {
 	ctrl := gomock.NewController(t)
 
 	client := NewMockQueryServiceClient(ctrl)
-	stubDoTxExecuteQuery(t, ctrl, client)
+	stubDoTxExecuteQuery(t, ctrl, client, gomock.Any())
 
 	var onDoTxCalled, onTxExecCalled int
 	callTrace := &trace.Query{
@@ -105,12 +109,54 @@ func TestClient_DoTx_CallLevelTrace(t *testing.T) {
 	require.Equal(t, 1, onTxExecCalled, "call-level OnTxExec must be invoked inside DoTx")
 }
 
+func TestClient_DoTxSnapshotRO(t *testing.T) {
+	t.Run("Eager", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		client := NewMockQueryServiceClient(ctrl)
+		client.EXPECT().BeginTransaction(gomock.Any(), gomock.Cond(func(v any) bool {
+			return v.(*Ydb_Query.BeginTransactionRequest).GetTxSettings().GetSnapshotReadOnly() != nil
+		})).Return(&Ydb_Query.BeginTransactionResponse{
+			Status: Ydb.StatusIds_SUCCESS,
+			TxMeta: &Ydb_Query.TransactionMeta{Id: "tx-1"},
+		}, nil)
+		stubDoTxExecuteQuery(t, ctrl, client, gomock.Cond(func(v any) bool {
+			control := v.(*Ydb_Query.ExecuteQueryRequest).GetTxControl()
+
+			return control.GetTxId() == "tx-1" && !control.GetCommitTx()
+		}))
+
+		c := testClientWithDriverTrace(t, client, &trace.Query{})
+		err := c.DoTx(t.Context(), func(ctx context.Context, tx query.TxActor) error {
+			require.Equal(t, "tx-1", tx.ID())
+
+			return tx.Exec(ctx, "SELECT 1")
+		}, query.SnapshotRO, query.WithLazyTx(false))
+		require.NoError(t, err)
+	})
+
+	t.Run("Lazy", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		client := NewMockQueryServiceClient(ctrl)
+		stubDoTxExecuteQuery(t, ctrl, client, gomock.Cond(func(v any) bool {
+			control := v.(*Ydb_Query.ExecuteQueryRequest).GetTxControl()
+
+			return control.GetBeginTx().GetSnapshotReadOnly() != nil && !control.GetCommitTx()
+		}))
+
+		c := testClientWithDriverTrace(t, client, &trace.Query{})
+		err := c.DoTx(t.Context(), func(ctx context.Context, tx query.TxActor) error {
+			return tx.Exec(ctx, "SELECT 1")
+		}, query.SnapshotRO, query.WithLazyTx(true))
+		require.NoError(t, err)
+	})
+}
+
 func TestClient_DoTx_ComposedTrace(t *testing.T) {
 	ctx := t.Context()
 	ctrl := gomock.NewController(t)
 
 	client := NewMockQueryServiceClient(ctrl)
-	stubDoTxExecuteQuery(t, ctrl, client)
+	stubDoTxExecuteQuery(t, ctrl, client, gomock.Any())
 
 	var driverOnTxExecCalled, callOnTxExecCalled int
 	driverTrace := &trace.Query{
