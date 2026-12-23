@@ -45,7 +45,12 @@ func TestStreamReaderReportsEachPartitionSessionOnce(t *testing.T) {
 			require.NoError(t, e.reader.onStopPartitionSessionRequest(stop))
 			if graceful {
 				require.Equal(t, []int{1, 1}, reported(), "a graceful stop ends the session on local close")
-				e.stream.EXPECT().Send(&rawtopicreader.StopPartitionSessionResponse{PartitionSessionID: stopped}).Return(nil)
+				e.stream.EXPECT().Send(&rawtopicreader.StopPartitionSessionResponse{PartitionSessionID: stopped}).
+					DoAndReturn(func(rawtopicreader.ClientMessage) error {
+						require.Equal(t, []int{1, 1, -1}, reported(), "the session ends before acknowledgement")
+
+						return nil
+					})
 			} else {
 				require.Equal(t, []int{1, 1, -1}, reported(), "a forced stop ends the session on receipt")
 			}

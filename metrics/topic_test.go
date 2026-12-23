@@ -5,11 +5,13 @@ import (
 	"errors"
 	"io"
 	"maps"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"weak"
 
 	"github.com/rekby/fixenv"
 	"github.com/stretchr/testify/require"
@@ -29,6 +31,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topiclistener"
 	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topicoptions"
+	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topicreader"
 	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topicwriter"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
@@ -375,9 +378,7 @@ func TestTopicCounterRegistryContract(t *testing.T) {
 			require.Equal(t, map[string]*topicTestGaugeVector{tc.partitionSessions: {
 				registrations: 1, unit: tc.sessionUnit, names: messageLabelNames,
 				gauges: []*topicTestGauge{
-					{labels: pullMessages, adds: []float64{1}},
-					{labels: pullMessages, adds: []float64{1}},
-					{labels: pullMessages, adds: []float64{-2}},
+					{labels: pullMessages, adds: []float64{1, 1, -2}},
 					{labels: listenerMessages, adds: []float64{1}},
 				},
 			}}, cfg.gauges)
@@ -825,12 +826,26 @@ func TestTopicPartitionSessionGaugeDuringConcurrentClose(t *testing.T) {
 			resumeStart()
 			require.NoError(t, xtest.Receive(t, closed, "reader closed"))
 			labels := map[string]string{
-				"endpoint": db.Endpoint(), "database": db.Name(), "topic": "orders",
+				"endpoint": db.Endpoint(), "database": db.Name(), "topic": "/local/orders",
 				"consumer": "workers", "reader_name": "orders-reader",
 			}
 			require.Equal(t, map[string]float64{registry.key(metricName, labels): 0}, registry.series(metricName))
 		})
 	}
+}
+
+func TestTopicPartitionSessionGaugeReleasesDriverWithRetainedMessage(t *testing.T) {
+	message, driver := readMessageFromClosedDriver(t)
+	defer runtime.KeepAlive(message)
+
+	runtime.GC()
+	runtime.GC()
+	require.True(t, driver.Value() == nil, "keeping a topic message must allow its closed driver to be collected")
+	require.ErrorIs(t, message.Context().Err(), context.Canceled)
+	require.Equal(t, "/local/orders", message.Topic())
+	data, err := io.ReadAll(message)
+	require.NoError(t, err)
+	require.Equal(t, "m", string(data))
 }
 
 func requireNoTopicWriterCounters(t *testing.T, registry *recordingRegistry) {
@@ -980,6 +995,11 @@ type topicTestGaugeVector struct {
 }
 
 func (v *topicTestGaugeVector) With(labels map[string]string) Gauge {
+	for _, gauge := range v.gauges {
+		if maps.Equal(gauge.labels, labels) {
+			return gauge
+		}
+	}
 	gauge := &topicTestGauge{labels: labels}
 	v.gauges = append(v.gauges, gauge)
 
@@ -1202,7 +1222,7 @@ func TestTopicPartitionSessionGaugeSharesReaderNameWithCounters(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = db.Close(context.Background()) })
 			labels := map[string]string{
-				"endpoint": db.Endpoint(), "database": db.Name(), "topic": "orders",
+				"endpoint": db.Endpoint(), "database": db.Name(), "topic": "/local/orders",
 				"consumer": "workers", "reader_name": readerName,
 			}
 			value := func(name string) float64 { return registry.value("ydb.topic.reader."+name, labels) }
@@ -1252,6 +1272,24 @@ func startTopicSessionReader(
 	}, reader.Close
 }
 
+func readMessageFromClosedDriver(t *testing.T) (*topicreader.Message, weak.Pointer[ydb.Driver]) {
+	t.Helper()
+	ctx := t.Context()
+	db, err := ydb.Open(ctx, topicmock.GrpcMockTopicConnString(fixenv.New(t), &topicSessionServer{}),
+		WithTraces(recordingConfig{registry: newRecordingRegistry()}),
+	)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close(ctx)) }()
+	reader, err := db.Topic().StartReader("workers", topicoptions.ReadTopic("orders"))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, reader.Close(ctx)) }()
+
+	message, err := reader.ReadMessage(ctx)
+	require.NoError(t, err)
+
+	return message, weak.Make(db)
+}
+
 type topicSessionHandler struct {
 	topiclistener.BaseHandler
 
@@ -1288,7 +1326,7 @@ func (s *topicSessionServer) StreamRead(stream Ydb_Topic_V1.TopicService_StreamR
 		}},
 		{ServerMessage: &Ydb_Topic.StreamReadMessage_FromServer_StartPartitionSessionRequest{
 			StartPartitionSessionRequest: &Ydb_Topic.StreamReadMessage_StartPartitionSessionRequest{
-				PartitionSession: &Ydb_Topic.StreamReadMessage_PartitionSession{PartitionSessionId: session, Path: "orders"},
+				PartitionSession: &Ydb_Topic.StreamReadMessage_PartitionSession{PartitionSessionId: session, Path: "/local/orders"},
 				PartitionOffsets: &Ydb_Topic.OffsetsRange{End: 1},
 			},
 		}},

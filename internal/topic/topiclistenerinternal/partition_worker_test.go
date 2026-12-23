@@ -296,29 +296,30 @@ func createTestBatchWithBufferBytes(t *testing.T, size int) *topicreadercommon.P
 	require.NoError(t, sessions.Add(createTestPartitionSession()))
 
 	batches, err := topicreadercommon.ReadRawBatchesToPublicBatches(
-		&rawtopicreader.ReadResponse{
-			BytesSize: size,
-			PartitionData: []rawtopicreader.PartitionData{
-				{
-					PartitionSessionID: 456,
-					Batches: []rawtopicreader.Batch{
-						{
-							Codec: rawtopiccommon.CodecRaw,
-							MessageData: []rawtopicreader.MessageData{
-								{Offset: 101},
-							},
-						},
-					},
-				},
-			},
-		},
-		sessions,
-		topicreadercommon.NewMultiDecoder(),
+		createTestReadResponse(456, size), sessions, topicreadercommon.NewMultiDecoder(),
 	)
 	require.NoError(t, err)
 	require.Len(t, batches, 1)
 
 	return batches[0]
+}
+
+func createTestReadResponse(sessionID rawtopicreader.PartitionSessionID, size int) *rawtopicreader.ReadResponse {
+	return &rawtopicreader.ReadResponse{
+		ServerMessageMetadata: rawtopiccommon.ServerMessageMetadata{Status: rawydb.StatusSuccess},
+		BytesSize:             size,
+		PartitionData: []rawtopicreader.PartitionData{
+			{
+				PartitionSessionID: sessionID,
+				Batches: []rawtopicreader.Batch{
+					{
+						Codec:       rawtopiccommon.CodecRaw,
+						MessageData: []rawtopicreader.MessageData{{Offset: 101}},
+					},
+				},
+			},
+		},
+	}
 }
 
 // =============================================================================
@@ -578,6 +579,15 @@ func TestPartitionWorkerFlushesConfirmedBatchBeforeGracefulStop(t *testing.T) {
 	ctx := xtest.Context(t)
 	session := createTestPartitionSession()
 	sender := &orderedCommitSender{}
+	var sessions topicreadercommon.PartitionSessionStorage
+	sessions.TrackActive(&trace.Topic{
+		OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
+			if info.Delta < 0 {
+				sender.order = append(sender.order, "end")
+			}
+		},
+	}, trace.TopicReaderInfo{Listener: true})
+	require.NoError(t, sessions.Add(session))
 	handler := NewMockEventHandler(gomock.NewController(t))
 	handler.EXPECT().OnReadMessages(gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ context.Context, event *PublicReadMessages) error {
@@ -611,7 +621,7 @@ func TestPartitionWorkerFlushesConfirmedBatchBeforeGracefulStop(t *testing.T) {
 	require.NoError(t, worker.processUnifiedMessage(ctx, unifiedMessage{
 		PartitionSession: worker.partitionSession, RawServerMessage: &stopRequest,
 	}))
-	require.Equal(t, []string{"commit", "stop"}, sender.order)
+	require.Equal(t, []string{"commit", "end", "stop"}, sender.order)
 }
 
 func TestPartitionWorkerInterface_BatchMessageFlow(t *testing.T) {

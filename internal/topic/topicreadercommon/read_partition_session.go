@@ -64,10 +64,10 @@ func (s *PartitionSession) SetContext(ctx context.Context) {
 }
 
 func (s *PartitionSession) Close() {
+	s.ctxCancel()
 	if active := s.active.Load(); active != nil {
 		active.drop(s)
 	}
-	s.ctxCancel()
 }
 
 func (s *PartitionSession) CommittedOffset() rawtopiccommon.Offset {

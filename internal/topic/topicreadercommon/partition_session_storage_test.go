@@ -1,6 +1,7 @@
 package topicreadercommon
 
 import (
+	"context"
 	"sync"
 	"testing"
 
@@ -75,6 +76,8 @@ func TestPartitionSessionStorageReportsEachActiveSessionOnce(t *testing.T) {
 	require.ElementsMatch(t, []trace.TopicReaderPartitionSessionsInfo{
 		delta("topic", -2), delta("other", -1),
 	}, deltas.take())
+	active := other.active.Load()
+	require.True(t, active == nil || active.tracer == nil, "a retained session must release the tracer")
 
 	other.Close()
 	storage.ReleaseActiveIndex()
@@ -84,27 +87,73 @@ func TestPartitionSessionStorageReportsEachActiveSessionOnce(t *testing.T) {
 	require.Len(t, storage.GetAll(), 6, "release leaves protocol lookups intact")
 }
 
+func TestPartitionSessionCloseCancelsContextBeforeReportingEnd(t *testing.T) {
+	var storage PartitionSessionStorage
+	var contextErrAtEnd error
+	session := NewPartitionSession(t.Context(), "topic", 0, 1, "", 0, 0, 0)
+	storage.TrackActive(&trace.Topic{
+		OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
+			if info.Delta < 0 {
+				contextErrAtEnd = session.Context().Err()
+			}
+		},
+	}, trace.TopicReaderInfo{})
+	require.NoError(t, storage.Add(session))
+
+	session.Close()
+	require.ErrorIs(t, contextErrAtEnd, context.Canceled)
+}
+
 func TestPartitionSessionCloseAndReleaseReportOnce(t *testing.T) {
-	for i := range 32 {
-		var storage PartitionSessionStorage
-		var deltas sessionDeltas
-		deltas.track(&storage, trace.TopicReaderInfo{})
-		session := NewPartitionSession(t.Context(), "topic", 0, 1, "", 0, 0, 0)
-		require.NoError(t, storage.Add(session))
+	for _, tc := range []struct {
+		name         string
+		releaseFirst bool
+	}{
+		{name: "session closes first"},
+		{name: "stream closes first", releaseFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reportingEnd, resume := make(chan struct{}), make(chan struct{})
+			signalEnd := sync.OnceFunc(func() { close(reportingEnd) })
+			resumeEnd := sync.OnceFunc(func() { close(resume) })
+			defer resumeEnd()
+			updates := make(chan int, 3)
+			var storage PartitionSessionStorage
+			storage.TrackActive(&trace.Topic{
+				OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
+					updates <- info.Delta
+					if info.Delta < 0 {
+						signalEnd()
+						<-resume
+					}
+				},
+			}, trace.TopicReaderInfo{})
+			session := NewPartitionSession(t.Context(), "topic", 0, 1, "", 0, 0, 0)
+			require.NoError(t, storage.Add(session))
 
-		closed := make(chan struct{})
-		go func() {
-			defer close(closed)
-			session.Close()
-		}()
-		storage.ReleaseActiveIndex()
-		<-closed
+			first, second := session.Close, storage.ReleaseActiveIndex
+			if tc.releaseFirst {
+				first, second = second, first
+			}
+			firstDone := make(chan struct{})
+			go func() {
+				first()
+				close(firstDone)
+			}()
+			xtest.WaitChannelClosed(t, reportingEnd)
 
-		sum := 0
-		for _, event := range deltas.take() {
-			sum += event.Delta
-		}
-		require.Zero(t, sum, "iteration %d", i)
+			secondDone := make(chan struct{})
+			go func() {
+				second()
+				close(secondDone)
+			}()
+			xtest.WaitChannelClosed(t, secondDone)
+
+			resumeEnd()
+			xtest.WaitChannelClosed(t, firstDone)
+			require.Len(t, updates, 2)
+			require.Equal(t, []int{1, -1}, []int{<-updates, <-updates})
+		})
 	}
 }
 
@@ -135,6 +184,13 @@ func TestPartitionSessionEndDuringStartPublication(t *testing.T) {
 			added := make(chan error, 1)
 			go func() { added <- storage.Add(session) }()
 			xtest.WaitChannelClosed(t, started)
+
+			lookedUp := make(chan error, 1)
+			go func() {
+				_, err := storage.Get(session.StreamPartitionSessionID)
+				lookedUp <- err
+			}()
+			require.NoError(t, xtest.Receive(t, lookedUp, "protocol lookup during metric publication"))
 
 			ended := make(chan struct{})
 			go func() {

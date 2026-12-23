@@ -68,9 +68,10 @@ func TestListenerReportsEachPartitionSessionOnce(t *testing.T) {
 			first.PartitionSession.PartitionSessionID = 100
 			first.PartitionSession.Path = "topic"
 			require.NoError(t, stream.routeMessage(ctx, first))
-			xtest.Receive(t, starts, "start request").Confirm()
-			xtest.Receive(t, stream.hasNewMessagesToSend, "start acknowledgement")
+			start := xtest.Receive(t, starts, "start request")
 			require.Equal(t, 1, activeSessions(), "a session counts from its assignment")
+			start.Confirm()
+			xtest.Receive(t, stream.hasNewMessagesToSend, "start acknowledgement")
 
 			require.NoError(t, stream.routeMessage(ctx, &rawtopicreader.StopPartitionSessionRequest{
 				PartitionSessionID: first.PartitionSession.PartitionSessionID, Graceful: graceful,

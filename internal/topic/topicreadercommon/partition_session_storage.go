@@ -48,26 +48,31 @@ func (c *PartitionSessionStorage) ReleaseActiveIndex() {
 }
 
 func (c *PartitionSessionStorage) Add(session *PartitionSession) error {
-	active, err := c.add(session)
-	if active {
-		c.active.reportStart(session)
+	tracer, err := c.add(session)
+	if tracer != nil {
+		c.active.reportStart(tracer, session)
 	}
 
 	return err
 }
 
-func (c *PartitionSessionStorage) add(session *PartitionSession) (active bool, _ error) {
+func (c *PartitionSessionStorage) add(session *PartitionSession) (*trace.Topic, error) {
 	c.m.Lock()
 	defer c.m.Unlock()
 
 	c.initNeedLock()
 
 	if _, ok := c.sessions[session.StreamPartitionSessionID]; ok {
-		return false, xerrors.WithStackTrace(fmt.Errorf("session id already existed: %v", session.StreamPartitionSessionID))
+		return nil, xerrors.WithStackTrace(fmt.Errorf("session id already existed: %v", session.StreamPartitionSessionID))
 	}
 	c.sessions[session.StreamPartitionSessionID] = &sessionInfo{Session: session}
 
-	return c.active != nil && c.active.track(session), nil
+	var tracer *trace.Topic
+	if c.active != nil {
+		tracer = c.active.track(session)
+	}
+
+	return tracer, nil
 }
 
 func (c *PartitionSessionStorage) Get(id rawtopicreader.PartitionSessionID) (*PartitionSession, error) {
@@ -141,41 +146,44 @@ func (c *PartitionSessionStorage) doCompactionNeedLock(now time.Time) {
 // activeSessions counts the active sessions of one stream per topic. A session points only here,
 // so a retained message does not keep the storage of its stream alive.
 type activeSessions struct {
-	tracer *trace.Topic
 	reader trace.TopicReaderInfo
 
-	m        sync.Mutex
-	counts   map[string]int
-	released bool
+	m      sync.Mutex
+	tracer *trace.Topic // nil after release
+	counts map[string]int
 }
 
-func (a *activeSessions) track(session *PartitionSession) bool {
+func (a *activeSessions) track(session *PartitionSession) *trace.Topic {
 	a.m.Lock()
 	defer a.m.Unlock()
 
-	if a.released {
-		return false
+	if a.tracer == nil {
+		return nil
 	}
 	session.active.Store(a)
 
-	return true
+	return a.tracer
 }
 
-func (a *activeSessions) reportStart(session *PartitionSession) {
-	a.report(session.Topic, 1)
-
-	a.m.Lock()
-	if !a.released && session.active.Load() == a {
-		session.activeCounted = true
-		a.counts[session.Topic]++
-		a.m.Unlock()
-
-		return
+func (a *activeSessions) reportStart(tracer *trace.Topic, session *PartitionSession) {
+	a.report(tracer, session.Topic, 1)
+	if !a.countStart(session) {
+		// If shutdown won during publication, it left this start for us to balance.
+		a.report(tracer, session.Topic, -1)
 	}
-	a.m.Unlock()
+}
 
-	// If shutdown won during publication, it left this start for us to balance.
-	a.report(session.Topic, -1)
+func (a *activeSessions) countStart(session *PartitionSession) bool {
+	a.m.Lock()
+	defer a.m.Unlock()
+
+	if a.tracer == nil || session.active.Load() != a {
+		return false
+	}
+	session.activeCounted = true
+	a.counts[session.Topic]++
+
+	return true
 }
 
 func (a *activeSessions) drop(session *PartitionSession) {
@@ -183,7 +191,8 @@ func (a *activeSessions) drop(session *PartitionSession) {
 		return
 	}
 	a.m.Lock()
-	counted := !a.released && session.activeCounted
+	tracer := a.tracer
+	counted := tracer != nil && session.activeCounted
 	if counted {
 		a.counts[session.Topic]--
 		if a.counts[session.Topic] == 0 {
@@ -193,23 +202,23 @@ func (a *activeSessions) drop(session *PartitionSession) {
 	a.m.Unlock()
 
 	if counted {
-		a.report(session.Topic, -1)
+		a.report(tracer, session.Topic, -1)
 	}
 }
 
 func (a *activeSessions) release() {
 	a.m.Lock()
-	counts := a.counts
-	a.counts, a.released = nil, true
+	counts, tracer := a.counts, a.tracer
+	a.counts, a.tracer = nil, nil
 	a.m.Unlock()
 
 	for topic, count := range counts {
-		a.report(topic, -count)
+		a.report(tracer, topic, -count)
 	}
 }
 
-func (a *activeSessions) report(topic string, delta int) {
-	gtrace.TopicOnReaderPartitionSessionsChanged(a.tracer, a.reader, topic, delta)
+func (a *activeSessions) report(tracer *trace.Topic, topic string, delta int) {
+	gtrace.TopicOnReaderPartitionSessionsChanged(tracer, a.reader, topic, delta)
 }
 
 type sessionInfo struct {
