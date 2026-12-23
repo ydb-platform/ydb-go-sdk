@@ -127,8 +127,9 @@ func nilValuerValue(t reflect.Type) value.Value {
 		inner := zero.FieldByName("V")
 		switch inner.Interface().(type) {
 		case time.Time, uuid.UUID:
-		case driver.Valuer, json.Marshaler:
+		case driver.Valuer:
 			return value.LiteralNullValue()
+		case json.Marshaler:
 		default:
 			isBytes := inner.Kind() == reflect.Slice && inner.Type().Elem().Kind() == reflect.Uint8
 			if !isBytes && reflectBaseTypes[inner.Kind()] == nil {

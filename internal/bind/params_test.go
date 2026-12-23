@@ -1701,6 +1701,16 @@ func TestSQLNullTypes(t *testing.T) {
 			expected: value.NullValue(types.UUID),
 		},
 		{
+			name:     "sql.Null[testJSONMarshaler] nil pointer",
+			src:      (*sql.Null[testJSONMarshaler])(nil),
+			expected: value.NullValue(types.JSON),
+		},
+		{
+			name:     "sql.Null[uuid.NullUUID] nil pointer",
+			src:      (*sql.Null[uuid.NullUUID])(nil),
+			expected: value.LiteralNullValue(),
+		},
+		{
 			name:     "sql.Null[testErrorValuer] nil pointer",
 			src:      (*sql.Null[testErrorValuer])(nil),
 			expected: value.LiteralNullValue(),

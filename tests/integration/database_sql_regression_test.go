@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -53,12 +54,16 @@ func TestDatabaseSQLDeclaredNullableArgument(t *testing.T) {
 			scope := newScope(t)
 			db := scope.SQLDriver(ydb.WithQueryService(queryService))
 
-			var isNull bool
-			row := db.QueryRowContext(scope.Ctx, `DECLARE $x AS String?; SELECT $x IS NULL`,
+			var bothNull bool
+			row := db.QueryRowContext(scope.Ctx, `
+				DECLARE $x AS String?;
+				DECLARE $j AS Json?;
+				SELECT $x IS NULL AND $j IS NULL`,
 				sql.Named("x", (*sql.Null[sql.RawBytes])(nil)),
+				sql.Named("j", (*sql.Null[json.RawMessage])(nil)),
 			)
-			scope.Require.NoError(row.Scan(&isNull))
-			scope.Require.True(isNull)
+			scope.Require.NoError(row.Scan(&bothNull))
+			scope.Require.True(bothNull)
 		})
 	}
 }
