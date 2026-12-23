@@ -173,6 +173,7 @@ type ReadBatchOption = topicreaderinternal.PublicReadBatchOption
 // Close stop work with reader.
 // return when reader complete internal works, flush commit buffer. You should close the Reader after use and before
 // exit from a program for prevent lost last commits.
+// If ctx expires, cleanup continues and a later Close can wait for its result.
 func (r *Reader) Close(ctx context.Context) error {
 	// close must be non-concurrent with read and commit
 

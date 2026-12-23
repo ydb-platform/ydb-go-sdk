@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"testing"
 	"time"
 
@@ -196,6 +197,49 @@ func TestTopicReaderReplacesStreamWithoutWaitingForServerEOF(t *testing.T) {
 	_, err = reader.ReadMessage(ctx)
 	require.Equal(t, 2, server.attemptCount(), "read returned %v", err)
 	require.Equal(t, codes.PermissionDenied, status.Code(err))
+}
+
+func TestTopicReaderRepeatedCloseWaitsForLateStreamCleanup(t *testing.T) {
+	ctx := xtest.ContextWithCommonTimeout(t.Context(), t)
+	server := &topicServerWithReadSession{}
+	db, err := ydb.Open(ctx, topicmock.GrpcMockTopicConnString(fixenv.New(t), server))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close(context.Background()) })
+
+	initResponse := make(chan error, 1)
+	releaseInit := make(chan struct{})
+	release := sync.OnceFunc(func() { close(releaseInit) })
+	defer release()
+	reader, err := db.Topic().StartReader("workers", topicoptions.ReadTopic("orders"),
+		topicoptions.WithReaderTrace(trace.Topic{
+			OnReaderInit: func(trace.TopicReaderInitStartInfo) func(trace.TopicReaderInitDoneInfo) {
+				return func(done trace.TopicReaderInitDoneInfo) {
+					initResponse <- done.Error
+					<-releaseInit
+				}
+			},
+		}),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = reader.Close(ctx) })
+	require.NoError(t, xtest.Receive(t, initResponse, "successful init response"))
+
+	closeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	closeWaiting := make(chan struct{}, 1)
+	closed := make(chan error, 1)
+	go func() {
+		closed <- reader.Close(&readerCloseContext{Context: closeCtx, waiting: closeWaiting})
+	}()
+	xtest.Receive(t, closeWaiting, "first close waiting for init")
+	cancel()
+	require.ErrorIs(t, xtest.Receive(t, closed, "first close result"), context.Canceled)
+
+	waitCtx, stopWaiting := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer stopWaiting()
+	require.ErrorIs(t, reader.Close(waitCtx), context.DeadlineExceeded)
+	release()
+	require.NoError(t, reader.Close(ctx))
 }
 
 type readerCloseContext struct {

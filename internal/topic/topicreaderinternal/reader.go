@@ -91,12 +91,20 @@ func NewReader(
 	readerID := topicreadercommon.NextReaderID()
 
 	readerConnector := func(ctx context.Context) (batchedStreamReader, error) {
-		stream, err := connector(ctx, readerID, cfg.Trace)
+		streamCtx, cancel := context.WithCancelCause(ctx)
+		stream, err := connector(streamCtx, readerID, cfg.Trace)
 		if err != nil {
+			cancel(err)
+
 			return nil, err
 		}
 
-		return newTopicStreamReader(client, readerID, stream, cfg.topicStreamReaderConfig)
+		reader, err := newTopicStreamReader(client, readerID, stream, cfg.topicStreamReaderConfig, cancel)
+		if err != nil {
+			cancel(err)
+		}
+
+		return reader, err
 	}
 
 	reader := newReaderReconnector(
