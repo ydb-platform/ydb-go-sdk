@@ -48,15 +48,9 @@ func (opts Settings) applyTableTxSelector(txControl *Ydb_Table.TransactionContro
 }
 
 func (opts Settings) applyQueryTxSelector(txControl *Ydb_Query.TransactionControl) {
-	beginTx := &Ydb_Query.TransactionControl_BeginTx{
-		BeginTx: &Ydb_Query.TransactionSettings{},
+	txControl.TxSelector = &Ydb_Query.TransactionControl_BeginTx{
+		BeginTx: opts.ToYdbQuerySettings(),
 	}
-	for _, opt := range opts {
-		if opt != nil {
-			opt.ApplyQueryTxSettingsOption(beginTx.BeginTx)
-		}
-	}
-	txControl.TxSelector = beginTx
 }
 
 func (opts Settings) ToYdbQuerySettings() *Ydb_Query.TransactionSettings {

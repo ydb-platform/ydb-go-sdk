@@ -58,17 +58,13 @@ func (ctrl *Control) Selector() Selector {
 
 // Equal compares two Control objects by comparing their protobuf representations
 func (ctrl *Control) Equal(other *Control) bool {
-	if ctrl == nil && other == nil {
-		return true
-	}
 	if ctrl == nil || other == nil {
-		return false
+		return ctrl == other
 	}
 
-	return proto.Equal(
-		ctrl.ToYdbQueryTransactionControl(),
-		other.ToYdbQueryTransactionControl(),
-	)
+	left := proto.CloneOf(ctrl.ToYdbQueryTransactionControl())
+
+	return proto.Equal(left, other.ToYdbQueryTransactionControl())
 }
 
 // IsBeginTxWithoutCommit checks if the control has BeginTx selector but no CommitTx flag set
@@ -112,15 +108,7 @@ func (opts beginTxOptions) applyTxControlOption(txControl *Control) {
 }
 
 func (opts beginTxOptions) applyQueryTxSelector(txControl *Ydb_Query.TransactionControl) {
-	selector := &Ydb_Query.TransactionControl_BeginTx{
-		BeginTx: &Ydb_Query.TransactionSettings{},
-	}
-	for _, opt := range opts {
-		if opt != nil {
-			opt.ApplyQueryTxSettingsOption(selector.BeginTx)
-		}
-	}
-	txControl.TxSelector = selector
+	Settings(opts).applyQueryTxSelector(txControl)
 }
 
 func (opts beginTxOptions) applyTableTxSelector(txControl *Ydb_Table.TransactionControl) {

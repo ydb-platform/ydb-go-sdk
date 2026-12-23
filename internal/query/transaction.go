@@ -278,7 +278,8 @@ func (tx *Transaction) Exec(ctx context.Context, q string, opts ...options.Execu
 
 func (tx *Transaction) executeSettings(opts ...options.Execute) (_ executeSettings, finalErr error) {
 	opts = tx.s.withDefaultExecuteOptions(opts...)
-	filteredOpts := make([]options.Execute, 0, len(opts))
+	filteredOpts := make([]options.Execute, 1, len(opts)+1)
+	filteredOpts[0] = options.WithTxControl(tx.txControl())
 	for _, opt := range opts {
 		if opt == nil {
 			return nil, xerrors.WithStackTrace(errNilOption)
@@ -309,9 +310,12 @@ func (tx *Transaction) executeSettings(opts ...options.Execute) (_ executeSettin
 		filteredOpts = append(filteredOpts, opt)
 	}
 
-	return options.ExecuteSettings(append([]options.Execute{
-		options.WithTxControl(tx.txControl()),
-	}, filteredOpts...)...), nil
+	settings := options.ExecuteSettings(filteredOpts...)
+	if settings.HasTxConflict() {
+		return nil, xerrors.WithStackTrace(ErrOptionNotForTxExecute)
+	}
+
+	return settings, nil
 }
 
 func (tx *Transaction) Query(ctx context.Context, q string, opts ...options.Execute) (_ query.Result, finalErr error) {

@@ -1,6 +1,8 @@
 package options
 
 import (
+	"slices"
+
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Issue"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Query"
 	"google.golang.org/grpc"
@@ -31,11 +33,10 @@ type (
 	ExecMode  Ydb_Query.ExecMode
 	StatsMode Ydb_Query.StatsMode
 
-	TxControl interface {
-		ToYdbQueryTransactionControl() *Ydb_Query.TransactionControl
+	TxControl struct {
+		*tx.Control
 
-		Commit() bool
-		IsBeginTxWithoutCommit() bool
+		snapshot *Ydb_Query.TransactionControl
 	}
 
 	// executeSettings is a holder for execute settings
@@ -51,7 +52,7 @@ type (
 		txControl               *tx.Control
 		txControlSet            bool
 		txConflict              bool
-		commitControl           *tx.Control
+		commitControls          []*tx.Control
 		snapshot                *Ydb_Query.TransactionControl
 		retryOptions            []retry.Option
 		issueCallback           func(issues []*Ydb_Issue.IssueMessage)
@@ -126,7 +127,7 @@ func WithCommitTimestamp(callback func(*querytimestamp.VirtualTimestamp)) Execut
 
 func (t txCommitOption) applyExecuteOption(s *executeSettings) {
 	// WithCommit belongs to this control, even if a later control has the same transaction ID.
-	s.commitControl = s.txControl
+	s.commitControls = append(s.commitControls, s.txControl)
 }
 
 func (txControl *txControlOption) applyExecuteOption(s *executeSettings) {
@@ -213,7 +214,7 @@ func ExecuteSettings(opts ...Execute) *executeSettings {
 		}
 	}
 
-	if settings.txControl != nil && settings.txControl == settings.commitControl {
+	if settings.txControl != nil && slices.Contains(settings.commitControls, settings.txControl) {
 		control := *settings.txControl
 		settings.txControl = tx.WithCommit(&control)
 	}
@@ -222,20 +223,13 @@ func ExecuteSettings(opts ...Execute) *executeSettings {
 }
 
 func (s *executeSettings) TxControl() TxControl {
-	if s.snapshot != nil {
-		return txSnapshot{Control: s.txControl, snapshot: s.snapshot}
+	return TxControl{Control: s.txControl, snapshot: s.snapshot}
+}
+
+func (c TxControl) ToYdbQueryTransactionControl() *Ydb_Query.TransactionControl {
+	if c.snapshot == nil {
+		return c.Control.ToYdbQueryTransactionControl()
 	}
-
-	return s.txControl
-}
-
-type txSnapshot struct {
-	*tx.Control
-
-	snapshot *Ydb_Query.TransactionControl
-}
-
-func (c txSnapshot) ToYdbQueryTransactionControl() *Ydb_Query.TransactionControl {
 	control := proto.CloneOf(c.snapshot)
 	control.CommitTx = c.Commit()
 

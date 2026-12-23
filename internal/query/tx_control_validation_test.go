@@ -248,10 +248,50 @@ func TestConflictingDoTxSettings(t *testing.T) {
 	}
 }
 
+func TestTransactionExecuteWithWrappedTxControl(t *testing.T) {
+	type wrapped struct{ query.ExecuteOption }
+
+	transaction := &Transaction{
+		LazyID: tx.ID("open"),
+		s:      newTestSessionWithClient("s", NewMockQueryServiceClient(gomock.NewController(t)), false),
+	}
+	for _, control := range []*query.TransactionControl{
+		query.TxControl(query.WithTxID("other"), query.CommitTx()),
+		nil,
+	} {
+		err := transaction.Exec(t.Context(), "SELECT 1", wrapped{query.WithTxControl(control)})
+		require.ErrorIs(t, err, query.ErrOptionNotForTxExecute)
+	}
+
+	lazy := &Transaction{
+		s:          newTestSession("s"),
+		txSettings: query.TxSettings(query.WithSerializableReadWrite()),
+	}
+	settings, err := lazy.executeSettings(wrapped{query.WithTxControl(query.SerializableReadWriteTxControl())})
+	require.NoError(t, err)
+	control := settings.TxControl().ToYdbQueryTransactionControl()
+	require.NotNil(t, control.GetBeginTx().GetSerializableReadWrite())
+	require.False(t, control.GetCommitTx())
+}
+
+func TestTransactionExecuteSettingsWithSharedOnlineMode(t *testing.T) {
+	for _, allow := range []bool{false, true} {
+		mode := &Ydb_Query.OnlineModeSettings{}
+		transaction := &Transaction{
+			s:          newTestSession("s"),
+			txSettings: query.TxSettings(testOnlineMode{mode: mode, allow: allow}),
+		}
+		control := query.TxControl(query.BeginTx(testOnlineMode{mode: mode, allow: !allow}))
+		_, err := transaction.executeSettings(query.WithTxControl(control))
+		require.ErrorIs(t, err, query.ErrOptionNotForTxExecute)
+	}
+}
+
 func TestRepeatedTxControlCommit(t *testing.T) {
 	control := query.TxControl(query.WithTxID("a"))
 	first := query.WithTxControl(control)
-	second := query.WithTxControl(query.TxControl(query.WithTxID("a")))
+	secondControl := query.TxControl(query.WithTxID("a"))
+	second := query.WithTxControl(secondControl)
 	commit := query.WithCommit()
 	for _, tt := range []struct {
 		opts []query.ExecuteOption
@@ -262,6 +302,9 @@ func TestRepeatedTxControlCommit(t *testing.T) {
 		{[]query.ExecuteOption{first, commit, second}, false},
 		{[]query.ExecuteOption{first, commit, first}, true},
 		{[]query.ExecuteOption{first, second, commit}, true},
+		{[]query.ExecuteOption{first, commit, second, commit, first}, true},
+		{[]query.ExecuteOption{first}, false},
+		{[]query.ExecuteOption{second}, false},
 	} {
 		settings := options.ExecuteSettings(tt.opts...)
 		require.NoError(t, validateTxControl(settings))
@@ -270,6 +313,7 @@ func TestRepeatedTxControlCommit(t *testing.T) {
 		require.Equal(t, "a", req.GetTxControl().GetTxId())
 		require.Equal(t, tt.want, req.GetTxControl().GetCommitTx())
 		require.False(t, control.Commit())
+		require.False(t, secondControl.Commit())
 	}
 }
 
