@@ -23,6 +23,7 @@ const (
 type penalty struct {
 	kind  penaltyKind
 	until time.Time
+	seq   uint64
 }
 
 func (p *penalty) active(now time.Time) bool {
@@ -47,7 +48,7 @@ func newBalancerConn(cc *conn.Conn, priority policy.EndpointPriority, previous *
 	return c
 }
 
-func (c *balancerConn) penalize(kind penaltyKind, now time.Time) penaltyKind {
+func (c *balancerConn) penalize(kind penaltyKind, now time.Time, seq uint64) penaltyKind {
 	previous := c.penaltyAt(now)
 	if previous > kind {
 		return previous
@@ -56,7 +57,7 @@ func (c *balancerConn) penalize(kind penaltyKind, now time.Time) penaltyKind {
 	if kind == shutdownPenalty {
 		ttl = time.Minute
 	}
-	c.penalty.Store(&penalty{kind: kind, until: now.Add(ttl)})
+	c.penalty.Store(&penalty{kind: kind, until: now.Add(ttl), seq: seq})
 
 	return previous
 }
@@ -69,8 +70,8 @@ func (c *balancerConn) penaltyAt(now time.Time) penaltyKind {
 	return noPenalty
 }
 
-func (c *balancerConn) acceptsPin(ctx context.Context) bool {
-	kind := c.penaltyAt(time.Now())
+func (c *balancerConn) acceptsPin(ctx context.Context, now time.Time) bool {
+	kind := c.penaltyAt(now)
 
 	return kind == noPenalty || (kind == overloadPenalty &&
 		ctx.Value(ctxSessionCreate{}) == nil && ctx.Value(ctxImplicitQuery{}) == nil)
@@ -87,7 +88,9 @@ type connectionsState struct {
 	expires      time.Time
 }
 
-func (b *Balancer) makeConnectionsState(previous *connectionsState, connections []*balancerConn) *connectionsState {
+func (b *Balancer) makeConnectionsState(
+	previous *connectionsState, connections []*balancerConn, now time.Time,
+) *connectionsState {
 	s := &connectionsState{
 		discovered:   connections,
 		connByKey:    make(map[endpoint.Key]*balancerConn, len(connections)),
@@ -112,7 +115,7 @@ func (b *Balancer) makeConnectionsState(previous *connectionsState, connections 
 	if previous != nil {
 		s.active = previous.active
 	}
-	b.selectActive(s, time.Now())
+	b.selectActive(s, now)
 
 	return s
 }

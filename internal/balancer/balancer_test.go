@@ -172,7 +172,7 @@ func TestApplyDiscoveredEndpointsMaxConnections(t *testing.T) {
 	ctx := t.Context()
 	balancerPolicy := userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 2)
 	cfg := config.New(config.WithBalancer(balancerPolicy))
-	b := newTestBalancer(t, cfg)
+	b, clock := newTestBalancerWithClock(t, cfg)
 	b.shuffle = noShuffle
 
 	endpoints := []endpoint.Endpoint{
@@ -194,8 +194,9 @@ func TestApplyDiscoveredEndpointsMaxConnections(t *testing.T) {
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, duplicate, ""))
 	require.Equal(t, []uint32{2, 3}, activeNodeIDs(b), "a penalized connection must free its active-set slot")
 
+	clock.Advance(time.Second)
 	b.penalize(b.connections().byKey(endpoints[2].Key()), failurePenalty)
-	expirePenalties(b, b.connections().byKey(endpoints[0].Key()))
+	clock.Advance(4 * time.Second)
 	_, err := b.nextConn(ctx)
 	require.NoError(t, err)
 	require.ElementsMatch(t, []uint32{1, 2}, activeNodeIDs(b), "a duplicate must not take two slots")
@@ -255,7 +256,7 @@ func TestDiscoveryKeepsFallbackUntilPenaltyExpires(t *testing.T) {
 		userBalancers.PreferLocationsWithFallback(userBalancers.RandomChoice(), "local"), 2,
 	)
 	cfg := config.New(config.WithBalancer(p))
-	b := newTestBalancer(t, cfg)
+	b, clock := newTestBalancerWithClock(t, cfg)
 	b.shuffle = noShuffle
 	endpoints := locationEndpoints("local", "remote")
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
@@ -270,11 +271,11 @@ func TestDiscoveryKeepsFallbackUntilPenaltyExpires(t *testing.T) {
 	require.Equal(t, endpoints[1].Key(), fallback.Endpoint().Key())
 
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
-	selected, err := b.nextConn(ctx)
+	selected, err := b.nextConn(userBalancers.WithNodeID(ctx, preferred.NodeID()))
 	require.NoError(t, err)
 	require.Equal(t, endpoints[1].Key(), selected.Endpoint().Key())
 
-	expirePenalties(b, preferred)
+	clock.Advance(5 * time.Second)
 	selected, err = b.nextConn(ctx)
 	require.NoError(t, err)
 	require.Equal(t, endpoints[0].Key(), selected.Endpoint().Key())
@@ -290,12 +291,12 @@ func TestDiscoveryKeepsFallbackUntilPenaltyExpires(t *testing.T) {
 func TestAcquireConnDoesNotWaitForDiscoveryLock(t *testing.T) {
 	ctx := t.Context()
 	p := userBalancers.PreferLocationsWithFallback(userBalancers.RandomChoice(), "local")
-	b := newTestBalancer(t, config.New(config.WithBalancer(userBalancers.WithMaxConnections(p, 2))))
+	b, clock := newTestBalancerWithClock(t, config.New(config.WithBalancer(userBalancers.WithMaxConnections(p, 2))))
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, locationEndpoints("local", "remote"), ""))
 	penalized := b.connections().connByNodeID[1]
 	b.penalize(penalized, failurePenalty)
-	expirePenalties(b, penalized)
-	require.True(t, b.connections().expires.Before(time.Now()))
+	clock.Advance(5 * time.Second)
+	require.Equal(t, b.connections().expires, clock.Now())
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -1068,10 +1069,10 @@ func TestBalancerSelectsHealthyFallbackAfterPenalties(t *testing.T) {
 			return candidate.Location() == "preferred"
 		},
 	)
-	cfg := config.New()
+	cfg := config.New(config.WithBalancer(p))
 	pool := conn.NewPool(ctx, cfg)
 	defer func() { require.NoError(t, pool.RemoveRef(ctx)) }()
-	balancer := &Balancer{driverConfig: cfg, pool: pool, policy: p}
+	balancer := newBalancer(cfg, pool)
 	balancer.connectionsState.Store(balancer.newConnectionsStateWithPolicy(
 		[]*balancerConn{preferred, firstFallback, secondFallback}, policy.Info{},
 	))
@@ -1505,8 +1506,7 @@ func TestBalancerHandlesPenaltyAndExpiry(t *testing.T) {
 	ctx := t.Context()
 	p := userBalancers.PreferLocationsWithFallback(userBalancers.RandomChoice(), "preferred")
 	cfg := config.New(config.WithBalancer(p))
-	b := newBalancer(cfg, conn.NewPool(ctx, cfg))
-	defer func() { require.NoError(t, b.pool.RemoveRef(ctx)) }()
+	b, clock := newTestBalancerWithClock(t, cfg)
 	endpoints := locationEndpoints("preferred", "fallback")
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
 	preferred, err := b.nextConn(ctx)
@@ -1520,7 +1520,7 @@ func TestBalancerHandlesPenaltyAndExpiry(t *testing.T) {
 	selected, err = b.nextConn(ctx)
 	require.NoError(t, err)
 	require.EqualValues(t, 2, selected.NodeID())
-	expirePenalties(b, preferred)
+	clock.Advance(5 * time.Second)
 	selected, err = b.nextConn(ctx)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, selected.NodeID())
@@ -1759,7 +1759,7 @@ func BenchmarkNextConn(b *testing.B) {
 			},
 		},
 		{
-			name:           "RandomChoiceHalfPenalized",
+			name:           "RandomChoiceHalfBanned",
 			nodeCount:      1000,
 			penalizedCount: 500,
 			balancer: func() config.Option {
@@ -2037,10 +2037,10 @@ func (b *Balancer) nextConn(ctx context.Context) (*balancerConn, error) {
 	return c, err
 }
 
-func newTestBalancer(t *testing.T, cfg *config.Config) *Balancer {
+func newTestBalancer(t *testing.T, cfg *config.Config, opts ...discoveryConfig.Option) *Balancer {
 	t.Helper()
 
-	b := newBalancer(cfg, conn.NewPool(t.Context(), cfg))
+	b := newBalancer(cfg, conn.NewPool(t.Context(), cfg), opts...)
 	t.Cleanup(func() {
 		ctx := context.WithoutCancel(t.Context())
 		assert.NoError(t, b.Close(ctx))
@@ -2050,14 +2050,12 @@ func newTestBalancer(t *testing.T, cfg *config.Config) *Balancer {
 	return b
 }
 
-func expirePenalties(b *Balancer, connections ...*balancerConn) {
-	now := time.Now()
-	for _, cc := range connections {
-		p := *cc.penalty.Load()
-		p.until = now.Add(-time.Second)
-		cc.penalty.Store(&p)
-	}
-	b.refresh(b.connections(), now.Add(-2*time.Second))
+func newTestBalancerWithClock(t *testing.T, cfg *config.Config) (*Balancer, *clockwork.FakeClock) {
+	t.Helper()
+
+	clock := clockwork.NewFakeClockAt(time.Unix(0, 0))
+
+	return newTestBalancer(t, cfg, discoveryConfig.WithClock(clock)), clock
 }
 
 func activeNodeIDs(balancer *Balancer) []uint32 {

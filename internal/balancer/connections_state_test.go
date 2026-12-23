@@ -303,7 +303,7 @@ func TestConnectionsStatePessimizationPromotesNextPriority(t *testing.T) {
 	require.Same(t, local, selected)
 
 	now := time.Now()
-	local.penalize(failurePenalty, now)
+	local.penalize(failurePenalty, now, 1)
 	(&Balancer{}).selectActive(s, now)
 	selected = s.Next()
 
@@ -336,12 +336,12 @@ func TestConnectionsStatePessimizeAndLastResort(t *testing.T) {
 	s := makeConnectionsState([]*balancerConn{first, second})
 
 	now := time.Now()
-	first.penalize(shutdownPenalty, now)
+	first.penalize(shutdownPenalty, now, 1)
 	(&Balancer{}).selectActive(s, now)
 	selected := s.Next()
 	require.Same(t, second, selected)
 
-	second.penalize(failurePenalty, now)
+	second.penalize(failurePenalty, now, 2)
 	(&Balancer{}).selectActive(s, now)
 	require.Len(t, s.active, 1)
 	require.Same(t, second, s.Next())
@@ -379,7 +379,7 @@ func TestConnectionsStateUsesOneWrapperForDuplicateKeys(t *testing.T) {
 	require.Same(t, preferred, s.Next())
 
 	now := time.Now()
-	preferred.penalize(failurePenalty, now)
+	preferred.penalize(failurePenalty, now, 1)
 	(&Balancer{}).selectActive(s, now)
 	require.Same(t, fallback, s.Next())
 }
@@ -406,7 +406,7 @@ func TestConnectionsStatePenalizedPriorityDoesNotCollideWithHealthyMaxPriority(t
 	require.Same(t, healthy, selected)
 
 	now := time.Now()
-	healthy.penalize(failurePenalty, now.Add(time.Second))
+	healthy.penalize(failurePenalty, now.Add(time.Second), 2)
 	(&Balancer{}).selectActive(s, now)
 	require.Len(t, s.active, 2)
 	require.ElementsMatch(t, []*balancerConn{healthy, penalized}, s.candidates)
@@ -599,14 +599,14 @@ func testBalancerConn(t testing.TB, e endpoint.Endpoint, penalized bool) *balanc
 	require.NoError(t, err)
 	c := newBalancerConn(cc, policy.EndpointPriority{Key: e.Key()}, nil)
 	if penalized {
-		c.penalize(failurePenalty, time.Now())
+		c.penalize(failurePenalty, time.Now(), 1)
 	}
 
 	return c
 }
 
 func makeConnectionsState(connections []*balancerConn) *connectionsState {
-	return (&Balancer{}).makeConnectionsState(nil, connections)
+	return (&Balancer{}).makeConnectionsState(nil, connections, time.Now())
 }
 
 func (b *Balancer) newConnectionsStateWithPolicy(
@@ -623,7 +623,7 @@ func (b *Balancer) newConnectionsStateWithPolicy(
 		connection.priority = priorities[i]
 	}
 
-	return b.makeConnectionsState(nil, connections)
+	return b.makeConnectionsState(nil, connections, time.Now())
 }
 
 func connectionPriorities(connections []*balancerConn) []policy.EndpointPriority {

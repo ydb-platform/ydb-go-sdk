@@ -62,9 +62,9 @@ func (b *Balancer) selectActive(s *connectionsState, now time.Time) {
 		}
 	}
 	if len(s.active) > limit {
-		// Prefer the least recently penalized peers when the group exceeds the limit.
+		// Several penalties can have the same expiry within one clock tick.
 		slices.SortFunc(s.active, func(a, b *balancerConn) int {
-			return a.penalty.Load().until.Compare(b.penalty.Load().until)
+			return cmp.Compare(a.penalty.Load().seq, b.penalty.Load().seq)
 		})
 		s.active = s.active[:limit]
 	}

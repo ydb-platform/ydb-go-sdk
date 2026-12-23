@@ -2,6 +2,7 @@ package balancer
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -53,7 +54,7 @@ func TestSelectActiveEndpointsUnlimited(t *testing.T) {
 
 func TestSelectActiveEndpointsKeepsActiveSetAfterPenaltiesExpire(t *testing.T) {
 	p := userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 2)
-	b := newTestBalancer(t, config.New(config.WithBalancer(p)))
+	b, clock := newTestBalancerWithClock(t, config.New(config.WithBalancer(p)))
 	b.shuffle = noShuffle
 	endpoints := activeSetEndpoints(1, 2, 3, 4)
 	require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), endpoints, ""))
@@ -63,7 +64,7 @@ func TestSelectActiveEndpointsKeepsActiveSetAfterPenaltiesExpire(t *testing.T) {
 	b.penalize(nodes[1], failurePenalty)
 	require.ElementsMatch(t, []uint32{3, 4}, activeNodeIDs(b))
 
-	expirePenalties(b, nodes[0], nodes[1])
+	clock.Advance(5 * time.Second)
 	_, err := b.nextConn(t.Context())
 	require.NoError(t, err)
 	require.ElementsMatch(t, []uint32{3, 4}, activeNodeIDs(b))
@@ -217,7 +218,7 @@ func TestSelectActiveEndpointsDoesNotTreatPinnedOverflowAsSticky(t *testing.T) {
 		policy:  policy.WithMaxConnections(policy.Policy{}, 2),
 		shuffle: reverseShuffle,
 	}
-	previous := b.makeConnectionsState(nil, []*balancerConn{overflow, first, second})
+	previous := b.makeConnectionsState(nil, []*balancerConn{overflow, first, second}, time.Now())
 	require.Equal(t, []*balancerConn{second, first}, previous.active)
 
 	selected, _ := selectActiveEndpoints(
@@ -246,7 +247,7 @@ func selectActiveEndpoints(
 		connections = append(connections, cc)
 	}
 	b := &Balancer{policy: policy.WithMaxConnections(policy.Policy{}, limit), shuffle: shuffle}
-	current := b.makeConnectionsState(previous, connections)
+	current := b.makeConnectionsState(previous, connections, time.Now())
 	var selected []endpoint.Endpoint
 	var selectedPriorities []policy.EndpointPriority
 	for _, cc := range current.active {

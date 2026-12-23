@@ -65,10 +65,11 @@ func (s *streamWrapper) RecvMsg(m any) error {
 }
 
 type Balancer struct {
-	driverConfig  *config.Config
-	policy        policy.Policy
-	pool          *conn.Pool
-	stopDiscovery func()
+	driverConfig    *config.Config
+	discoveryConfig *discoveryConfig.Config
+	policy          policy.Policy
+	pool            *conn.Pool
+	stopDiscovery   func()
 
 	address string
 	cc      *grpc.ClientConn
@@ -81,10 +82,12 @@ type Balancer struct {
 	shuffle          func(int, func(int, int))
 
 	// mu serializes discovery, penalty assignment and shutdown.
-	mu sync.Mutex
+	mu         sync.Mutex
+	penaltySeq uint64
 }
 
-func (b *Balancer) clusterDiscovery(ctx context.Context, cfg *discoveryConfig.Config) error {
+func (b *Balancer) clusterDiscovery(ctx context.Context) error {
+	cfg := b.discoveryConfig
 	schedule := &discoverySchedule{interval: cfg.Interval()}
 	b.discover = func(ctx context.Context, cc *grpc.ClientConn, hash discovery.Hash) (discovery.Snapshot, error) {
 		if hash.SupportsLongPolling() {
@@ -311,7 +314,7 @@ func (b *Balancer) publishDiscoveredEndpoints(
 		}
 		acquired = append(acquired, newBalancerConn(cc, priorities[i], previous.byKey(priorities[i].Key)))
 	}
-	next = b.makeConnectionsState(previous, acquired)
+	next = b.makeConnectionsState(previous, acquired, b.discoveryConfig.Clock().Now())
 	b.connectionsState.Store(next)
 	b.mu.Unlock()
 
@@ -349,9 +352,17 @@ func (b *Balancer) Close(ctx context.Context) (err error) {
 	return nil
 }
 
-func newBalancer(driverConfig *config.Config, pool *conn.Pool) *Balancer {
+func newBalancer(driverConfig *config.Config, pool *conn.Pool, opts ...discoveryConfig.Option) *Balancer {
+	cfg := discoveryConfig.New(append(opts,
+		discoveryConfig.With(driverConfig.Common),
+		discoveryConfig.WithEndpoint(driverConfig.Endpoint()),
+		discoveryConfig.WithDatabase(driverConfig.Database()),
+		discoveryConfig.WithSecure(driverConfig.Secure()),
+		discoveryConfig.WithMeta(driverConfig.Meta()),
+	)...)
 	b := &Balancer{
 		driverConfig:    driverConfig,
+		discoveryConfig: cfg,
 		policy:          driverConfig.Balancer(),
 		pool:            pool,
 		address:         "ydb:///" + driverConfig.Endpoint(),
@@ -371,7 +382,7 @@ func New(ctx context.Context, driverConfig *config.Config, pool *conn.Pool, opts
 		return nil, xerrors.WithStackTrace(ctx.Err())
 	}
 
-	b = newBalancer(driverConfig, pool)
+	b = newBalancer(driverConfig, pool, opts...)
 
 	onDone := gtrace.DriverOnBalancerInit(driverConfig.Trace(), &ctx,
 		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer.New"),
@@ -387,14 +398,7 @@ func New(ctx context.Context, driverConfig *config.Config, pool *conn.Pool, opts
 		}
 	}(b)
 
-	cfg := discoveryConfig.New(append(opts,
-		discoveryConfig.With(driverConfig.Common),
-		discoveryConfig.WithEndpoint(driverConfig.Endpoint()),
-		discoveryConfig.WithDatabase(driverConfig.Database()),
-		discoveryConfig.WithSecure(driverConfig.Secure()),
-		discoveryConfig.WithMeta(driverConfig.Meta()),
-	)...)
-	if !b.policy.SingleConnection() && cfg.Interval() <= 0 {
+	if !b.policy.SingleConnection() && b.discoveryConfig.Interval() <= 0 {
 		return nil, xerrors.WithStackTrace(errPeriodicDiscoveryDisabled)
 	}
 
@@ -403,7 +407,7 @@ func New(ctx context.Context, driverConfig *config.Config, pool *conn.Pool, opts
 		if err := b.applyDiscoveredEndpoints(ctx, endpoints, ""); err != nil {
 			return nil, err
 		}
-	} else if err := b.clusterDiscovery(ctx, cfg); err != nil {
+	} else if err := b.clusterDiscovery(ctx); err != nil {
 		return nil, xerrors.WithStackTrace(err)
 	}
 
@@ -531,18 +535,21 @@ func (b *Balancer) selectConnection(ctx context.Context) (*balancerConn, error) 
 	if nodeID, ok := endpoint.ContextNodeID(ctx); ok {
 		connection := state.connByNodeID[nodeID]
 		fallback := endpoint.ContextFallback(ctx)
-		if connection != nil && (!fallback || connection.acceptsPin(ctx)) {
+		if connection != nil && (!fallback || connection.acceptsPin(ctx, b.discoveryConfig.Clock().Now())) {
 			return connection, nil
 		}
 		if !fallback {
 			return nil, xerrors.WithStackTrace(fmt.Errorf("%w: pinned node %d is not available", ErrNoEndpoints, nodeID))
 		}
 	}
-	if !state.expires.IsZero() && !time.Now().Before(state.expires) && b.mu.TryLock() {
-		if state == b.connections() {
-			state = b.refresh(state, time.Now())
+	if !state.expires.IsZero() {
+		now := b.discoveryConfig.Clock().Now()
+		if !now.Before(state.expires) && b.mu.TryLock() {
+			if state == b.connections() {
+				state = b.refresh(state, now)
+			}
+			b.mu.Unlock()
 		}
-		b.mu.Unlock()
 	}
 	c := state.Next()
 	if c == nil {
@@ -572,8 +579,9 @@ func (b *Balancer) penalize(cc *balancerConn, kind penaltyKind) {
 	if current == nil || current.penalty != cc.penalty {
 		return
 	}
-	now := time.Now()
-	previous := current.penalize(kind, now)
+	now := b.discoveryConfig.Clock().Now()
+	b.penaltySeq++
+	previous := current.penalize(kind, now, b.penaltySeq)
 	if !slices.Contains(s.active, current) {
 		return
 	}
