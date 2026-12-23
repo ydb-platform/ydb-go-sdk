@@ -14,6 +14,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/coordination"
 	"github.com/ydb-platform/ydb-go-sdk/v3/discovery"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer/policy"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/gtrace"
 	internalCoordination "github.com/ydb-platform/ydb-go-sdk/v3/internal/coordination"
@@ -450,6 +451,9 @@ func driverFromOptions(ctx context.Context, opts ...Option) (_ *Driver, err erro
 		}
 	}
 	d.config = config.New(d.options...)
+	if err = policy.Validate(d.config.Balancer()); err != nil {
+		return nil, xerrors.WithStackTrace(err)
+	}
 
 	return d, nil
 }

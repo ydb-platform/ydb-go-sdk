@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -42,7 +43,7 @@ type Policy struct {
 	preferences      []preference
 	singleConnection bool
 	detectNearestDC  bool
-	maxConnections   int
+	maxConnections   *int
 }
 
 func (p preference) String() string {
@@ -59,12 +60,20 @@ func SingleConn() Policy {
 
 // WithMaxConnections returns a policy with a soft limit on its active connection set.
 func WithMaxConnections(policy Policy, maxConnections int) Policy {
-	if maxConnections < 2 {
-		panic("WithMaxConnections requires a limit of at least 2. Use balancers.SingleConn() for one connection")
-	}
-	policy.maxConnections = maxConnections
+	policy.maxConnections = &maxConnections
 
 	return policy
+}
+
+var errInvalidLimit = errors.New("balancers.WithMaxConnections requires a limit of at least 2")
+
+func Validate(p Policy) error {
+	if p.maxConnections != nil && *p.maxConnections < 2 {
+		return fmt.Errorf("%w, got %d. Use balancers.SingleConn() for one connection or omit the limit for no restriction",
+			errInvalidLimit, *p.maxConnections)
+	}
+
+	return nil
 }
 
 func Prefer(
@@ -181,9 +190,13 @@ func (p Policy) DetectsNearestDC() bool {
 	return p.detectNearestDC
 }
 
-// MaxConnections returns the active connection limit. Zero means unlimited.
+// MaxConnections returns the configured limit, or zero when no limit is set.
 func (p Policy) MaxConnections() int {
-	return p.maxConnections
+	if p.maxConnections == nil {
+		return 0
+	}
+
+	return *p.maxConnections
 }
 
 func (p Policy) String() string {
@@ -191,13 +204,13 @@ func (p Policy) String() string {
 	if p.singleConnection {
 		mode = "SingleConn"
 	}
-	if p.maxConnections == 0 && len(p.preferences) == 0 {
+	if p.maxConnections == nil && len(p.preferences) == 0 {
 		return mode
 	}
 
 	settings := make([]string, 0, 2)
-	if p.maxConnections > 0 {
-		settings = append(settings, fmt.Sprintf("MaxConnections=%d", p.maxConnections))
+	if p.maxConnections != nil {
+		settings = append(settings, fmt.Sprintf("MaxConnections=%d", *p.maxConnections))
 	}
 	if len(p.preferences) > 0 {
 		names := make([]string, len(p.preferences))

@@ -82,8 +82,14 @@ func TestPolicyIsImmutable(t *testing.T) {
 }
 
 func TestPolicyMaxConnections(t *testing.T) {
-	require.Panics(t, func() { WithMaxConnections(SingleConn(), 1) })
-	require.Equal(t, "SingleConn{MaxConnections=2}", WithMaxConnections(SingleConn(), 2).String())
+	require.NoError(t, Validate(Policy{}))
+	require.NoError(t, Validate(SingleConn()))
+	invalid := WithMaxConnections(SingleConn(), 0)
+	require.ErrorIs(t, Validate(invalid), errInvalidLimit)
+	require.Equal(t, "SingleConn{MaxConnections=0}", invalid.String())
+	valid := WithMaxConnections(invalid, 2)
+	require.NoError(t, Validate(valid))
+	require.Equal(t, "SingleConn{MaxConnections=2}", valid.String())
 }
 
 func TestApplyPreference(t *testing.T) {

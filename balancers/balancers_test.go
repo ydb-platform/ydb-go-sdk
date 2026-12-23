@@ -220,9 +220,6 @@ func TestWithMaxConnections(t *testing.T) {
 		endpoint.New("local", endpoint.WithLocation("local")),
 		endpoint.New("remote", endpoint.WithLocation("remote")),
 	}))
-	for _, limit := range []int{-1, 0, 1} {
-		require.Panics(t, func() { WithMaxConnections(base, limit) })
-	}
 	require.Equal(t, 2, WithMaxConnections(base, 2).MaxConnections())
 }
 
