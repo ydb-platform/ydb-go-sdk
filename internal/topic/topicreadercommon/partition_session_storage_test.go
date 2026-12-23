@@ -149,8 +149,12 @@ func TestPartitionSessionCloseAndReleaseReportOnce(t *testing.T) {
 			}()
 			xtest.WaitChannelClosed(t, secondDone)
 
+			waitCtx, cancel := context.WithCancel(t.Context())
+			cancel()
+			require.ErrorIs(t, storage.WaitForSessionUpdates(waitCtx), context.Canceled)
 			resumeEnd()
 			xtest.WaitChannelClosed(t, firstDone)
+			require.NoError(t, storage.WaitForSessionUpdates(waitCtx))
 			require.Len(t, updates, 2)
 			require.Equal(t, []int{1, -1}, []int{<-updates, <-updates})
 		})
@@ -159,28 +163,39 @@ func TestPartitionSessionCloseAndReleaseReportOnce(t *testing.T) {
 
 func TestPartitionSessionEndDuringStartPublication(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		end  func(*PartitionSessionStorage, *PartitionSession)
+		name          string
+		end           func(*PartitionSessionStorage, *PartitionSession)
+		stopsTracking bool
 	}{
-		{"session close", func(_ *PartitionSessionStorage, session *PartitionSession) { session.Close() }},
-		{"stream close", func(storage *PartitionSessionStorage, _ *PartitionSession) { storage.ReleaseActiveIndex() }},
+		{
+			name: "session close",
+			end:  func(_ *PartitionSessionStorage, session *PartitionSession) { session.Close() },
+		},
+		{
+			name:          "stream close",
+			end:           func(storage *PartitionSessionStorage, _ *PartitionSession) { storage.ReleaseActiveIndex() },
+			stopsTracking: true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			started, resume := make(chan struct{}), make(chan struct{})
 			resumeStart := sync.OnceFunc(func() { close(resume) })
 			defer resumeStart()
 			updates := make(chan int, 3)
+			sessionEndContext := make(chan error, 1)
+			session := NewPartitionSession(t.Context(), "topic", 0, 1, "", 0, 0, 0)
 			var storage PartitionSessionStorage
 			storage.TrackActive(&trace.Topic{
 				OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
 					if info.Delta > 0 {
 						close(started)
 						<-resume
+					} else {
+						sessionEndContext <- session.Context().Err()
 					}
 					updates <- info.Delta
 				},
 			}, trace.TopicReaderInfo{})
-			session := NewPartitionSession(t.Context(), "topic", 0, 1, "", 0, 0, 0)
 			added := make(chan error, 1)
 			go func() { added <- storage.Add(session) }()
 			xtest.WaitChannelClosed(t, started)
@@ -199,11 +214,20 @@ func TestPartitionSessionEndDuringStartPublication(t *testing.T) {
 			}()
 			xtest.WaitChannelClosed(t, ended)
 			require.Len(t, updates, 0, "ending a session must not publish before its start")
+			waitCtx, cancel := context.WithCancel(t.Context())
+			cancel()
+			if tc.stopsTracking {
+				require.ErrorIs(t, storage.WaitForSessionUpdates(waitCtx), context.Canceled)
+			}
 
 			resumeStart()
 			require.NoError(t, xtest.Receive(t, added, "session added"))
 			require.Len(t, updates, 2)
 			require.Equal(t, []int{1, -1}, []int{<-updates, <-updates})
+			require.ErrorIs(t, xtest.Receive(t, sessionEndContext, "session context at end reporting"), context.Canceled)
+			if tc.stopsTracking {
+				require.NoError(t, storage.WaitForSessionUpdates(waitCtx))
+			}
 		})
 	}
 }

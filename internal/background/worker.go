@@ -72,6 +72,11 @@ func (b *Worker) Done() <-chan struct{} {
 }
 
 func (b *Worker) Close(ctx context.Context, err error) error {
+	return b.CloseWithCallback(ctx, err, nil)
+}
+
+// CloseWithCallback calls afterCancel once, after canceling the worker and before waiting for its tasks.
+func (b *Worker) CloseWithCallback(ctx context.Context, err error, afterCancel func()) error {
 	b.init()
 
 	var resErr error
@@ -96,6 +101,9 @@ func (b *Worker) Close(ctx context.Context, err error) error {
 	})
 	if resErr != nil {
 		return resErr
+	}
+	if afterCancel != nil {
+		afterCancel()
 	}
 
 	<-b.tasksCompleted

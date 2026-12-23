@@ -1,6 +1,7 @@
 package topicreadercommon
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"time"
@@ -42,9 +43,28 @@ func (c *PartitionSessionStorage) TrackActive(tracer *trace.Topic, reader trace.
 
 // ReleaseActiveIndex reports the sessions that are still active as ended and stops tracking.
 func (c *PartitionSessionStorage) ReleaseActiveIndex() {
-	if c.active != nil {
-		c.active.release()
+	if report := c.DetachActiveIndex(); report != nil {
+		report()
 	}
+}
+
+// DetachActiveIndex stops tracking immediately. The returned callback, if non-nil,
+// reports the remaining sessions as ended and must be called once.
+func (c *PartitionSessionStorage) DetachActiveIndex() func() {
+	if c.active == nil {
+		return nil
+	}
+
+	return c.active.detach()
+}
+
+// WaitForSessionUpdates waits for tracking to stop and all its updates to be reported.
+func (c *PartitionSessionStorage) WaitForSessionUpdates(ctx context.Context) error {
+	if c.active == nil {
+		return nil
+	}
+
+	return c.active.wait(ctx)
 }
 
 func (c *PartitionSessionStorage) Add(session *PartitionSession) error {
@@ -148,9 +168,11 @@ func (c *PartitionSessionStorage) doCompactionNeedLock(now time.Time) {
 type activeSessions struct {
 	reader trace.TopicReaderInfo
 
-	m      sync.Mutex
-	tracer *trace.Topic // nil after release
-	counts map[string]int
+	m       sync.Mutex
+	tracer  *trace.Topic // nil after release
+	counts  map[string]int
+	pending int
+	drained chan struct{}
 }
 
 func (a *activeSessions) track(session *PartitionSession) *trace.Topic {
@@ -161,14 +183,17 @@ func (a *activeSessions) track(session *PartitionSession) *trace.Topic {
 		return nil
 	}
 	session.active.Store(a)
+	a.pending++
 
 	return a.tracer
 }
 
 func (a *activeSessions) reportStart(tracer *trace.Topic, session *PartitionSession) {
+	defer a.finishReport()
 	a.report(tracer, session.Topic, 1)
 	if !a.countStart(session) {
-		// If shutdown won during publication, it left this start for us to balance.
+		// Detaching the index can precede canceling the stream's session contexts.
+		session.Close()
 		a.report(tracer, session.Topic, -1)
 	}
 }
@@ -194,6 +219,7 @@ func (a *activeSessions) drop(session *PartitionSession) {
 	tracer := a.tracer
 	counted := tracer != nil && session.activeCounted
 	if counted {
+		a.pending++
 		a.counts[session.Topic]--
 		if a.counts[session.Topic] == 0 {
 			delete(a.counts, session.Topic)
@@ -202,18 +228,66 @@ func (a *activeSessions) drop(session *PartitionSession) {
 	a.m.Unlock()
 
 	if counted {
+		defer a.finishReport()
 		a.report(tracer, session.Topic, -1)
 	}
 }
 
-func (a *activeSessions) release() {
+func (a *activeSessions) detach() func() {
 	a.m.Lock()
 	counts, tracer := a.counts, a.tracer
 	a.counts, a.tracer = nil, nil
+	if len(counts) != 0 {
+		a.pending++
+	}
+	a.notifyIfDrained()
 	a.m.Unlock()
 
-	for topic, count := range counts {
-		a.report(tracer, topic, -count)
+	if len(counts) == 0 {
+		return nil
+	}
+
+	return func() {
+		defer a.finishReport()
+		for topic, count := range counts {
+			a.report(tracer, topic, -count)
+		}
+	}
+}
+
+func (a *activeSessions) finishReport() {
+	a.m.Lock()
+	defer a.m.Unlock()
+	a.pending--
+	a.notifyIfDrained()
+}
+
+// notifyIfDrained is called with a.m held. Once detached, no new reports can start.
+func (a *activeSessions) notifyIfDrained() {
+	if a.drained != nil && a.tracer == nil && a.pending == 0 {
+		close(a.drained)
+		a.drained = nil
+	}
+}
+
+func (a *activeSessions) wait(ctx context.Context) error {
+	a.m.Lock()
+	if a.tracer == nil && a.pending == 0 {
+		a.m.Unlock()
+
+		return nil
+	}
+	if a.drained == nil {
+		a.drained = make(chan struct{})
+	}
+	drained := a.drained
+	a.m.Unlock()
+
+	select {
+	case <-drained:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 

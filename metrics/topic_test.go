@@ -1320,17 +1320,30 @@ func (s *topicSessionServer) StreamRead(stream Ydb_Topic_V1.TopicService_StreamR
 	if session == 1 && s.firstStreamEnded != nil {
 		defer close(s.firstStreamEnded)
 	}
-	for _, message := range []*Ydb_Topic.StreamReadMessage_FromServer{
-		{ServerMessage: &Ydb_Topic.StreamReadMessage_FromServer_InitResponse{
-			InitResponse: &Ydb_Topic.StreamReadMessage_InitResponse{SessionId: "test"},
-		}},
-		{ServerMessage: &Ydb_Topic.StreamReadMessage_FromServer_StartPartitionSessionRequest{
+	if err := sendTopicTestInit(stream); err != nil {
+		return err
+	}
+	if err := stream.Send(&Ydb_Topic.StreamReadMessage_FromServer{
+		Status: Ydb.StatusIds_SUCCESS,
+		ServerMessage: &Ydb_Topic.StreamReadMessage_FromServer_StartPartitionSessionRequest{
 			StartPartitionSessionRequest: &Ydb_Topic.StreamReadMessage_StartPartitionSessionRequest{
 				PartitionSession: &Ydb_Topic.StreamReadMessage_PartitionSession{PartitionSessionId: session, Path: "/local/orders"},
 				PartitionOffsets: &Ydb_Topic.OffsetsRange{End: 1},
 			},
-		}},
-		{ServerMessage: &Ydb_Topic.StreamReadMessage_FromServer_ReadResponse{
+		},
+	}); err != nil {
+		return err
+	}
+	if err := waitForTopicSessionRead(stream, session); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+
+		return err
+	}
+	if err := stream.Send(&Ydb_Topic.StreamReadMessage_FromServer{
+		Status: Ydb.StatusIds_SUCCESS,
+		ServerMessage: &Ydb_Topic.StreamReadMessage_FromServer_ReadResponse{
 			ReadResponse: &Ydb_Topic.StreamReadMessage_ReadResponse{
 				BytesSize: 1,
 				PartitionData: []*Ydb_Topic.StreamReadMessage_ReadResponse_PartitionData{{
@@ -1343,12 +1356,9 @@ func (s *topicSessionServer) StreamRead(stream Ydb_Topic_V1.TopicService_StreamR
 					}},
 				}},
 			},
-		}},
-	} {
-		message.Status = Ydb.StatusIds_SUCCESS
-		if err := stream.Send(message); err != nil {
-			return err
-		}
+		},
+	}); err != nil {
+		return err
 	}
 	closed := make(chan error, 1)
 	go func() {
@@ -1374,4 +1384,23 @@ func (s *topicSessionServer) StreamRead(stream Ydb_Topic_V1.TopicService_StreamR
 
 		return err
 	}
+}
+
+func waitForTopicSessionRead(stream Ydb_Topic_V1.TopicService_StreamReadServer, session int64) error {
+	var started, hasCredit bool
+	for !started || !hasCredit {
+		request, err := stream.Recv()
+		if err != nil {
+			return err
+		}
+		if response := request.GetStartPartitionSessionResponse(); response != nil {
+			if got := response.GetPartitionSessionId(); got != session {
+				return grpcStatus.Errorf(grpcCodes.InvalidArgument, "start acknowledgement for session %d, want %d", got, session)
+			}
+			started = true
+		}
+		hasCredit = hasCredit || request.GetReadRequest().GetBytesSize() > 0
+	}
+
+	return nil
 }

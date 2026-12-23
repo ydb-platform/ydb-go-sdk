@@ -138,7 +138,14 @@ func (r *Reader) Tracer() *trace.Topic {
 }
 
 func (r *Reader) Close(ctx context.Context) error {
-	return r.reader.CloseWithError(ctx, xerrors.WithStackTrace(errReaderClosed))
+	if err := r.reader.CloseWithError(ctx, xerrors.WithStackTrace(errReaderClosed)); err != nil {
+		return err
+	}
+	if reconnector, ok := r.reader.(*readerReconnector); ok {
+		return reconnector.waitForSessionUpdates(ctx)
+	}
+
+	return nil
 }
 
 func (r *Reader) PopBatchTx(

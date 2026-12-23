@@ -106,3 +106,41 @@ func TestListenerReportsEachPartitionSessionOnce(t *testing.T) {
 		})
 	}
 }
+
+func TestListenerCloseReportsSessionsTogetherAfterCancellation(t *testing.T) {
+	e := fixenv.New(t)
+	listener := StreamListener(e)
+	ctx := listener.background.Context()
+	type update struct {
+		topic    string
+		delta    int
+		canceled bool
+	}
+	var updates []update
+	listener.sessions.TrackActive(&trace.Topic{
+		OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
+			updates = append(updates, update{info.Topic, info.Delta, ctx.Err() != nil})
+		},
+	}, listener.cfg.TopicReaderInfo)
+	EventHandlerMock(e).EXPECT().OnStartPartitionSessionRequest(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, event *PublicEventStartPartitionSession) error {
+			event.Confirm()
+
+			return nil
+		}).Times(2)
+
+	for _, id := range []int64{100, 101} {
+		start := createTestStartPartitionRequest()
+		start.PartitionSession.PartitionSessionID = rawtopicreader.PartitionSessionID(id)
+		start.PartitionSession.PartitionID = id
+		require.NoError(t, listener.routeMessage(ctx, start))
+		xtest.Receive(t, listener.hasNewMessagesToSend, "start acknowledgement")
+	}
+
+	require.NoError(t, listener.Close(sf.Context(e), ErrUserCloseTopic))
+	require.Equal(t, []update{
+		{topic: "test-topic", delta: 1},
+		{topic: "test-topic", delta: 1},
+		{topic: "test-topic", delta: -2, canceled: true},
+	}, updates)
+}
