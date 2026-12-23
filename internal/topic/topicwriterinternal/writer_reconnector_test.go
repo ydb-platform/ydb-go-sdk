@@ -1140,21 +1140,6 @@ func TestWriterReconnector_WaitInit(t *testing.T) {
 	})
 }
 
-func newTestMessageWithDataContent(num int) messageWithDataContent {
-	res := newMessageDataWithContent(PublicMessage{SeqNo: int64(num)}, testCommonEncoders)
-
-	return res
-}
-
-func newTestMessagesWithContent(numbers ...int) []messageWithDataContent {
-	messages := make([]messageWithDataContent, 0, len(numbers))
-	for _, num := range numbers {
-		messages = append(messages, newTestMessageWithDataContent(num))
-	}
-
-	return messages
-}
-
 type testEnv struct {
 	ctx                   context.Context //nolint:containedctx
 	stream                *MockRawTopicWriterStream

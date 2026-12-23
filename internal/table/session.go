@@ -367,7 +367,7 @@ func newQuerySession(
 		status: table.SessionReady,
 	}
 
-	core, err := query.Open(ctx,
+	core, err := query.Open(ctx, context.Background(),
 		Ydb_Query_V1.NewQueryServiceClient(cc),
 		query.WithConn(cc),
 		query.OnChangeStatus(func(status query.Status) {

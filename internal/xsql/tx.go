@@ -5,6 +5,7 @@ import (
 	"database/sql/driver"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/stack"
+	baseTx "github.com/ydb-platform/ydb-go-sdk/v3/internal/tx"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xsql/badconn"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xsql/common"
@@ -69,6 +70,10 @@ func (tx *Tx) Rollback() (finalErr error) {
 	defer func() {
 		onDone(finalErr)
 	}()
+
+	if tx.conn.broken && tx.ID() == baseTx.FakeTxID {
+		return nil
+	}
 
 	err := tx.tx.Rollback(tx.ctx)
 	if err != nil {
@@ -143,6 +148,9 @@ func (tx *Tx) PrepareContext(ctx context.Context, sql string) (_ driver.Stmt, fi
 	defer func() {
 		onDone(finalErr)
 	}()
+	if tx.conn.broken {
+		return nil, xerrors.WithStackTrace(errBrokenConn)
+	}
 	if !tx.conn.cc.IsValid() {
 		return nil, badconn.Map(xerrors.WithStackTrace(xerrors.Retryable(errNotReadyConn,
 			xerrors.Invalid(tx),

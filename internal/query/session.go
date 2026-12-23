@@ -119,9 +119,9 @@ func (s *Session) QueryRow(ctx context.Context, q string, opts ...options.Execut
 }
 
 func createSession(
-	ctx context.Context, client Ydb_Query_V1.QueryServiceClient, opts ...Option,
+	ctx, waitCtx context.Context, client Ydb_Query_V1.QueryServiceClient, opts ...Option,
 ) (*Session, error) {
-	core, err := Open(ctx, client, opts...)
+	core, err := Open(ctx, waitCtx, client, opts...)
 	if err != nil {
 		return nil, xerrors.WithStackTrace(err)
 	}

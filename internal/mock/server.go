@@ -60,6 +60,13 @@ func WithExecuteQueryPartDelay(delay time.Duration) ServerOption {
 	}
 }
 
+// WithAttachSession runs f before QueryService.AttachSession sends the initial SessionState.
+func WithAttachSession(f func(context.Context) error) ServerOption {
+	return func(m *server) {
+		m.attachSession = f
+	}
+}
+
 // WithExecuteQuery runs f before QueryService.ExecuteQuery sends its response.
 func WithExecuteQuery(f func(context.Context) error) ServerOption {
 	return func(m *server) {
@@ -85,6 +92,7 @@ type server struct {
 
 	clusterNodeIDs []uint32
 	listEndpoints  listEndpointsFunc
+	attachSession  func(context.Context) error
 
 	// nodeShutdownSignal unblocks AttachSession handlers waiting to send a
 	// NodeShutdown hint (see TriggerNodeShutdown).
@@ -144,6 +152,12 @@ func (m *server) querySessionNodeID(sessionID uint64) uint32 {
 	}
 
 	return m.clusterNodeIDs[(sessionID-1)%uint64(len(m.clusterNodeIDs))]
+}
+
+// CreateQuerySessionCalls returns the number of times QueryService.CreateSession
+// has been invoked on this mock since it was started.
+func (m *server) CreateQuerySessionCalls() uint64 {
+	return m.querySessionID.Load()
 }
 
 // ExecuteQueryCalls returns the number of times QueryService.ExecuteQuery
@@ -364,6 +378,12 @@ func (m *querySrv) AttachSession(
 	_ *Ydb_Query.AttachSessionRequest,
 	stream Ydb_Query_V1.QueryService_AttachSessionServer,
 ) error {
+	if m.mock.attachSession != nil {
+		if err := m.mock.attachSession(stream.Context()); err != nil {
+			return err
+		}
+	}
+
 	err := stream.Send(&Ydb_Query.SessionState{
 		Status: Ydb.StatusIds_SUCCESS,
 	})

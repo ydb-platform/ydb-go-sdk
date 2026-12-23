@@ -152,7 +152,7 @@ func testExplicitSessionPool(
 		pool.WithCreateItemTimeout[*Session](cfg.SessionCreateTimeout()),
 		pool.WithCloseItemTimeout[*Session](cfg.SessionDeleteTimeout()),
 		pool.WithCreateItemFunc(func(ctx context.Context) (*Session, error) {
-			s, err := createSession(ctx, client, WithTrace(cfg.Trace()))
+			s, err := createSession(ctx, context.Background(), client, WithTrace(cfg.Trace()))
 			if err != nil {
 				return nil, xerrors.WithStackTrace(err)
 			}

@@ -1,3 +1,15 @@
+## v3.160.2
+
+### Bug fixes
+
+* Fixed silent retries of `ExecContext` by `database/sql` when the server might have already executed the query. Callers now receive the original error, such as `Unavailable`. Close a dedicated `*sql.Conn` after such an error to release its pool slot. To retry idempotent writes, use `retry.Do` with `retry.WithIdempotent(true)`
+
+## v3.160.1
+
+### Bug fixes
+
+* Fixed `database/sql` requests over Query Service hanging past their context deadline or cancellation when the server did not respond to `AttachSession`. If the request ends before the first attach response, the new connection is not added to the pool
+
 ## v3.160.0
 
 ### Features

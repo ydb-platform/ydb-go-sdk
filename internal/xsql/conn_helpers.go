@@ -50,6 +50,10 @@ func (c *Conn) normalizePath(tableName string) string {
 }
 
 func (c *Conn) tableDescription(ctx context.Context, tableName string) (d options.Description, _ error) {
+	if c.broken {
+		return d, xerrors.WithStackTrace(errBrokenConn)
+	}
+
 	d, err := retry.RetryWithResult(ctx,
 		func(ctx context.Context) (options.Description, error) {
 			d, err := internalTable.DescribeTable(
@@ -181,6 +185,10 @@ func (c *Conn) getTables(ctx context.Context, absPath string, recursive, exclude
 func (c *Conn) GetTables(ctx context.Context, folder string, recursive, excludeSysDirs bool) (
 	tables []string, _ error,
 ) {
+	if c.broken {
+		return nil, xerrors.WithStackTrace(errBrokenConn)
+	}
+
 	absPath := c.normalizePath(folder)
 
 	e, err := c.connector.parent.Scheme().DescribePath(ctx, absPath)
@@ -273,6 +281,10 @@ func (c *Conn) IsTableExists(ctx context.Context, tableName string) (tableExists
 	defer func() {
 		onDone(tableExists, finalErr)
 	}()
+
+	if c.broken {
+		return false, xerrors.WithStackTrace(errBrokenConn)
+	}
 
 	tableExists, err := helpers.IsEntryExists(ctx,
 		c.connector.parent.Scheme(), tableName,
