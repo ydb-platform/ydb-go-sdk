@@ -81,10 +81,9 @@ func TestPolicyIsImmutable(t *testing.T) {
 	require.Equal(t, "Priority{MaxConnections=9,Preferences=[RemoteDC,LocalDC]}", composed.String())
 }
 
-func TestPolicyMaxConnectionsNormalizesNonPositiveValues(t *testing.T) {
-	require.Zero(t, WithMaxConnections(Policy{}, 0).MaxConnections())
-	require.Zero(t, WithMaxConnections(Policy{}, -1).MaxConnections())
-	require.Equal(t, "SingleConn{MaxConnections=1}", WithMaxConnections(SingleConn(), 1).String())
+func TestPolicyMaxConnections(t *testing.T) {
+	require.Panics(t, func() { WithMaxConnections(SingleConn(), 1) })
+	require.Equal(t, "SingleConn{MaxConnections=2}", WithMaxConnections(SingleConn(), 2).String())
 }
 
 func TestApplyPreference(t *testing.T) {

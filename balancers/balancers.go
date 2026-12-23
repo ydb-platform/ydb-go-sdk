@@ -33,7 +33,9 @@ func SingleConn() policy.Policy {
 // [WithNodeID] can select an endpoint outside the active set. The driver
 // creates a gRPC channel on first use and retains it while discovery lists
 // the endpoint. The number of channels can therefore exceed the limit.
-// Zero disables the limit. Negative values are treated as zero.
+//
+// WithMaxConnections panics if maxConnections is less than 2.
+// For one connection use [SingleConn]. For no limit omit WithMaxConnections.
 func WithMaxConnections(p policy.Policy, maxConnections int) policy.Policy {
 	return policy.WithMaxConnections(p, maxConnections)
 }

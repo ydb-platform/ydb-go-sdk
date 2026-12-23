@@ -59,7 +59,10 @@ func SingleConn() Policy {
 
 // WithMaxConnections returns a policy with a soft limit on its active connection set.
 func WithMaxConnections(policy Policy, maxConnections int) Policy {
-	policy.maxConnections = max(maxConnections, 0)
+	if maxConnections < 2 {
+		panic("WithMaxConnections requires a limit of at least 2. Use balancers.SingleConn() for one connection")
+	}
+	policy.maxConnections = maxConnections
 
 	return policy
 }
