@@ -122,7 +122,7 @@ func TestTopicReaderReconnectorUsesHealthyTimeBeforeStreamCloses(t *testing.T) {
 
 				connect := readerConnectFuncMock(
 					readerConnectFuncAnswer{callback: func(context.Context) (batchedStreamReader, error) {
-						return newTopicStreamReader(nil, 1, stream, newTopicStreamReaderConfig())
+						return newTopicStreamReader(nil, 1, stream, newTopicStreamReaderConfig(), nil)
 					}},
 					readerConnectFuncAnswer{err: replacementErr},
 				)

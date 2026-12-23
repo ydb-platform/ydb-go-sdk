@@ -989,6 +989,42 @@ func TestTopicReaderReconnectorDiscardsInitCompletedAfterClose(t *testing.T) {
 	require.ErrorIs(t, reader.WaitInit(ctx), errReaderClosed)
 }
 
+func TestTopicReaderReconnectorCloseReturnsLateStreamCleanupError(t *testing.T) {
+	ctx := xtest.ContextWithCommonTimeout(t.Context(), t)
+	cleanupErr := errors.New("late stream cleanup failed")
+	initStarted := make(chan struct{})
+	finishInit := make(chan struct{})
+	stream := NewMockbatchedStreamReader(gomock.NewController(t))
+	stream.EXPECT().CloseWithError(gomock.Any(), errReaderClosed).
+		DoAndReturn(func(ctx context.Context, _ error) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+
+			return cleanupErr
+		})
+	connect := func(context.Context) (batchedStreamReader, error) {
+		close(initStarted)
+		select {
+		case <-finishInit:
+			return stream, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	reader := newReaderReconnector(ctx, 1, trace.TopicReaderInfo{}, connect, time.Minute,
+		topic.RetrySettings{StartTimeout: time.Minute}, &trace.Topic{})
+	xtest.Receive(t, initStarted, "reader init")
+
+	closed := make(chan error, 1)
+	go func() { closed <- reader.CloseWithError(ctx, errReaderClosed) }()
+	xtest.Receive(t, reader.background.Done(), "reader cancellation")
+	close(finishInit)
+
+	require.ErrorIs(t, xtest.Receive(t, closed, "reader cleanup result"), cleanupErr)
+	require.ErrorIs(t, reader.CloseWithError(ctx, errReaderClosed), cleanupErr)
+}
+
 func TestTopicReaderReconnectorClosesDuringReconnectStartTrace(t *testing.T) {
 	ctx := t.Context()
 	traceStarted := make(chan struct{})

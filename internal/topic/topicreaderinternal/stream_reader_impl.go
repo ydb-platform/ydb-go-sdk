@@ -55,13 +55,16 @@ type topicStreamReaderImpl struct {
 	committer *topicreadercommon.Committer
 
 	stream           topicreadercommon.RawTopicReaderStream
+	cancelTransport  context.CancelCauseFunc
+	closeDone        chan struct{}
+	closeErr         error
 	readConnectionID string
 	readerID         int64
 
 	m        xsync.RWMutex
 	err      error
-	started  bool
 	closedAt time.Time
+	started  bool
 
 	batchTxStorage *batchTxStorage
 }
@@ -126,6 +129,7 @@ func newTopicStreamReader(
 	readerID int64,
 	stream topicreadercommon.RawTopicReaderStream,
 	cfg topicStreamReaderConfig, //nolint:gocritic
+	cancelTransport context.CancelCauseFunc,
 ) (_ *topicStreamReaderImpl, err error) {
 	defer func() {
 		if err != nil {
@@ -134,6 +138,7 @@ func newTopicStreamReader(
 	}()
 
 	reader := newTopicStreamReaderStopped(client, readerID, stream, cfg)
+	reader.cancelTransport = cancelTransport
 	if err = reader.initSession(); err != nil {
 		return nil, err
 	}
@@ -165,6 +170,7 @@ func newTopicStreamReaderStopped(
 		freeBytes:             make(chan int, 1),
 		stream:                topicreadercommon.NewSyncedStream(stream, cfg.Trace, cfg.TopicReaderInfo),
 		cancel:                cancel,
+		closeDone:             make(chan struct{}),
 		batcher:               newBatcher(),
 		readConnectionID:      "preinitID-" + readerConnectionID.String(),
 		readerID:              readerID,
@@ -434,13 +440,13 @@ func (r *topicStreamReaderImpl) consumeRawMessageFromBuffer(ctx context.Context)
 		switch m := msg.(type) {
 		case *rawtopicreader.StartPartitionSessionRequest:
 			if err := r.onStartPartitionSessionRequestFromBuffer(m); err != nil {
-				_ = r.CloseWithError(ctx, err)
+				r.startClose(r.ctx, err)
 
 				return
 			}
 		case *rawtopicreader.StopPartitionSessionRequest:
 			if err := r.onStopPartitionSessionRequestFromBuffer(m); err != nil {
-				_ = r.CloseWithError(ctx, xerrors.WithStackTrace(
+				r.startClose(r.ctx, xerrors.WithStackTrace(
 					fmt.Errorf("ydb: unexpected error on stop partition handler: %w", err),
 				))
 
@@ -449,7 +455,7 @@ func (r *topicStreamReaderImpl) consumeRawMessageFromBuffer(ctx context.Context)
 		case *rawtopicreader.PartitionSessionStatusResponse:
 			r.onPartitionSessionStatusResponseFromBuffer(ctx, m)
 		default:
-			_ = r.CloseWithError(ctx, xerrors.WithStackTrace(
+			r.startClose(r.ctx, xerrors.WithStackTrace(
 				fmt.Errorf("ydb: unexpected server message from buffer: %v", reflect.TypeOf(msg))),
 			)
 		}
@@ -595,7 +601,12 @@ func (r *topicStreamReaderImpl) send(msg rawtopicreader.ClientMessage) error {
 		logCtx := r.cfg.BaseContext
 		gtrace.TopicOnReaderError(r.cfg.Trace, &logCtx, r.readConnectionID, err)
 
-		_ = r.CloseWithError(r.ctx, err)
+		r.m.RLock()
+		started := r.started
+		r.m.RUnlock()
+		if started {
+			r.startClose(r.ctx, err)
+		}
 	}
 
 	return err
@@ -673,10 +684,8 @@ func (r *topicStreamReaderImpl) getRestBufferBytes() int {
 }
 
 //nolint:funlen
-func (r *topicStreamReaderImpl) readMessagesLoop(ctx context.Context) {
-	ctx, cancel := xcontext.WithCancel(ctx)
-	defer cancel()
-
+func (r *topicStreamReaderImpl) readMessagesLoop(context.Context) {
+	stopping := r.ctx.Done()
 	for {
 		serverMessage, err := r.stream.Recv()
 		if err != nil {
@@ -688,36 +697,39 @@ func (r *topicStreamReaderImpl) readMessagesLoop(ctx context.Context) {
 				// and skip message is safe
 				continue
 			}
-			_ = r.CloseWithError(ctx, err)
+			r.startClose(r.ctx, err)
 
 			return
+		}
+
+		// During shutdown, drain the stream so buffered commits can reach the peer.
+		select {
+		case <-stopping:
+			if _, isCommitAck := serverMessage.(*rawtopicreader.CommitOffsetResponse); !isCommitAck {
+				continue
+			}
+		default:
 		}
 
 		switch m := serverMessage.(type) {
 		case *rawtopicreader.ReadResponse:
 			if err = r.onReadResponse(m); err != nil {
-				_ = r.CloseWithError(ctx, err)
+				r.startClose(r.ctx, err)
 			}
 		case *rawtopicreader.StartPartitionSessionRequest:
-			if err = r.onStartPartitionSessionRequest(m); err != nil {
-				_ = r.CloseWithError(ctx, err)
-
+			if err = r.onStartPartitionSessionRequest(m); err != nil && r.startClose(r.ctx, err) {
 				return
 			}
 		case *rawtopicreader.StopPartitionSessionRequest:
-			if err = r.onStopPartitionSessionRequest(m); err != nil {
-				_ = r.CloseWithError(ctx, err)
-
+			if err = r.onStopPartitionSessionRequest(m); err != nil && r.startClose(r.ctx, err) {
 				return
 			}
 		case *rawtopicreader.EndPartitionSession:
 			if err = r.onEndPartitionSession(m); err != nil {
-				_ = r.CloseWithError(ctx, err)
+				r.startClose(r.ctx, err)
 			}
 		case *rawtopicreader.CommitOffsetResponse:
-			if err = r.onCommitResponse(m); err != nil {
-				_ = r.CloseWithError(ctx, err)
-
+			if err = r.onCommitResponse(m); err != nil && r.startClose(r.ctx, err) {
 				return
 			}
 
@@ -750,7 +762,7 @@ func (r *topicStreamReaderImpl) dataRequestLoop(ctx context.Context) {
 	for {
 		select {
 		case <-doneChan:
-			_ = r.CloseWithError(ctx, r.ctx.Err())
+			r.startClose(r.ctx, r.ctx.Err())
 
 			return
 
@@ -845,48 +857,60 @@ func (r *topicStreamReaderImpl) healthyUntil(now time.Time) time.Time {
 	return now
 }
 
-func (r *topicStreamReaderImpl) CloseWithError(ctx context.Context, reason error) (closeErr error) {
+func (r *topicStreamReaderImpl) CloseWithError(ctx context.Context, reason error) error {
+	r.startClose(ctx, reason)
+	select {
+	case <-r.closeDone:
+		return r.closeErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Workers start cleanup without waiting for their own exit.
+func (r *topicStreamReaderImpl) startClose(ctx context.Context, reason error) bool {
+	r.m.Lock()
+	defer r.m.Unlock()
+	if !r.closedAt.IsZero() {
+		return false
+	}
+	r.closedAt = time.Now()
+	r.err = reason
+	r.cancel()
+	go r.finishClose(ctx, reason)
+
+	return true
+}
+
+func (r *topicStreamReaderImpl) finishClose(ctx context.Context, reason error) {
+	defer close(r.closeDone)
 	logCtx := r.cfg.BaseContext
 	onDone := gtrace.TopicOnReaderClose(r.cfg.Trace, &logCtx, r.readConnectionID, reason)
-	defer func() {
-		onDone(closeErr)
-	}()
+	defer func() { onDone(r.closeErr) }()
+	cleanupCtx := context.WithoutCancel(ctx)
+	r.closeErr = r.committer.Close(cleanupCtx, reason)
+	if err := r.batcher.Close(reason); r.closeErr == nil {
+		r.closeErr = err
+	}
 
-	isFirstClose := false
-	r.m.WithLock(func() {
-		if !r.closedAt.IsZero() {
-			return
+	if r.cancelTransport != nil {
+		defer r.cancelTransport(reason)
+	}
+	if err := r.stream.CloseSend(); err != nil {
+		if r.cancelTransport != nil {
+			r.cancelTransport(err)
 		}
-		isFirstClose = true
-		r.closedAt = time.Now()
-
-		r.err = reason
-		r.cancel()
-	})
-	if !isFirstClose {
-		return nil
+		if r.closeErr == nil {
+			r.closeErr = err
+		}
+	} else if r.cancelTransport != nil && !errors.Is(reason, errReaderClosed) {
+		// A failed stream must release Recv before the reconnect loop can replace it.
+		r.cancelTransport(reason)
 	}
-
-	closeErr = r.committer.Close(ctx, reason)
-
-	batcherErr := r.batcher.Close(reason)
-	if closeErr == nil {
-		closeErr = batcherErr
+	// A normal Close lets the peer receive the buffered commits after half-close.
+	if err := r.backgroundWorkers.Close(cleanupCtx, reason); r.closeErr == nil {
+		r.closeErr = err
 	}
-
-	// close stream strong after committer close - for flush commits buffer
-	streamCloseErr := r.stream.CloseSend()
-	if closeErr == nil {
-		closeErr = streamCloseErr
-	}
-
-	// close background workers after r.stream.CloseSend
-	bgCloseErr := r.backgroundWorkers.Close(ctx, reason)
-	if closeErr == nil {
-		closeErr = bgCloseErr
-	}
-
-	return closeErr
 }
 
 func (r *topicStreamReaderImpl) onCommitResponse(msg *rawtopicreader.CommitOffsetResponse) error {
