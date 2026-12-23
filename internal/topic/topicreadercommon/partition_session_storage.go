@@ -187,8 +187,6 @@ func (a *activeSessions) reportStart(tracer *trace.Topic, session *PartitionSess
 	defer a.finishReport()
 	a.report(tracer, session.Topic, 1)
 	if !a.countStart(session) {
-		// Detaching the index can precede canceling the stream's session contexts.
-		session.Close()
 		a.report(tracer, session.Topic, -1)
 	}
 }

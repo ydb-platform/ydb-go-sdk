@@ -144,7 +144,7 @@ func TestPartitionSessionEndDuringStartPublication(t *testing.T) {
 			end:  func(_ *PartitionSessionStorage, session *PartitionSession) { session.Close() },
 		},
 		{
-			name:          "stream close",
+			name:          "detach metric tracking",
 			end:           func(storage *PartitionSessionStorage, _ *PartitionSession) { releaseActiveIndex(storage) },
 			stopsTracking: true,
 		},
@@ -154,7 +154,6 @@ func TestPartitionSessionEndDuringStartPublication(t *testing.T) {
 			resumeStart := sync.OnceFunc(func() { close(resume) })
 			defer resumeStart()
 			updates := make(chan int, 3)
-			sessionEndContext := make(chan error, 1)
 			session := NewPartitionSession(t.Context(), "topic", 0, 1, "", 0, 0, 0)
 			var storage PartitionSessionStorage
 			storage.TrackActive(&trace.Topic{
@@ -162,8 +161,6 @@ func TestPartitionSessionEndDuringStartPublication(t *testing.T) {
 					if info.Delta > 0 {
 						close(started)
 						<-resume
-					} else {
-						sessionEndContext <- session.Context().Err()
 					}
 					updates <- info.Delta
 				},
@@ -196,8 +193,8 @@ func TestPartitionSessionEndDuringStartPublication(t *testing.T) {
 			require.NoError(t, xtest.Receive(t, added, "session added"))
 			require.Len(t, updates, 2)
 			require.Equal(t, []int{1, -1}, []int{<-updates, <-updates})
-			require.ErrorIs(t, xtest.Receive(t, sessionEndContext, "session context at end reporting"), context.Canceled)
 			if tc.stopsTracking {
+				require.NoError(t, session.Context().Err(), "session cancellation belongs to the stream")
 				require.NoError(t, storage.WaitForSessionUpdates(waitCtx))
 			}
 		})
