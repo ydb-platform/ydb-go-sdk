@@ -24,6 +24,7 @@ type PartitionSession struct {
 	lastReceivedOffsetEndVal atomic.Int64
 	committedOffsetVal       atomic.Int64
 	noMoreMessages           atomic.Bool
+	activeCounted            bool // guarded by activeSessions.m
 	active                   atomic.Pointer[activeSessions]
 }
 

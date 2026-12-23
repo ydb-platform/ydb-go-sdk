@@ -50,7 +50,7 @@ func (c *PartitionSessionStorage) ReleaseActiveIndex() {
 func (c *PartitionSessionStorage) Add(session *PartitionSession) error {
 	active, err := c.add(session)
 	if active {
-		gtrace.TopicOnReaderPartitionSessionsChanged(c.active.tracer, c.active.reader, session.Topic, 1)
+		c.active.reportStart(session)
 	}
 
 	return err
@@ -67,7 +67,7 @@ func (c *PartitionSessionStorage) add(session *PartitionSession) (active bool, _
 	}
 	c.sessions[session.StreamPartitionSessionID] = &sessionInfo{Session: session}
 
-	return c.active != nil && c.active.add(session), nil
+	return c.active != nil && c.active.track(session), nil
 }
 
 func (c *PartitionSessionStorage) Get(id rawtopicreader.PartitionSessionID) (*PartitionSession, error) {
@@ -149,7 +149,7 @@ type activeSessions struct {
 	released bool
 }
 
-func (a *activeSessions) add(session *PartitionSession) bool {
+func (a *activeSessions) track(session *PartitionSession) bool {
 	a.m.Lock()
 	defer a.m.Unlock()
 
@@ -157,9 +157,25 @@ func (a *activeSessions) add(session *PartitionSession) bool {
 		return false
 	}
 	session.active.Store(a)
-	a.counts[session.Topic]++
 
 	return true
+}
+
+func (a *activeSessions) reportStart(session *PartitionSession) {
+	a.report(session.Topic, 1)
+
+	a.m.Lock()
+	if !a.released && session.active.Load() == a {
+		session.activeCounted = true
+		a.counts[session.Topic]++
+		a.m.Unlock()
+
+		return
+	}
+	a.m.Unlock()
+
+	// If shutdown won during publication, it left this start for us to balance.
+	a.report(session.Topic, -1)
 }
 
 func (a *activeSessions) drop(session *PartitionSession) {
@@ -167,8 +183,8 @@ func (a *activeSessions) drop(session *PartitionSession) {
 		return
 	}
 	a.m.Lock()
-	released := a.released
-	if !released {
+	counted := !a.released && session.activeCounted
+	if counted {
 		a.counts[session.Topic]--
 		if a.counts[session.Topic] == 0 {
 			delete(a.counts, session.Topic)
@@ -176,8 +192,8 @@ func (a *activeSessions) drop(session *PartitionSession) {
 	}
 	a.m.Unlock()
 
-	if !released {
-		gtrace.TopicOnReaderPartitionSessionsChanged(a.tracer, a.reader, session.Topic, -1)
+	if counted {
+		a.report(session.Topic, -1)
 	}
 }
 
@@ -188,8 +204,12 @@ func (a *activeSessions) release() {
 	a.m.Unlock()
 
 	for topic, count := range counts {
-		gtrace.TopicOnReaderPartitionSessionsChanged(a.tracer, a.reader, topic, -count)
+		a.report(topic, -count)
 	}
+}
+
+func (a *activeSessions) report(topic string, delta int) {
+	gtrace.TopicOnReaderPartitionSessionsChanged(a.tracer, a.reader, topic, delta)
 }
 
 type sessionInfo struct {
