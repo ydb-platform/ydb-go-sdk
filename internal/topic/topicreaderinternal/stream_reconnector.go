@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
-	"sync"
 	"time"
 
 	"github.com/jonboulle/clockwork"
@@ -38,6 +37,7 @@ type readerReconnector struct {
 	logContext                 context.Context //nolint:containedctx
 	retrySettings              topic.RetrySettings
 	streamVal                  batchedStreamReader
+	streamConnectedAt          time.Time
 	streamContextCancel        context.CancelCauseFunc
 	streamErr                  error
 	initErr                    error
@@ -48,9 +48,10 @@ type readerReconnector struct {
 	readerID                   int64
 	streamConnectionInProgress empty.Chan // opened if connection in progress, closed if connection established
 	initDoneCh                 empty.Chan
+	closeDone                  empty.Chan
 	m                          xsync.RWMutex
-	closeOnce                  sync.Once
 	initDone                   bool
+	reconnectQueueClosed       bool
 }
 
 func newReaderReconnector(
@@ -172,31 +173,26 @@ func (r *readerReconnector) readWithReconnections(
 
 	for {
 		if attempt > 0 {
-			if err := func() error {
-				t := r.clock.NewTimer(backoff.Fast.Delay(attempt))
-				defer t.Stop()
-
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-t.Chan():
-					return nil
-				}
-			}(); err != nil {
+			if err := r.waitBackoff(ctx, backoff.Fast.Delay(attempt)); err != nil {
 				return nil, err
 			}
 		}
 
 		attempt++
 		stream, err := r.stream(ctx)
-		switch {
-		case r.isRetriableError(err):
-			// Only the reconnect loop schedules retries for connection attempts.
-			continue
-		case err != nil:
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			if closeReason := r.background.CloseReason(); closeReason != nil {
+				return nil, closeReason
+			}
+			if r.isRetriableError(err) {
+				// Only the reconnect loop schedules retries for connection attempts.
+				continue
+			}
+
 			return nil, err
-		default:
-			// pass
 		}
 
 		res, err := read(ctx, stream)
@@ -227,39 +223,56 @@ func (r *readerReconnector) Commit(
 }
 
 func (r *readerReconnector) CloseWithError(ctx context.Context, reason error) error {
-	var closeErr error
-	r.closeOnce.Do(func() {
-		closeErr = r.background.Close(ctx, reason)
-
-		// Get references under lock
-		var streamVal batchedStreamReader
-		var streamCancel context.CancelCauseFunc
-
-		r.m.WithLock(func() {
-			streamVal = r.streamVal
-			streamCancel = r.streamContextCancel
-		})
-
-		// Make I/O calls outside the lock
-		if streamVal != nil {
-			streamCloseErr := streamVal.CloseWithError(ctx, xerrors.WithStackTrace(errReaderClosed))
-			if streamCancel != nil {
-				streamCancel(errReaderClosed)
-			}
-			if closeErr == nil {
-				closeErr = streamCloseErr
-			}
+	closed, err := r.tryClose(ctx, reason)
+	if closed {
+		return err
+	}
+	select {
+	case <-r.closeDone:
+		return nil
+	case <-ctx.Done():
+		select {
+		case <-r.closeDone:
+			return nil
+		default:
+			return ctx.Err()
 		}
+	}
+}
 
-		r.m.WithLock(func() {
-			if !r.initDone {
-				r.initErr = reason
-				close(r.initDoneCh)
-			}
-		})
+// tryClose leaves cleanup to the caller that stopped the worker. A worker
+// calling it during shutdown must be able to return while that caller waits.
+func (r *readerReconnector) tryClose(ctx context.Context, reason error) (bool, error) {
+	closeErr := r.background.Close(ctx, reason)
+	if errors.Is(closeErr, background.ErrAlreadyClosed) {
+		return false, nil
+	}
+	defer close(r.closeDone)
+
+	var streamVal batchedStreamReader
+	var streamCancel context.CancelCauseFunc
+	r.m.WithRLock(func() {
+		streamVal = r.streamVal
+		streamCancel = r.streamContextCancel
+	})
+	if streamVal != nil {
+		streamCloseErr := streamVal.CloseWithError(ctx, xerrors.WithStackTrace(errReaderClosed))
+		if streamCancel != nil {
+			streamCancel(errReaderClosed)
+		}
+		if closeErr == nil {
+			closeErr = streamCloseErr
+		}
+	}
+
+	r.m.WithLock(func() {
+		if !r.initDone {
+			r.initErr = reason
+			close(r.initDoneCh)
+		}
 	})
 
-	return closeErr
+	return true, closeErr
 }
 
 func (r *readerReconnector) start() {
@@ -276,77 +289,119 @@ func (r *readerReconnector) initChannelsAndClock() {
 	r.reconnectFromBadStream = make(chan reconnectRequest, 1)
 	r.streamConnectionInProgress = make(empty.Chan)
 	r.initDoneCh = make(empty.Chan)
+	r.closeDone = make(empty.Chan)
 	close(r.streamConnectionInProgress) // no progress at start
 }
 
 func (r *readerReconnector) reconnectionLoop(ctx context.Context) {
-	defer r.handlePanic()
+	var pending reconnectRequest
+	defer r.handlePanic(ctx)
+	defer func() { r.finishReconnectRequests(ctx, pending) }()
 
 	var retriesStarted time.Time
-	lastTime := time.Time{}
 	attempt := 0
 	for {
-		var request reconnectRequest
 		select {
 		case <-ctx.Done():
 			return
 
-		case request = <-r.reconnectFromBadStream:
+		case pending = <-r.reconnectFromBadStream:
 		}
 
-		if request.oldReader != r.currentStream() {
-			r.startReconnectTrace(request.reason)(errReconnectRequestOutdated)
+		stream, connectedAt := r.currentStream()
+		if pending.oldReader != stream {
+			reason := pending.reason
+			pending = reconnectRequest{}
+			r.startReconnectTrace(reason)(errReconnectRequestOutdated)
 
 			continue
 		}
+		if ctx.Err() != nil {
+			return
+		}
 		now := r.clock.Now()
-		if lastTime.IsZero() || topic.CheckResetReconnectionCounters(lastTime, now, r.connectTimeout) {
+		healthyUntil := now
+		if active, ok := stream.(*topicStreamReaderImpl); ok {
+			healthyUntil = active.healthyUntil(now)
+		}
+		if retriesStarted.IsZero() || (!connectedAt.IsZero() &&
+			topic.CheckResetReconnectionCounters(connectedAt, healthyUntil, r.connectTimeout)) {
 			attempt = 0
 			retriesStarted = now
 		} else {
 			attempt++
 		}
-		lastTime = now
-		if request.reason != nil {
+		if pending.reason != nil {
 			retryBackoff, stopRetryReason := r.checkErrRetryMode(
-				request.reason,
+				pending.reason,
 				r.clock.Since(retriesStarted),
 			)
-			if stopRetryReason == nil {
-				if err := func() error {
-					t := r.clock.NewTimer(retryBackoff.Delay(attempt))
-					defer t.Stop()
+			if stopRetryReason != nil {
+				_, _ = r.tryClose(ctx, stopRetryReason)
 
-					select {
-					case <-ctx.Done():
-						return ctx.Err()
-					case <-t.Chan():
-						return nil
-					}
-				}(); err != nil {
-					return
-				}
-			} else {
-				_ = r.CloseWithError(ctx, stopRetryReason)
-				r.startReconnectTrace(request.reason)(stopRetryReason)
-
+				return
+			}
+			if err := r.waitBackoff(ctx, retryBackoff.Delay(attempt)); err != nil {
 				return
 			}
 		}
 
+		request := pending
+		pending = reconnectRequest{}
 		_ = r.reconnect(ctx, request)
 	}
 }
 
-func (r *readerReconnector) currentStream() batchedStreamReader {
+func (r *readerReconnector) waitBackoff(ctx context.Context, delay time.Duration) error {
+	timer := r.clock.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.Chan():
+		return nil
+	}
+}
+
+func (r *readerReconnector) finishReconnectRequests(ctx context.Context, pending reconnectRequest) {
+	var queued reconnectRequest
+	var active batchedStreamReader
+	r.m.WithLock(func() {
+		r.reconnectQueueClosed = true
+		if r.streamErr == nil {
+			active = r.streamVal
+		}
+		select {
+		case queued = <-r.reconnectFromBadStream:
+		default:
+		}
+	})
+	for _, request := range [...]reconnectRequest{pending, queued} {
+		if request.oldReader == nil {
+			continue
+		}
+		if request.oldReader != active {
+			r.startReconnectTrace(request.reason)(errReconnectRequestOutdated)
+
+			continue
+		}
+		err := ctx.Err()
+		if err == nil {
+			err = context.Canceled
+		}
+		r.startReconnectTrace(request.reason)(err)
+	}
+}
+
+func (r *readerReconnector) currentStream() (batchedStreamReader, time.Time) {
 	r.m.RLock()
 	defer r.m.RUnlock()
 	if r.streamErr != nil {
 		// The previous stream is retained for cleanup while a replacement is pending.
-		return nil
+		return nil, time.Time{}
 	}
 
-	return r.streamVal
+	return r.streamVal, r.streamConnectedAt
 }
 
 func (r *readerReconnector) startReconnectTrace(reason error) func(error) {
@@ -356,15 +411,30 @@ func (r *readerReconnector) startReconnectTrace(reason error) func(error) {
 }
 
 func (r *readerReconnector) reconnect(ctx context.Context, request reconnectRequest) (err error) {
-	onDone := r.startReconnectTrace(request.reason)
-	defer func() { onDone(err) }()
-
 	if err = ctx.Err(); err != nil {
+		r.traceCanceledReconnect(request, err)
+
 		return err
 	}
 
 	if r.background.CloseReason() != nil {
+		r.traceCanceledReconnect(request, context.Canceled)
+
 		return nil
+	}
+
+	var retiredRequest reconnectRequest
+	var retired bool
+	defer func() {
+		if retired {
+			r.startReconnectTrace(retiredRequest.reason)(errReconnectRequestOutdated)
+		}
+	}()
+	onDone := r.startReconnectTrace(request.reason)
+	defer func() { onDone(err) }()
+	// Close may cancel the worker while the start hook runs.
+	if err = ctx.Err(); err != nil {
+		return err
 	}
 
 	connectionInProgress := make(empty.Chan)
@@ -379,44 +449,72 @@ func (r *readerReconnector) reconnect(ctx context.Context, request reconnectRequ
 	}
 
 	newStream, newStreamClose, err := r.connectWithTimeout()
+	if err != nil {
+		r.onConnectError(ctx, err)
 
-	switch {
-	case err == nil:
-		// pass
-	case r.isRetriableError(err):
-		sendReason := err
-		r.background.Start("ydb topic reader send reconnect message", func(ctx context.Context) {
-			select {
-			case r.reconnectFromBadStream <- newReconnectRequest(nil, sendReason):
-				{
-					logCtx := r.logContext
-					gtrace.TopicOnReaderReconnectRequest(r.tracer, &logCtx, err, true)
-				}
-			case <-ctx.Done():
-				{
-					logCtx := r.logContext
-					gtrace.TopicOnReaderReconnectRequest(r.tracer, &logCtx, err, false)
-				}
-			}
-		})
-	default:
-		// unretriable error
-		_ = r.CloseWithError(ctx, err)
+		return err
+	}
+	retiredRequest, retired, err = r.publishStream(newStream, newStreamClose)
+	if err != nil {
+		newStreamClose(err)
+		if newStream != nil {
+			_ = newStream.CloseWithError(ctx, err)
+		}
 	}
 
+	return err
+}
+
+func (r *readerReconnector) traceCanceledReconnect(request reconnectRequest, err error) {
+	if request.oldReader != nil {
+		r.startReconnectTrace(request.reason)(err)
+	}
+}
+
+func (r *readerReconnector) onConnectError(ctx context.Context, err error) {
+	if r.isRetriableError(err) {
+		r.background.Start("ydb topic reader send reconnect message", func(ctx context.Context) {
+			sent := false
+			select {
+			case r.reconnectFromBadStream <- newReconnectRequest(nil, err):
+				sent = true
+			case <-ctx.Done():
+			}
+			logCtx := r.logContext
+			gtrace.TopicOnReaderReconnectRequest(r.tracer, &logCtx, err, sent)
+		})
+	} else {
+		_, _ = r.tryClose(ctx, err)
+	}
 	r.m.WithLock(func() {
 		r.streamErr = err
-		if err == nil {
-			r.streamVal = newStream
-			r.streamContextCancel = newStreamClose
-			if !r.initDone {
-				r.initDone = true
-				close(r.initDoneCh)
-			}
-		}
 	})
+}
 
-	return err
+func (r *readerReconnector) publishStream(stream batchedStreamReader, cancel context.CancelCauseFunc) (
+	retiredRequest reconnectRequest, retired bool, err error,
+) {
+	r.m.Lock()
+	defer r.m.Unlock()
+	if closeReason := r.background.CloseReason(); closeReason != nil {
+		return reconnectRequest{}, false, closeReason
+	}
+	// Reserve the queue for the new stream before publishing it.
+	select {
+	case retiredRequest = <-r.reconnectFromBadStream:
+		retired = true
+	default:
+	}
+	r.streamErr = nil
+	r.streamVal = stream
+	r.streamConnectedAt = r.clock.Now()
+	r.streamContextCancel = cancel
+	if !r.initDone {
+		r.initDone = true
+		close(r.initDoneCh)
+	}
+
+	return retiredRequest, retired, nil
 }
 
 func (r *readerReconnector) isRetriableError(err error) bool {
@@ -457,6 +555,13 @@ func (r *readerReconnector) connectWithTimeout() (_ batchedStreamReader, _ conte
 
 	var res connectResult
 	select {
+	case <-bgContext.Done():
+		reason := r.background.CloseReason()
+		if reason == nil {
+			reason = context.Cause(bgContext)
+		}
+		cancel(reason)
+		res = <-result
 	case <-connectionTimoutTimer.Chan():
 		// cancel connection context only if timeout exceed while connection
 		// because if cancel context after connect - it will break
@@ -495,19 +600,23 @@ func (r *readerReconnector) fireReconnectOnRetryableError(stream batchedStreamRe
 		return
 	}
 
+	sent := r.sendStreamReconnectRequest(newReconnectRequest(stream, err))
+	logCtx := r.logContext
+	gtrace.TopicOnReaderReconnectRequest(r.tracer, &logCtx, err, sent)
+}
+
+func (r *readerReconnector) sendStreamReconnectRequest(request reconnectRequest) bool {
+	r.m.RLock()
+	defer r.m.RUnlock()
+	if r.reconnectQueueClosed || r.streamErr != nil || request.oldReader != r.streamVal ||
+		r.background.CloseReason() != nil {
+		return false
+	}
 	select {
-	case r.reconnectFromBadStream <- newReconnectRequest(stream, err):
-		{
-			// send signal
-			logCtx := r.logContext
-			gtrace.TopicOnReaderReconnectRequest(r.tracer, &logCtx, err, true)
-		}
+	case r.reconnectFromBadStream <- request:
+		return true
 	default:
-		{
-			// previous reconnect signal in process, no need sent signal more
-			logCtx := r.logContext
-			gtrace.TopicOnReaderReconnectRequest(r.tracer, &logCtx, err, false)
-		}
+		return false
 	}
 }
 
@@ -542,9 +651,9 @@ func (r *readerReconnector) stream(ctx context.Context) (batchedStreamReader, er
 	}
 }
 
-func (r *readerReconnector) handlePanic() {
+func (r *readerReconnector) handlePanic(ctx context.Context) {
 	if p := recover(); p != nil {
-		_ = r.CloseWithError(context.Background(), xerrors.WithStackTrace(fmt.Errorf("handled panic: %v", p)))
+		_, _ = r.tryClose(ctx, xerrors.WithStackTrace(fmt.Errorf("handled panic: %v", p)))
 	}
 }
 
