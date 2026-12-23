@@ -42,7 +42,7 @@ type readerReconnector struct {
 	streamConnectedAt          time.Time
 	streamContextCancel        context.CancelCauseFunc
 	streamErr                  error
-	closeErr                   error // Written by the reconnect loop and then by its shutdown waiter.
+	closeErr                   error
 	tracer                     *trace.Topic
 	readerConnect              readerConnectFunc
 	reconnectFromBadStream     chan reconnectRequest
@@ -228,18 +228,13 @@ func (r *readerReconnector) Commit(
 }
 
 func (r *readerReconnector) CloseWithError(ctx context.Context, reason error) error {
-	r.startClose(ctx, reason)
-	select {
-	case <-r.closeDone:
-		return r.closeErr
-	case <-ctx.Done():
-		select {
-		case <-r.closeDone:
-			return r.closeErr
-		default:
-			return ctx.Err()
-		}
+	started := r.startClose(ctx, reason)
+	<-r.closeDone
+	if !started {
+		return nil
 	}
+
+	return r.closeErr
 }
 
 // startClose also runs inside the reconnect worker, which can wait for
@@ -257,10 +252,7 @@ func (r *readerReconnector) startClose(ctx context.Context, reason error) bool {
 
 func (r *readerReconnector) closeReader(ctx context.Context, reason error) {
 	defer close(r.closeDone)
-	// A caller can stop waiting before the reconnect worker disposes of a late stream.
-	if err := r.background.Close(context.WithoutCancel(ctx), reason); r.closeErr == nil {
-		r.closeErr = err
-	}
+	r.closeErr = r.background.Close(ctx, reason)
 
 	var streamVal batchedStreamReader
 	var streamCancel context.CancelCauseFunc
@@ -269,7 +261,7 @@ func (r *readerReconnector) closeReader(ctx context.Context, reason error) {
 		streamCancel = r.streamContextCancel
 	})
 	if streamVal != nil {
-		streamCloseErr := streamVal.CloseWithError(context.WithoutCancel(ctx), xerrors.WithStackTrace(errReaderClosed))
+		streamCloseErr := streamVal.CloseWithError(ctx, xerrors.WithStackTrace(errReaderClosed))
 		if streamCancel != nil {
 			streamCancel(errReaderClosed)
 		}
@@ -494,7 +486,7 @@ func (r *readerReconnector) reconnect(ctx context.Context, request reconnectRequ
 	if err != nil {
 		newStreamClose(err)
 		if newStream != nil {
-			r.closeErr = newStream.CloseWithError(context.WithoutCancel(ctx), err)
+			_ = newStream.CloseWithError(context.WithoutCancel(ctx), err)
 		}
 	}
 

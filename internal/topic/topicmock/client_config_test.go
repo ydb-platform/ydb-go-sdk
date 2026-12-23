@@ -126,6 +126,7 @@ func (s *topicServerWithTransientDescribeFailure) DescribeTopic(
 type topicServerWithReadSession struct {
 	Ydb_Topic_V1.UnimplementedTopicServiceServer
 
+	onInit   func(Ydb_Topic_V1.TopicService_StreamReadServer, int32) error
 	failures []error
 	attempts atomic.Int32
 }
@@ -138,15 +139,14 @@ func (s *topicServerWithReadSession) StreamRead(stream Ydb_Topic_V1.TopicService
 	if _, err := stream.Recv(); err != nil {
 		return err
 	}
-	if attempt := s.attempts.Add(1); int(attempt) <= len(s.failures) {
+	attempt := s.attempts.Add(1)
+	if int(attempt) <= len(s.failures) {
 		return s.failures[attempt-1]
 	}
-	if err := stream.Send(&Ydb_Topic.StreamReadMessage_FromServer{
-		Status: Ydb.StatusIds_SUCCESS,
-		ServerMessage: &Ydb_Topic.StreamReadMessage_FromServer_InitResponse{
-			InitResponse: &Ydb_Topic.StreamReadMessage_InitResponse{SessionId: "test-session"},
-		},
-	}); err != nil {
+	if s.onInit != nil {
+		return s.onInit(stream, attempt)
+	}
+	if err := sendReaderInit(stream); err != nil {
 		return err
 	}
 	for {
@@ -158,4 +158,13 @@ func (s *topicServerWithReadSession) StreamRead(stream Ydb_Topic_V1.TopicService
 			return err
 		}
 	}
+}
+
+func sendReaderInit(stream Ydb_Topic_V1.TopicService_StreamReadServer) error {
+	return stream.Send(&Ydb_Topic.StreamReadMessage_FromServer{
+		Status: Ydb.StatusIds_SUCCESS,
+		ServerMessage: &Ydb_Topic.StreamReadMessage_FromServer_InitResponse{
+			InitResponse: &Ydb_Topic.StreamReadMessage_InitResponse{SessionId: "test-session"},
+		},
+	})
 }
