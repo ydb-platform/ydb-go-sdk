@@ -280,6 +280,21 @@ func TestConflictingDoTxSettings(t *testing.T) {
 	}
 }
 
+func TestClientDoTxWithRepeatedEquivalentTxSettings(t *testing.T) {
+	c := testClient(t, nil)
+	defer func() { _ = c.Close(t.Context()) }()
+
+	sentinel := errors.New("sentinel")
+	err := c.DoTx(t.Context(), func(context.Context, query.TxActor) error {
+		return sentinel
+	},
+		query.WithLazyTx(true),
+		query.WithTxSettings(query.TxSettings(query.WithSerializableReadWrite())),
+		query.WithTxSettings(query.TxSettings(query.WithSerializableReadWrite())),
+	)
+	require.ErrorIs(t, err, sentinel)
+}
+
 func TestTransactionExecuteWithWrappedTxControl(t *testing.T) {
 	type wrapped struct{ query.ExecuteOption }
 	type noTx struct {
@@ -418,6 +433,7 @@ func TestRepeatedTxControlValidatesEffectiveMode(t *testing.T) {
 
 	for _, rw := range []query.TransactionOption{
 		query.WithSerializableReadWrite(), query.WithStrictSerializableReadWrite(), query.WithSnapshotReadWrite(),
+		testReadCommittedReadWrite{},
 	} {
 		a, b := begin(rw), begin(wrapped{rw})
 		for _, opts := range [][]query.ExecuteOption{{a, b}, {b, a}} {
@@ -522,6 +538,16 @@ func (opt *testTxMode) ApplyQueryTxSettingsOption(settings *Ydb_Query.Transactio
 	opt.TransactionOption.ApplyQueryTxSettingsOption(settings)
 	if opt.after != nil {
 		opt.after()
+	}
+}
+
+type testReadCommittedReadWrite struct {
+	query.TransactionOption
+}
+
+func (testReadCommittedReadWrite) ApplyQueryTxSettingsOption(settings *Ydb_Query.TransactionSettings) {
+	settings.TxMode = &Ydb_Query.TransactionSettings_ReadCommittedReadWrite{
+		ReadCommittedReadWrite: &Ydb_Query.ReadCommittedRWModeSettings{},
 	}
 }
 
