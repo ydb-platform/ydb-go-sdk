@@ -796,6 +796,7 @@ func TestTopicSessionErrorLabels(t *testing.T) {
 
 func TestTopicPartitionSessionGaugeSharesReaderNameWithCounters(t *testing.T) {
 	const readerName = "orders-reader"
+	const gaugeName = "ydb.topic.reader.partition_session.count"
 	for _, listener := range []bool{false, true} {
 		t.Run(map[bool]string{false: "pull", true: "listener"}[listener], func(t *testing.T) {
 			ctx := t.Context()
@@ -816,24 +817,25 @@ func TestTopicPartitionSessionGaugeSharesReaderNameWithCounters(t *testing.T) {
 				"endpoint": db.Endpoint(), "database": db.Name(), "topic": "/local/orders",
 				"consumer": "workers", "reader_name": readerName,
 			}
-			value := func(name string) float64 { return registry.value("ydb.topic.reader."+name, labels) }
+			gaugeKey := registry.key(gaugeName, labels)
+			received := func() float64 { return registry.value("ydb.topic.reader.received.messages", labels) }
 
-			read, closeReader := startTopicSessionReader(t, db, listener, readerName)
+			read, closeReader := startTopicSessionReader(t, db, listener, readerName,
+				topicoptions.ReadSelectors{{Path: "orders"}, {Path: "idle"}},
+			)
 			read()
 			xtest.Receive(t, counted, "first message counted")
-			require.Equal(t, float64(1), value("partition_session.count"))
-			require.Equal(t, float64(1), value("received.messages"))
+			require.Equal(t, map[string]float64{gaugeKey: 1}, registry.series(gaugeName))
+			require.Equal(t, float64(1), received())
 
 			close(server.breakFirst)
 			read()
 			xtest.Receive(t, counted, "second message counted")
-			require.Equal(t, float64(1), value("partition_session.count"), "the lost stream ends its session")
-			require.Equal(t, float64(2), value("received.messages"))
+			require.Equal(t, map[string]float64{gaugeKey: 1}, registry.series(gaugeName), "the lost stream ends its session")
+			require.Equal(t, float64(2), received())
 
 			require.NoError(t, closeReader(ctx))
-			require.Equal(t, map[string]float64{
-				registry.key("ydb.topic.reader.partition_session.count", labels): 0,
-			}, registry.series("ydb.topic.reader.partition_session.count"))
+			require.Equal(t, map[string]float64{gaugeKey: 0}, registry.series(gaugeName))
 		})
 	}
 }
@@ -859,7 +861,7 @@ func TestTopicPartitionSessionGaugeDuringConcurrentClose(t *testing.T) {
 			)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = db.Close(context.Background()) })
-			_, closeReader := startTopicSessionReader(t, db, listener, "orders-reader")
+			_, closeReader := startTopicSessionReader(t, db, listener, "orders-reader", topicoptions.ReadTopic("orders"))
 			xtest.WaitChannelClosed(t, started)
 
 			closed := make(chan error, 1)
@@ -1248,21 +1250,21 @@ func sendTopicTestInit(stream Ydb_Topic_V1.TopicService_StreamReadServer) error 
 }
 
 func startTopicSessionReader(
-	t *testing.T, db *ydb.Driver, listener bool, name string,
+	t *testing.T, db *ydb.Driver, listener bool, name string, selectors topicoptions.ReadSelectors,
 ) (read func(), closeReader func(context.Context) error) {
 	t.Helper()
 	ctx := t.Context()
 	if listener {
 		messages := make(chan struct{}, 2)
 		l, err := db.Topic().StartListener("workers", topicSessionHandler{messages: messages},
-			topicoptions.ReadTopic("orders"), topicoptions.WithListenerReaderName(name),
+			selectors, topicoptions.WithListenerReaderName(name),
 		)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = l.Close(context.Background()) })
 
 		return func() { xtest.Receive(t, messages, "listener message") }, l.Close
 	}
-	reader, err := db.Topic().StartReader("workers", topicoptions.ReadTopic("orders"), topicoptions.WithReaderName(name))
+	reader, err := db.Topic().StartReader("workers", selectors, topicoptions.WithReaderName(name))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = reader.Close(context.Background()) })
 

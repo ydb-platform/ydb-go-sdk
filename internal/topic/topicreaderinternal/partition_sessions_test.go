@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -152,11 +153,14 @@ func TestReaderReconnectWaitsForOldStreamSessionUpdate(t *testing.T) {
 	go func() { oldStreamClosed <- oldStream.CloseWithError(t.Context(), errors.New("stream lost")) }()
 	xtest.WaitChannelClosed(t, report.started)
 
+	var connections atomic.Int32
 	r := &readerReconnector{
 		streamVal: oldStream,
 		initDone:  true,
 		tracer:    tracer,
 		readerConnect: func(context.Context) (batchedStreamReader, error) {
+			connections.Add(1)
+
 			return replacement, nil
 		},
 		connectTimeout: value.InfiniteDuration,
@@ -166,8 +170,10 @@ func TestReaderReconnectWaitsForOldStreamSessionUpdate(t *testing.T) {
 
 	ctx := xtest.ContextWithCommonTimeout(t.Context(), t)
 	require.ErrorIs(t, r.reconnect(ctx, errReconnect, oldStream), context.DeadlineExceeded)
+	require.Zero(t, connections.Load(), "the old stream still has a pending session update")
 	report.resume()
 	require.NoError(t, r.reconnect(t.Context(), errReconnect, oldStream))
+	require.EqualValues(t, 1, connections.Load())
 	require.NoError(t, xtest.Receive(t, oldStreamClosed, "old stream shutdown"))
 }
 
