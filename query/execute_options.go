@@ -40,7 +40,8 @@ func WithTxControl(txControl *tx.Control) ExecuteOption {
 	return options.WithTxControl(txControl)
 }
 
-// WithTxSettings configures [Client.DoTx]. Repeated settings must select the same mode.
+// WithTxSettings configures [Client.DoTx]. Repeated settings must
+// match, including mode-specific flags.
 func WithTxSettings(txSettings tx.Settings) options.DoTxOption {
 	return options.WithTxSettings(txSettings)
 }
