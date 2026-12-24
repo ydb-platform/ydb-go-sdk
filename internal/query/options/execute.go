@@ -80,8 +80,7 @@ type (
 	parametersOption  struct {
 		params params.Parameters
 	}
-	TxControlOption tx.Control
-	txControlOption = TxControlOption
+	txControlOption tx.Control
 	syntaxOption    = Syntax
 	statsModeOption struct {
 		mode     StatsMode
@@ -143,8 +142,6 @@ func (txControl *txControlOption) applyExecuteOption(s *executeSettings) {
 	s.txControl = control
 	s.txControlSet = true
 }
-
-func (txControl *txControlOption) thisOptionIsNotForExecuteOnTx() {}
 
 func (syntax Syntax) applyExecuteOption(s *executeSettings) {
 	s.syntax = syntax
@@ -215,18 +212,14 @@ func ExecuteSettings(opts ...Execute) *executeSettings {
 	}
 
 	if settings.txControl != nil && slices.Contains(settings.commitControls, settings.txControl) {
-		control := *settings.txControl
-		settings.txControl = tx.WithCommit(&control)
+		settings.txControl = tx.WithCommit(settings.txControl)
 	}
 
 	return &settings
 }
 
 func (s *executeSettings) ApplyTxOption(opt Execute) bool {
-	switch opt.(type) {
-	case *TxControlOption:
-		// Compare with the transaction's BeginTx just like a wrapped WithTxControl.
-	case ExecuteNoTx:
+	if _, ok := opt.(ExecuteNoTx); ok {
 		return false
 	}
 	opt.applyExecuteOption(s)
@@ -240,13 +233,27 @@ func (s *executeSettings) BindTx(id string) {
 		s.snapshot = nil
 	}
 	if len(s.commitControls) > 0 {
-		control := *s.txControl
-		s.txControl = tx.WithCommit(&control)
+		s.txControl = tx.WithCommit(s.txControl)
 	}
 }
 
 func (s *executeSettings) TxControl() TxControl {
 	return TxControl{Control: s.txControl, snapshot: s.snapshot}
+}
+
+func (c TxControl) IsBeginTxWithoutCommit() bool {
+	if c.snapshot == nil {
+		return c.Control.IsBeginTxWithoutCommit()
+	}
+	switch c.snapshot.GetBeginTx().GetTxMode().(type) {
+	case *Ydb_Query.TransactionSettings_SerializableReadWrite,
+		*Ydb_Query.TransactionSettings_StrictSerializableReadWrite,
+		*Ydb_Query.TransactionSettings_SnapshotReadWrite,
+		*Ydb_Query.TransactionSettings_ReadCommittedReadWrite:
+		return !c.Commit()
+	default:
+		return false
+	}
 }
 
 func (c TxControl) ToYdbQueryTransactionControl() *Ydb_Query.TransactionControl {

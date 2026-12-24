@@ -259,12 +259,6 @@ func TestStatsMode(t *testing.T) {
 	})
 }
 
-func TestThisOptionIsNotForExecuteOnTx(t *testing.T) {
-	txCtrl := (*txControlOption)(tx.NewControl(tx.WithTxID("test")))
-	// Should not panic
-	txCtrl.thisOptionIsNotForExecuteOnTx()
-}
-
 func TestWithResultFormatArrow(t *testing.T) {
 	called := false
 	decoder := arrow.Decoder(func(context.Context, []arrow.Column, io.Reader) ([]arrow.Batch, error) {

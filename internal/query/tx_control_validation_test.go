@@ -316,6 +316,36 @@ func TestTransactionExecuteSettingsWithSharedOnlineMode(t *testing.T) {
 	}
 }
 
+func TestRepeatedTxControlValidatesEffectiveMode(t *testing.T) {
+	type wrapped struct{ query.TransactionOption }
+	begin := func(opts ...query.TransactionOption) query.ExecuteOption {
+		return query.WithTxControl(query.TxControl(query.BeginTx(opts...)))
+	}
+
+	ro := query.WithSnapshotReadOnly()
+	a, b := begin(ro), begin(query.WithSerializableReadWrite(), ro)
+	for _, opts := range [][]query.ExecuteOption{{a, b}, {b, a}} {
+		settings := options.ExecuteSettings(opts...)
+		require.NoError(t, validateTxControl(settings))
+		req, _, err := executeQueryRequest("s", "SELECT 1", settings, options.ResultSetsTypeOrdered)
+		require.NoError(t, err)
+		require.NotNil(t, req.GetTxControl().GetBeginTx().GetSnapshotReadOnly())
+		require.False(t, req.GetTxControl().GetCommitTx())
+	}
+
+	for _, rw := range []query.TransactionOption{
+		query.WithSerializableReadWrite(), query.WithStrictSerializableReadWrite(), query.WithSnapshotReadWrite(),
+	} {
+		a, b := begin(rw), begin(wrapped{rw})
+		for _, opts := range [][]query.ExecuteOption{{a, b}, {b, a}} {
+			require.ErrorIs(t, validateTxControl(options.ExecuteSettings(opts...)), query.ErrTxControlWithoutCommit)
+			settings := options.ExecuteSettings(append(opts, query.WithCommit())...)
+			require.NoError(t, validateTxControl(settings))
+			require.True(t, settings.TxControl().ToYdbQueryTransactionControl().GetCommitTx())
+		}
+	}
+}
+
 func TestRepeatedTxControlCommit(t *testing.T) {
 	control := query.TxControl(query.WithTxID("a"))
 	first := query.WithTxControl(control)
