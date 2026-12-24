@@ -144,6 +144,10 @@ type settingsSnapshot struct {
 	*Ydb_Query.TransactionSettings
 }
 
+func SnapshotTxSettings(settings tx.Settings) tx.Settings {
+	return tx.NewSettings(settingsSnapshot{proto.CloneOf(settings.ToYdbQuerySettings())})
+}
+
 func (s settingsSnapshot) ApplyQueryTxSettingsOption(settings *Ydb_Query.TransactionSettings) {
 	proto.Merge(settings, s.TransactionSettings)
 }

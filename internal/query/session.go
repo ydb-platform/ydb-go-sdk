@@ -151,29 +151,26 @@ func (s *Session) Begin(
 		}
 	}()
 
-	if lazyTx := baseTx.LazyTxFromContext(ctx, s.lazyTx); lazyTx {
-		if !s.IsAlive() {
-			return nil, xerrors.WithStackTrace(xerrors.Operation(
-				xerrors.WithStatusCode(Ydb.StatusIds_BAD_SESSION),
-			))
-		}
-
-		return &Transaction{
-			s:          s,
-			txSettings: txSettings,
-		}, nil
+	lazy := baseTx.LazyTxFromContext(ctx, s.lazyTx)
+	if lazy && !s.IsAlive() {
+		return nil, xerrors.WithStackTrace(xerrors.Operation(
+			xerrors.WithStatusCode(Ydb.StatusIds_BAD_SESSION),
+		))
 	}
 
-	txID, err := begin(ctx, s, txSettings)
-	if err != nil {
-		return nil, xerrors.WithStackTrace(err)
-	}
-
-	return &Transaction{
-		LazyID:     baseTx.ID(txID),
-		txSettings: txSettings,
+	tr := &Transaction{
 		s:          s,
-	}, nil
+		txSettings: options.SnapshotTxSettings(txSettings),
+	}
+	if !lazy {
+		txID, err := begin(ctx, s, tr.txSettings)
+		if err != nil {
+			return nil, xerrors.WithStackTrace(err)
+		}
+		tr.SetTxID(txID)
+	}
+
+	return tr, nil
 }
 
 func (s *Session) execute(ctx context.Context,

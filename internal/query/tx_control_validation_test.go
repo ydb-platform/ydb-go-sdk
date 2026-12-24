@@ -295,6 +295,55 @@ func TestClientDoTxWithRepeatedEquivalentTxSettings(t *testing.T) {
 	require.ErrorIs(t, err, sentinel)
 }
 
+func TestTransactionUsesSettingsFromBegin(t *testing.T) {
+	for _, open := range []string{"Begin", "UnLazy", "Exec"} {
+		t.Run(open, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			rpc := NewMockQueryServiceClient(ctrl)
+			meta := &Ydb_Query.TransactionMeta{Id: "open"}
+			if open == "Exec" {
+				stream := newExecuteQueryStreamMock(ctrl)
+				stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
+					Status: Ydb.StatusIds_SUCCESS,
+					TxMeta: meta,
+				}, nil)
+				stream.EXPECT().Recv().Return(nil, io.EOF)
+				rpc.EXPECT().ExecuteQuery(gomock.Any(), gomock.Cond(func(v any) bool {
+					return v.(*Ydb_Query.ExecuteQueryRequest).GetTxControl().GetBeginTx().GetSerializableReadWrite() != nil
+				})).Return(stream, nil)
+			} else {
+				rpc.EXPECT().BeginTransaction(gomock.Any(), gomock.Cond(func(v any) bool {
+					return v.(*Ydb_Query.BeginTransactionRequest).GetTxSettings().GetSerializableReadWrite() != nil
+				})).Return(&Ydb_Query.BeginTransactionResponse{TxMeta: meta}, nil)
+			}
+
+			s := newTestSessionWithClient("s", rpc, open != "Begin")
+			mode := &testTxMode{TransactionOption: query.WithSerializableReadWrite()}
+			next := query.WithSnapshotReadOnly()
+			applications := 0
+			mode.after = func() {
+				applications++
+				mode.TransactionOption, next = next, mode.TransactionOption
+			}
+			tr, err := s.Begin(t.Context(), query.TxSettings(mode))
+			require.NoError(t, err)
+			require.Equal(t, 1, applications)
+
+			switch open {
+			case "Exec":
+				require.NoError(t, tr.Exec(t.Context(), "SELECT 1"))
+			case "UnLazy":
+				require.NoError(t, tr.(*Transaction).UnLazy(t.Context()))
+			}
+			require.Equal(t, "open", tr.ID())
+
+			ro := query.WithTxControl(query.TxControl(query.BeginTx(query.WithSnapshotReadOnly())))
+			require.ErrorIs(t, tr.Exec(t.Context(), "SELECT 1", ro, ro), query.ErrOptionNotForTxExecute)
+			require.Equal(t, 1, applications)
+		})
+	}
+}
+
 func TestTransactionExecuteWithWrappedTxControl(t *testing.T) {
 	type wrapped struct{ query.ExecuteOption }
 	type noTx struct {
@@ -352,15 +401,16 @@ func TestTransactionExecuteWithWrappedTxControl(t *testing.T) {
 func TestTransactionExecuteSettingsWithSharedOnlineMode(t *testing.T) {
 	for _, allow := range []bool{false, true} {
 		mode := &Ydb_Query.OnlineModeSettings{}
-		transaction := &Transaction{
-			s:          newTestSession("s"),
-			txSettings: query.TxSettings(testOnlineMode{mode: mode, allow: allow}),
-		}
-		control := query.TxControl(query.BeginTx(testOnlineMode{mode: mode, allow: !allow}))
-		_, err := transaction.executeSettings(query.WithTxControl(control))
-		require.ErrorIs(t, err, query.ErrOptionNotForTxExecute)
+		settings := query.TxSettings(testOnlineMode{mode: mode, allow: allow})
+		s := newTestSessionWithClient("s", NewMockQueryServiceClient(gomock.NewController(t)), true)
+		tr, err := s.Begin(t.Context(), settings)
+		require.NoError(t, err)
 
-		begin := query.TxControl(query.BeginTx(transaction.txSettings...))
+		mode.AllowInconsistentReads = !allow
+		control := query.TxControl(query.BeginTx(testOnlineMode{mode: mode, allow: !allow}))
+		require.ErrorIs(t, tr.Exec(t.Context(), "SELECT 1", query.WithTxControl(control)), query.ErrOptionNotForTxExecute)
+
+		begin := query.TxControl(query.BeginTx(settings...))
 		require.False(t, begin.Equal(control))
 	}
 }

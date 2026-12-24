@@ -650,8 +650,8 @@ func WithSessionPoolSessionUsageLimit[T interface{ uint64 | time.Duration }](lim
 
 // WithLazyTx enables lazy transactions in query service client
 //
-// Lazy transaction means that begin call will be noop and first execute creates interactive transaction with given
-// transaction settings
+// Begin captures the transaction settings locally. The first query creates
+// the interactive transaction on the server.
 //
 // Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
 func WithLazyTx(lazyTx bool) Option {
