@@ -168,10 +168,10 @@ func newTopicStreamReaderStopped(
 		batcher:               newBatcher(),
 		readConnectionID:      "preinitID-" + readerConnectionID.String(),
 		readerID:              readerID,
+		sessionController:     topicreadercommon.NewPartitionSessionStorage(cfg.Trace, cfg.TopicReaderInfo),
 		rawMessagesFromBuffer: make(chan rawtopicreader.ServerMessage, 1),
 	}
 
-	res.sessionController.TrackActive(cfg.Trace, cfg.TopicReaderInfo)
 	res.backgroundWorkers = *background.NewWorker(stopPump, "topic-reader-stream-background")
 
 	res.committer = topicreadercommon.NewCommitterStopped(cfg.Trace, labeledContext, cfg.CommitMode, res.send)

@@ -36,10 +36,14 @@ func (c *PartitionSessionStorage) initNeedLock() {
 	}
 }
 
-// TrackActive reports active sessions to OnReaderPartitionSessionsChanged. Call it before the storage is shared.
-func (c *PartitionSessionStorage) TrackActive(tracer *trace.Topic, reader trace.TopicReaderInfo) {
-	if tracer.OnReaderPartitionSessionsChanged != nil {
-		c.active = &activeSessions{tracer: tracer, reader: reader, counts: make(map[string]int)}
+// NewPartitionSessionStorage creates session storage with tracking when the tracer has a session hook.
+func NewPartitionSessionStorage(tracer *trace.Topic, reader trace.TopicReaderInfo) PartitionSessionStorage {
+	if tracer == nil || tracer.OnReaderPartitionSessionsChanged == nil {
+		return PartitionSessionStorage{}
+	}
+
+	return PartitionSessionStorage{
+		active: &activeSessions{tracer: tracer, reader: reader, counts: make(map[string]int)},
 	}
 }
 

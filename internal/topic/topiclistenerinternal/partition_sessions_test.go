@@ -12,6 +12,7 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicreader"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicreadercommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
@@ -27,13 +28,14 @@ func TestListenerReportsEachPartitionSessionOnce(t *testing.T) {
 				m      sync.Mutex
 				active = map[string]int{}
 			)
-			stream.sessions.TrackActive(&trace.Topic{
+			sessions := topicreadercommon.NewPartitionSessionStorage(&trace.Topic{
 				OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
 					m.Lock()
 					defer m.Unlock()
 					active[info.Topic] += info.Delta
 				},
 			}, stream.cfg.TopicReaderInfo)
+			stream.sessions = &sessions
 			activeSessions := func() int {
 				m.Lock()
 				defer m.Unlock()
@@ -118,11 +120,12 @@ func TestListenerWorkerErrorReportsSessionsTogetherAfterCancellation(t *testing.
 		canceled bool
 	}
 	updates := make(chan update, 4)
-	listener.sessions.TrackActive(&trace.Topic{
+	sessions := topicreadercommon.NewPartitionSessionStorage(&trace.Topic{
 		OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
 			updates <- update{info.Topic, info.Delta, ctx.Err() != nil}
 		},
 	}, listener.cfg.TopicReaderInfo)
+	listener.sessions = &sessions
 
 	handler := EventHandlerMock(e)
 	gomock.InOrder(
@@ -168,7 +171,7 @@ func listenerWithPendingWorkerSessionEnd(t *testing.T) (*streamListener, func())
 	releaseReport := sync.OnceFunc(func() { close(allowReportReturn) })
 	t.Cleanup(releaseHandler)
 	t.Cleanup(releaseReport)
-	listener.sessions.TrackActive(&trace.Topic{
+	sessions := topicreadercommon.NewPartitionSessionStorage(&trace.Topic{
 		OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
 			if info.Delta < 0 {
 				close(reporting)
@@ -176,6 +179,7 @@ func listenerWithPendingWorkerSessionEnd(t *testing.T) (*streamListener, func())
 			}
 		},
 	}, listener.cfg.TopicReaderInfo)
+	listener.sessions = &sessions
 	EventHandlerMock(e).EXPECT().OnStartPartitionSessionRequest(gomock.Any(), gomock.Any()).
 		DoAndReturn(func(ctx context.Context, _ *PublicEventStartPartitionSession) error {
 			close(started)

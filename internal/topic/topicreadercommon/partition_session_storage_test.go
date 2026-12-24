@@ -17,12 +17,13 @@ func TestPartitionSessionStorageReportsEachActiveSessionOnce(t *testing.T) {
 	delta := func(topic string, delta int) trace.TopicReaderPartitionSessionsInfo {
 		return trace.TopicReaderPartitionSessionsInfo{Reader: reader, Topic: topic, Delta: delta}
 	}
-	var storage PartitionSessionStorage
-	storage.TrackActive(&trace.Topic{}, reader)
-	require.Nil(t, storage.active, "a stream without a session hook should skip the index")
+	withoutTracer := NewPartitionSessionStorage(nil, reader)
+	require.Nil(t, withoutTracer.active, "a stream without a tracer should skip the index")
+	withoutHook := NewPartitionSessionStorage(&trace.Topic{}, reader)
+	require.Nil(t, withoutHook.active, "a stream without a session hook should skip the index")
 
 	var updates []trace.TopicReaderPartitionSessionsInfo
-	storage.TrackActive(&trace.Topic{
+	storage := NewPartitionSessionStorage(&trace.Topic{
 		OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
 			updates = append(updates, info)
 		},
@@ -90,8 +91,7 @@ func TestPartitionSessionCloseAndReleaseReportOnce(t *testing.T) {
 			resumeEnd := sync.OnceFunc(func() { close(resume) })
 			defer resumeEnd()
 			updates := make(chan int, 3)
-			var storage PartitionSessionStorage
-			storage.TrackActive(&trace.Topic{
+			storage := NewPartitionSessionStorage(&trace.Topic{
 				OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
 					updates <- info.Delta
 					if info.Delta < 0 {
@@ -155,8 +155,7 @@ func TestPartitionSessionEndDuringStartPublication(t *testing.T) {
 			defer resumeStart()
 			updates := make(chan int, 3)
 			session := NewPartitionSession(t.Context(), "topic", 0, 1, "", 0, 0, 0)
-			var storage PartitionSessionStorage
-			storage.TrackActive(&trace.Topic{
+			storage := NewPartitionSessionStorage(&trace.Topic{
 				OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
 					if info.Delta > 0 {
 						close(started)

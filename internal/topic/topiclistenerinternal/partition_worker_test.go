@@ -579,8 +579,7 @@ func TestPartitionWorkerFlushesConfirmedBatchBeforeGracefulStop(t *testing.T) {
 	ctx := xtest.Context(t)
 	session := createTestPartitionSession()
 	sender := &orderedCommitSender{}
-	var sessions topicreadercommon.PartitionSessionStorage
-	sessions.TrackActive(&trace.Topic{
+	sessions := topicreadercommon.NewPartitionSessionStorage(&trace.Topic{
 		OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
 			if info.Delta < 0 {
 				sender.order = append(sender.order, "end")

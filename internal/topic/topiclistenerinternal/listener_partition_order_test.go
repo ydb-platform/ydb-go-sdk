@@ -80,7 +80,7 @@ func TestStreamListenerForcedStopDiscardsBufferedMessagesDuringMetricUpdate(t *t
 	reportingStop, continueStop := make(chan struct{}), make(chan struct{})
 	resumeStop := sync.OnceFunc(func() { close(continueStop) })
 	defer resumeStop()
-	listener.sessions.TrackActive(&trace.Topic{
+	sessions := topicreadercommon.NewPartitionSessionStorage(&trace.Topic{
 		OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
 			if info.Delta < 0 {
 				close(reportingStop)
@@ -88,6 +88,7 @@ func TestStreamListenerForcedStopDiscardsBufferedMessagesDuringMetricUpdate(t *t
 			}
 		},
 	}, listener.cfg.TopicReaderInfo)
+	listener.sessions = &sessions
 
 	handler := EventHandlerMock(e)
 	handler.EXPECT().OnStartPartitionSessionRequest(gomock.Any(), gomock.Any()).
