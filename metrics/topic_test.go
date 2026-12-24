@@ -801,6 +801,8 @@ func TestTopicPartitionSessionGaugeSharesReaderNameWithCounters(t *testing.T) {
 			ctx := t.Context()
 			registry := newRecordingRegistry()
 			server := &topicSessionServer{breakFirst: make(chan struct{})}
+			breakFirstStream := sync.OnceFunc(func() { close(server.breakFirst) })
+			defer breakFirstStream()
 			counted := make(chan struct{}, 2)
 			db, err := ydb.Open(ctx, topicmock.GrpcMockTopicConnString(fixenv.New(t), server),
 				WithTraces(recordingConfig{registry: registry, details: trace.TopicReaderMessageEvents |
@@ -827,7 +829,7 @@ func TestTopicPartitionSessionGaugeSharesReaderNameWithCounters(t *testing.T) {
 			require.Equal(t, map[string]float64{gaugeKey: 1}, registry.series(gaugeName))
 			require.Equal(t, float64(1), received())
 
-			close(server.breakFirst)
+			breakFirstStream()
 			read()
 			xtest.Receive(t, counted, "second message counted")
 			require.Equal(t, map[string]float64{gaugeKey: 1}, registry.series(gaugeName), "the lost stream ends its session")
@@ -1361,29 +1363,19 @@ func (s *topicSessionServer) StreamRead(stream Ydb_Topic_V1.TopicService_StreamR
 	}); err != nil {
 		return err
 	}
-	closed := make(chan error, 1)
-	go func() {
-		for {
-			if _, err := stream.Recv(); err != nil {
-				closed <- err
+	if session == 1 && s.breakFirst != nil {
+		<-s.breakFirst
 
-				return
-			}
-		}
-	}()
-	breakStream := s.breakFirst
-	if session != 1 {
-		breakStream = nil
-	}
-	select {
-	case <-breakStream:
 		return grpcStatus.Error(grpcCodes.Unavailable, "stream lost")
-	case err := <-closed:
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
+	}
+	for {
+		if _, err := stream.Recv(); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
 
-		return err
+			return err
+		}
 	}
 }
 
