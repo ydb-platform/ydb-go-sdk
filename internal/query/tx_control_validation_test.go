@@ -236,6 +236,20 @@ func TestClientExecAndQueryRejectConflictingTxControls(t *testing.T) {
 	require.Equal(t, 2, applications)
 }
 
+func TestQueryArrowForwardsBeginTxWithoutCommit(t *testing.T) {
+	rpc := NewMockQueryServiceClient(gomock.NewController(t))
+	s := newTestSessionWithClient("s", rpc, false)
+	stop := errors.New("query reached RPC")
+	rpc.EXPECT().ExecuteQuery(gomock.Any(), gomock.Cond(func(v any) bool {
+		control := v.(*Ydb_Query.ExecuteQueryRequest).GetTxControl()
+
+		return control.GetBeginTx().GetSerializableReadWrite() != nil && !control.GetCommitTx()
+	})).Return(nil, stop)
+
+	_, err := s.QueryArrow(t.Context(), "SELECT 1", query.WithTxControl(query.SerializableReadWriteTxControl()))
+	require.ErrorIs(t, err, stop)
+}
+
 func TestScriptIgnoresSingleTxControl(t *testing.T) {
 	rpc := NewMockQueryServiceClient(gomock.NewController(t))
 	c := testClient(t, rpc)

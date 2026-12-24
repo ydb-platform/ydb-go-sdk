@@ -152,13 +152,13 @@ func TestDatabaseSqlWithTxControl(t *testing.T) {
 		} {
 			t.Run(mode.name, func(t *testing.T) {
 				require.NoError(t, retry.DoTx(xtest.Context(t), db, func(ctx context.Context, sqlTx *sql.Tx) error {
-					var value int
-					mismatching := ydb.WithTxControl(ctx, tx.SnapshotReadOnlyTxControl())
-					require.ErrorIs(t, sqlTx.QueryRowContext(mismatching, "SELECT 1").Scan(&value),
-						query.ErrOptionNotForTxExecute)
+					mismatching := ydb.WithTxControl(ctx, query.TxControl(query.BeginTx(query.WithSnapshotReadOnly())))
+					_, err := sqlTx.ExecContext(mismatching, "SELECT 1")
+					require.ErrorIs(t, err, query.ErrOptionNotForTxExecute)
 
+					var value int
 					matching := ydb.WithTxControl(ctx, tx.SerializableReadWriteTxControl())
-					err := sqlTx.QueryRowContext(matching, "SELECT 1").Scan(&value)
+					err = sqlTx.QueryRowContext(matching, "SELECT 1").Scan(&value)
 					if allowMatching {
 						require.NoError(t, err)
 						require.Equal(t, 1, value)
