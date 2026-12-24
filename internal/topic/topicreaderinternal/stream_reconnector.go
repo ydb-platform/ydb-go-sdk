@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
-	"sync"
 	"time"
 
 	"github.com/jonboulle/clockwork"
@@ -49,7 +48,6 @@ type readerReconnector struct {
 	streamConnectionInProgress empty.Chan // opened if connection in progress, closed if connection established
 	initDoneCh                 empty.Chan
 	m                          xsync.RWMutex
-	closeOnce                  sync.Once
 	initDone                   bool
 }
 
@@ -229,36 +227,38 @@ func (r *readerReconnector) Commit(
 }
 
 func (r *readerReconnector) CloseWithError(ctx context.Context, reason error) error {
-	var closeErr error
-	r.closeOnce.Do(func() {
-		closeErr = r.background.Close(ctx, reason)
+	// The background worker accepts only the first close. Later closes must not wait for it: they can come from
+	// the reconnection loop, which the first close waits for.
+	closeErr := r.background.Close(ctx, reason)
+	if errors.Is(closeErr, background.ErrAlreadyClosed) {
+		return nil
+	}
 
-		// Get references under lock
-		var streamVal batchedStreamReader
-		var streamCancel context.CancelCauseFunc
+	// Get references under lock
+	var streamVal batchedStreamReader
+	var streamCancel context.CancelCauseFunc
 
-		r.m.WithLock(func() {
-			streamVal = r.streamVal
-			streamCancel = r.streamContextCancel
-		})
+	r.m.WithLock(func() {
+		streamVal = r.streamVal
+		streamCancel = r.streamContextCancel
+	})
 
-		// Make I/O calls outside the lock
-		if streamVal != nil {
-			streamCloseErr := streamVal.CloseWithError(ctx, xerrors.WithStackTrace(errReaderClosed))
-			if streamCancel != nil {
-				streamCancel(errReaderClosed)
-			}
-			if closeErr == nil {
-				closeErr = streamCloseErr
-			}
+	// Make I/O calls outside the lock
+	if streamVal != nil {
+		streamCloseErr := streamVal.CloseWithError(ctx, xerrors.WithStackTrace(errReaderClosed))
+		if streamCancel != nil {
+			streamCancel(errReaderClosed)
 		}
+		if closeErr == nil {
+			closeErr = streamCloseErr
+		}
+	}
 
-		r.m.WithLock(func() {
-			if !r.initDone {
-				r.initErr = reason
-				close(r.initDoneCh)
-			}
-		})
+	r.m.WithLock(func() {
+		if !r.initDone {
+			r.initErr = reason
+			close(r.initDoneCh)
+		}
 	})
 
 	return closeErr

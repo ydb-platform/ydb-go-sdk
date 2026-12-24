@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
@@ -523,6 +524,48 @@ func TestTopicReaderReconnectorReconnectWithError(t *testing.T) {
 	err := reconnector.reconnect(ctx, errors.New("test-reconnect"), nil)
 	require.ErrorIs(t, err, testErr)
 	require.ErrorIs(t, reconnector.streamErr, testErr)
+}
+
+func TestTopicReaderReconnectorCloseDuringRetryDecision(t *testing.T) {
+	xtest.TestManyTimes(t, func(t testing.TB) {
+		connectErr := errors.New("connect failed")
+		checking := make(empty.Chan)
+		resumeCheck := make(empty.Chan)
+		reconnector := newReaderReconnector(
+			context.Background(),
+			1,
+			func(context.Context) (batchedStreamReader, error) {
+				return nil, connectErr
+			},
+			0,
+			topic.RetrySettings{
+				CheckError: func(args topic.PublicCheckErrorRetryArgs) topic.PublicCheckRetryResult {
+					if errors.Is(args.Error, connectErr) {
+						close(checking)
+						<-resumeCheck
+					}
+
+					return topic.PublicRetryDecisionStop
+				},
+			},
+			&trace.Topic{},
+		)
+
+		xtest.WaitChannelClosed(t, checking)
+
+		closed := make(empty.Chan)
+		go func() {
+			defer close(closed)
+			assert.NoError(t, reconnector.CloseWithError(context.Background(), errReaderClosed))
+		}()
+
+		// the first close already waits for the reconnection loop when the loop stops retries
+		<-reconnector.background.Done()
+		close(resumeCheck)
+
+		xtest.WaitChannelClosed(t, closed)
+		require.NoError(t, reconnector.CloseWithError(context.Background(), errReaderClosed))
+	})
 }
 
 // streamWithSessionID is a minimal batchedStreamReader stub that also implements
