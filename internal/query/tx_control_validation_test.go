@@ -344,6 +344,9 @@ func TestTransactionExecuteSettingsWithSharedOnlineMode(t *testing.T) {
 		control := query.TxControl(query.BeginTx(testOnlineMode{mode: mode, allow: !allow}))
 		_, err := transaction.executeSettings(query.WithTxControl(control))
 		require.ErrorIs(t, err, query.ErrOptionNotForTxExecute)
+
+		begin := query.TxControl(query.BeginTx(transaction.txSettings...))
+		require.False(t, begin.Equal(control))
 	}
 }
 
