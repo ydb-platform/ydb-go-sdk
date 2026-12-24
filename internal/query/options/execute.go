@@ -34,8 +34,7 @@ type (
 	StatsMode Ydb_Query.StatsMode
 
 	TxControl struct {
-		*tx.Control
-
+		control  *tx.Control
 		snapshot *Ydb_Query.TransactionControl
 	}
 
@@ -132,15 +131,17 @@ func (t txCommitOption) applyExecuteOption(s *executeSettings) {
 func (txControl *txControlOption) applyExecuteOption(s *executeSettings) {
 	control := (*tx.Control)(txControl)
 	if s.txControlSet && !s.txConflict {
-		if s.snapshot == nil {
-			s.snapshot = proto.CloneOf(s.txControl.ToYdbQueryTransactionControl())
-		}
-		if !proto.Equal(s.snapshot, control.ToYdbQueryTransactionControl()) {
-			s.txConflict = true
-		}
+		s.compareTxControl(s.txControl, control)
 	}
 	s.txControl = control
 	s.txControlSet = true
+}
+
+func (s *executeSettings) compareTxControl(first, next *tx.Control) {
+	if s.snapshot == nil {
+		s.snapshot = proto.CloneOf(first.ToYdbQueryTransactionControl())
+	}
+	s.txConflict = !proto.Equal(s.snapshot, next.ToYdbQueryTransactionControl())
 }
 
 func (syntax Syntax) applyExecuteOption(s *executeSettings) {
@@ -211,39 +212,57 @@ func ExecuteSettings(opts ...Execute) *executeSettings {
 		}
 	}
 
-	if settings.txControl != nil && slices.Contains(settings.commitControls, settings.txControl) {
-		settings.txControl = tx.WithCommit(settings.txControl)
-	}
+	settings.finishTxControl(slices.Contains(settings.commitControls, settings.txControl))
 
 	return &settings
 }
 
-func (s *executeSettings) ApplyTxOption(opt Execute) bool {
+func (s *executeSettings) ApplyTxOption(opt Execute, begin tx.Settings) bool {
 	if _, ok := opt.(ExecuteNoTx); ok {
 		return false
 	}
 	opt.applyExecuteOption(s)
+	if s.txControlSet && s.snapshot == nil {
+		s.compareTxControl(tx.NewControl(tx.BeginTx(begin...)), s.txControl)
+	}
 
 	return !s.txConflict
 }
 
-func (s *executeSettings) BindTx(id string) {
+func (s *executeSettings) BindTx(id string, begin tx.Settings) {
 	if id != tx.LazyTxID {
 		s.txControl = tx.NewControl(tx.WithTxID(id))
 		s.snapshot = nil
+	} else if s.snapshot == nil {
+		s.txControl = tx.NewControl(tx.BeginTx(begin...))
 	}
-	if len(s.commitControls) > 0 {
+	s.finishTxControl(len(s.commitControls) > 0)
+}
+
+func (s *executeSettings) finishTxControl(commit bool) {
+	if s.snapshot != nil {
+		s.snapshot.CommitTx = s.snapshot.GetCommitTx() || commit
+		s.txControl = nil
+	} else if commit && s.txControl != nil {
 		s.txControl = tx.WithCommit(s.txControl)
 	}
 }
 
 func (s *executeSettings) TxControl() TxControl {
-	return TxControl{Control: s.txControl, snapshot: s.snapshot}
+	return TxControl{control: s.txControl, snapshot: s.snapshot}
+}
+
+func (c TxControl) Commit() bool {
+	if c.snapshot != nil {
+		return c.snapshot.GetCommitTx()
+	}
+
+	return c.control.Commit()
 }
 
 func (c TxControl) IsBeginTxWithoutCommit() bool {
 	if c.snapshot == nil {
-		return c.Control.IsBeginTxWithoutCommit()
+		return c.control.IsBeginTxWithoutCommit()
 	}
 	switch c.snapshot.GetBeginTx().GetTxMode().(type) {
 	case *Ydb_Query.TransactionSettings_SerializableReadWrite,
@@ -258,12 +277,10 @@ func (c TxControl) IsBeginTxWithoutCommit() bool {
 
 func (c TxControl) ToYdbQueryTransactionControl() *Ydb_Query.TransactionControl {
 	if c.snapshot == nil {
-		return c.Control.ToYdbQueryTransactionControl()
+		return c.control.ToYdbQueryTransactionControl()
 	}
-	control := proto.CloneOf(c.snapshot)
-	control.CommitTx = c.Commit()
 
-	return control
+	return proto.CloneOf(c.snapshot)
 }
 
 func (s *executeSettings) CallOptions() []grpc.CallOption {

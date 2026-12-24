@@ -267,17 +267,16 @@ func (tx *Transaction) Exec(ctx context.Context, q string, opts ...options.Execu
 }
 
 func (tx *Transaction) executeSettings(opts ...options.Execute) (_ executeSettings, finalErr error) {
-	begin := baseTx.NewControl(baseTx.BeginTx(tx.txSettings...))
-	settings := options.ExecuteSettings(options.WithTxControl(begin))
+	settings := options.ExecuteSettings()
 	for _, opt := range tx.s.withDefaultExecuteOptions(opts...) {
 		if opt == nil {
 			return nil, xerrors.WithStackTrace(errNilOption)
 		}
-		if !settings.ApplyTxOption(opt) {
+		if !settings.ApplyTxOption(opt, tx.txSettings) {
 			return nil, xerrors.WithStackTrace(fmt.Errorf("%T: %w", opt, ErrOptionNotForTxExecute))
 		}
 	}
-	settings.BindTx(tx.ID())
+	settings.BindTx(tx.ID(), tx.txSettings)
 
 	return settings, nil
 }

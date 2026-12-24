@@ -3,10 +3,12 @@ package query
 import (
 	"context"
 	"errors"
+	"io"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Query"
 	"go.uber.org/mock/gomock"
 
@@ -204,6 +206,36 @@ func TestConflictingTxControls(t *testing.T) {
 	}
 }
 
+func TestClientExecAndQueryRejectConflictingTxControls(t *testing.T) {
+	c := testClient(t, nil)
+	defer func() { _ = c.Close(t.Context()) }()
+	pool := &mockSessionPool{withFunc: func(context.Context, func(context.Context, *Session) error) error {
+		t.Fatal("unexpected session pool call before validation")
+
+		return nil
+	}}
+	c.explicitSessionPool, c.implicitSessionPool = pool, pool
+
+	applications := 0
+	opts := func() []query.ExecuteOption {
+		mode := &testTxMode{TransactionOption: query.WithSerializableReadWrite()}
+		mode.after = func() {
+			applications++
+			mode.TransactionOption = query.WithSnapshotReadOnly()
+		}
+
+		return []query.ExecuteOption{
+			query.WithTxControl(query.TxControl(query.BeginTx(query.WithSnapshotReadOnly()))),
+			query.WithTxControl(query.TxControl(query.BeginTx(mode))),
+		}
+	}
+	require.ErrorIs(t, c.Exec(t.Context(), "SELECT 1", opts()...), errConflictingTxOptions)
+	require.Equal(t, 1, applications)
+	_, err := c.Query(t.Context(), "SELECT 1", opts()...)
+	require.ErrorIs(t, err, errConflictingTxOptions)
+	require.Equal(t, 2, applications)
+}
+
 func TestScriptIgnoresSingleTxControl(t *testing.T) {
 	rpc := NewMockQueryServiceClient(gomock.NewController(t))
 	c := testClient(t, rpc)
@@ -275,11 +307,13 @@ func TestTransactionExecuteWithWrappedTxControl(t *testing.T) {
 		require.ErrorIs(t, transaction.Exec(t.Context(), "SELECT 1", opts...), query.ErrOptionNotForTxExecute)
 	}
 
+	lazy := &Transaction{s: newTestSession("s"), txSettings: transaction.txSettings}
 	commit := query.WithCommit()
 	for _, tt := range []struct {
 		opts       []query.ExecuteOption
 		wantCommit bool
 	}{
+		{[]query.ExecuteOption{wrapped{begin}}, false},
 		{[]query.ExecuteOption{begin, wrapped{begin}}, false},
 		{[]query.ExecuteOption{commit, begin, wrapped{begin}}, true},
 		{[]query.ExecuteOption{wrapped{begin}, begin, commit}, true},
@@ -290,17 +324,14 @@ func TestTransactionExecuteWithWrappedTxControl(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, transaction.ID(), req.GetTxControl().GetTxId())
 		require.Equal(t, tt.wantCommit, req.GetTxControl().GetCommitTx())
-	}
 
-	lazy := &Transaction{
-		s:          newTestSession("s"),
-		txSettings: transaction.txSettings,
+		settings, err = lazy.executeSettings(tt.opts...)
+		require.NoError(t, err)
+		control := settings.TxControl().ToYdbQueryTransactionControl()
+		require.NotNil(t, control.GetBeginTx().GetSerializableReadWrite())
+		require.Equal(t, tt.wantCommit, control.GetCommitTx())
+		require.Equal(t, tt.wantCommit, settings.TxControl().Commit())
 	}
-	settings, err := lazy.executeSettings(wrapped{begin})
-	require.NoError(t, err)
-	control := settings.TxControl().ToYdbQueryTransactionControl()
-	require.NotNil(t, control.GetBeginTx().GetSerializableReadWrite())
-	require.False(t, control.GetCommitTx())
 }
 
 func TestTransactionExecuteSettingsWithSharedOnlineMode(t *testing.T) {
@@ -316,6 +347,54 @@ func TestTransactionExecuteSettingsWithSharedOnlineMode(t *testing.T) {
 	}
 }
 
+func TestLazyTransactionUsesCheckedCommitFlag(t *testing.T) {
+	for _, mutateAt := range []string{"OnTxExec", "ApplyQueryTxSettingsOption"} {
+		t.Run(mutateAt, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			client := NewMockQueryServiceClient(ctrl)
+			stream := newExecuteQueryStreamMock(ctrl)
+			stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{Status: Ydb.StatusIds_SUCCESS}, nil)
+			stream.EXPECT().Recv().Return(nil, io.EOF)
+			var sent *Ydb_Query.TransactionControl
+			client.EXPECT().ExecuteQuery(gomock.Any(), gomock.Cond(func(v any) bool {
+				sent = v.(*Ydb_Query.ExecuteQueryRequest).GetTxControl()
+
+				return true
+			})).Return(stream, nil)
+
+			s := newTestSessionWithClient("s", client, true)
+			tr := &Transaction{s: s, txSettings: query.TxSettings(query.WithSerializableReadWrite())}
+			mode := &testTxMode{TransactionOption: query.WithSerializableReadWrite()}
+			control := query.TxControl(query.BeginTx(mode))
+			mutate := func() { *control = *query.SnapshotReadOnlyTxControl() }
+			if mutateAt == "ApplyQueryTxSettingsOption" {
+				mode.after = mutate
+			}
+			s.trace.OnTxExec = func(info trace.QueryTxExecStartInfo) func(trace.QueryTxExecDoneInfo) {
+				require.False(t, info.WithCommit)
+				if mutateAt == "OnTxExec" {
+					mutate()
+				}
+
+				return nil
+			}
+			var beforeCommit bool
+			tr.OnBeforeCommit(func(context.Context) error {
+				beforeCommit = true
+
+				return nil
+			})
+
+			require.NoError(t, tr.Exec(t.Context(), "SELECT 1", query.WithTxControl(control)))
+			require.True(t, control.Commit())
+			require.NotNil(t, sent.GetBeginTx().GetSerializableReadWrite())
+			require.False(t, sent.GetCommitTx())
+			require.False(t, beforeCommit)
+			require.False(t, tr.completed)
+		})
+	}
+}
+
 func TestRepeatedTxControlValidatesEffectiveMode(t *testing.T) {
 	type wrapped struct{ query.TransactionOption }
 	begin := func(opts ...query.TransactionOption) query.ExecuteOption {
@@ -324,6 +403,7 @@ func TestRepeatedTxControlValidatesEffectiveMode(t *testing.T) {
 
 	ro := query.WithSnapshotReadOnly()
 	a, b := begin(ro), begin(query.WithSerializableReadWrite(), ro)
+	require.ErrorIs(t, validateTxControl(options.ExecuteSettings(b)), query.ErrTxControlWithoutCommit)
 	for _, opts := range [][]query.ExecuteOption{{a, b}, {b, a}} {
 		settings := options.ExecuteSettings(opts...)
 		require.NoError(t, validateTxControl(settings))
@@ -374,6 +454,11 @@ func TestRepeatedTxControlCommit(t *testing.T) {
 		require.False(t, control.Commit())
 		require.False(t, secondControl.Commit())
 	}
+
+	settings := options.ExecuteSettings(first, second)
+	*secondControl = *query.TxControl(query.WithTxID("a"), query.CommitTx())
+	require.False(t, settings.TxControl().Commit())
+	require.False(t, settings.TxControl().ToYdbQueryTransactionControl().GetCommitTx())
 }
 
 func TestRepeatedTxOptionsUseComparedSettings(t *testing.T) {
@@ -421,6 +506,19 @@ func TestRepeatedTxOptionsUseComparedSettings(t *testing.T) {
 		require.False(t, begin.GetOnlineReadOnly().GetAllowInconsistentReads())
 		begin.GetOnlineReadOnly().AllowInconsistentReads = true
 		begin.TxMode = nil
+	}
+}
+
+type testTxMode struct {
+	query.TransactionOption
+
+	after func()
+}
+
+func (opt *testTxMode) ApplyQueryTxSettingsOption(settings *Ydb_Query.TransactionSettings) {
+	opt.TransactionOption.ApplyQueryTxSettingsOption(settings)
+	if opt.after != nil {
+		opt.after()
 	}
 }
 
