@@ -137,14 +137,23 @@ func TestReaderCloseWaitsForLateReplacementStream(t *testing.T) {
 	require.ErrorIs(t, replacement.ctx.Err(), context.Canceled)
 
 	// A successful Close waits for the late replacement's session end.
-	ctx := xtest.ContextWithCommonTimeout(t.Context(), t)
-	require.ErrorIs(t, reader.Close(ctx), context.DeadlineExceeded)
+	ctx, cancelWait := context.WithCancel(t.Context())
+	defer cancelWait()
+	require.ErrorIs(t, reader.Close(waitContext{Context: ctx, beforeDone: cancelWait}), context.Canceled)
 	report.resume()
 	require.NoError(t, reader.Close(t.Context()))
 }
 
 func TestReaderReconnectWaitsForOldStreamSessionUpdate(t *testing.T) {
 	tracer := &trace.Topic{}
+	var oldStreamClosedForReconnect bool
+	tracer.OnReaderClose = func(info trace.TopicReaderCloseStartInfo) func(trace.TopicReaderCloseDoneInfo) {
+		return func(trace.TopicReaderCloseDoneInfo) {
+			if errors.Is(info.CloseReason, errReconnect) {
+				oldStreamClosedForReconnect = true
+			}
+		}
+	}
 	oldStream, report := newStreamWithPausedSessionEnd(t, tracer)
 	defer report.resume()
 	replacement, _ := newSessionMetricTestStream(t, &trace.Topic{})
@@ -168,13 +177,32 @@ func TestReaderReconnectWaitsForOldStreamSessionUpdate(t *testing.T) {
 	r.initChannelsAndClock()
 	t.Cleanup(func() { require.NoError(t, r.CloseWithError(context.Background(), errReaderClosed)) })
 
-	ctx := xtest.ContextWithCommonTimeout(t.Context(), t)
-	require.ErrorIs(t, r.reconnect(ctx, errReconnect, oldStream), context.DeadlineExceeded)
+	ctx, cancelWait := context.WithCancel(t.Context())
+	defer cancelWait()
+	wait := waitContext{Context: ctx, beforeDone: func() {
+		// The initial lookup also reads Done before reconnect closes the old stream.
+		if oldStreamClosedForReconnect {
+			cancelWait()
+		}
+	}}
+	require.ErrorIs(t, r.reconnect(wait, errReconnect, oldStream), context.Canceled)
 	require.Zero(t, connections.Load(), "the old stream still has a pending session update")
 	report.resume()
 	require.NoError(t, r.reconnect(t.Context(), errReconnect, oldStream))
 	require.EqualValues(t, 1, connections.Load())
 	require.NoError(t, xtest.Receive(t, oldStreamClosed, "old stream shutdown"))
+}
+
+type waitContext struct {
+	context.Context //nolint:containedctx // Observe a caller beginning a context-aware wait.
+
+	beforeDone func()
+}
+
+func (c waitContext) Done() <-chan struct{} {
+	c.beforeDone()
+
+	return c.Context.Done()
 }
 
 type pausedSessionEnd struct {

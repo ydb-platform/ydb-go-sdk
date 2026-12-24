@@ -814,7 +814,7 @@ func TestTopicPartitionSessionGaugeSharesReaderNameWithCounters(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = db.Close(context.Background()) })
 			labels := map[string]string{
-				"endpoint": db.Endpoint(), "database": db.Name(), "topic": "/local/orders",
+				"endpoint": db.Endpoint(), "database": db.Name(), "topic": topicSessionServerPath,
 				"consumer": "workers", "reader_name": readerName,
 			}
 			gaugeKey := registry.key(gaugeName, labels)
@@ -872,7 +872,7 @@ func TestTopicPartitionSessionGaugeDuringConcurrentClose(t *testing.T) {
 			resumeStart()
 			require.NoError(t, xtest.Receive(t, closed, "reader closed"))
 			labels := map[string]string{
-				"endpoint": db.Endpoint(), "database": db.Name(), "topic": "/local/orders",
+				"endpoint": db.Endpoint(), "database": db.Name(), "topic": topicSessionServerPath,
 				"consumer": "workers", "reader_name": "orders-reader",
 			}
 			require.Equal(t, map[string]float64{registry.key(metricName, labels): 0}, registry.series(metricName))
@@ -888,7 +888,7 @@ func TestTopicPartitionSessionGaugeReleasesDriverWithRetainedMessage(t *testing.
 	runtime.GC()
 	require.True(t, driver.Value() == nil, "keeping a topic message must allow its closed driver to be collected")
 	require.ErrorIs(t, message.Context().Err(), context.Canceled)
-	require.Equal(t, "/local/orders", message.Topic())
+	require.Equal(t, topicSessionServerPath, message.Topic())
 	data, err := io.ReadAll(message)
 	require.NoError(t, err)
 	require.Equal(t, "m", string(data))
@@ -1304,6 +1304,9 @@ func (h topicSessionHandler) OnReadMessages(context.Context, *topiclistener.Read
 	return nil
 }
 
+// The server path is deliberately non-canonical to detect normalization of metric labels.
+const topicSessionServerPath = "/local//orders"
+
 // topicSessionServer opens one partition session with one message per stream and breaks the first stream
 // when breakFirst is closed.
 type topicSessionServer struct {
@@ -1329,7 +1332,10 @@ func (s *topicSessionServer) StreamRead(stream Ydb_Topic_V1.TopicService_StreamR
 		Status: Ydb.StatusIds_SUCCESS,
 		ServerMessage: &Ydb_Topic.StreamReadMessage_FromServer_StartPartitionSessionRequest{
 			StartPartitionSessionRequest: &Ydb_Topic.StreamReadMessage_StartPartitionSessionRequest{
-				PartitionSession: &Ydb_Topic.StreamReadMessage_PartitionSession{PartitionSessionId: session, Path: "/local/orders"},
+				PartitionSession: &Ydb_Topic.StreamReadMessage_PartitionSession{
+					PartitionSessionId: session,
+					Path:               topicSessionServerPath,
+				},
 				PartitionOffsets: &Ydb_Topic.OffsetsRange{End: 1},
 			},
 		},

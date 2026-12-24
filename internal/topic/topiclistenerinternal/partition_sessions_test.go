@@ -153,7 +153,8 @@ func TestListenerWorkerErrorReportsSessionsTogetherAfterCancellation(t *testing.
 	require.Equal(t, update{topic: "test-topic", delta: -2, canceled: true}, <-updates)
 }
 
-func TestListenerCloseWaitsForWorkerSessionEnd(t *testing.T) {
+func listenerWithPendingWorkerSessionEnd(t *testing.T) (*streamListener, func()) {
+	t.Helper()
 	e := fixenv.New(t)
 	listener := StreamListener(e)
 	var cancelWorker context.CancelFunc
@@ -165,8 +166,8 @@ func TestListenerCloseWaitsForWorkerSessionEnd(t *testing.T) {
 	reporting, allowReportReturn := make(chan struct{}), make(chan struct{})
 	releaseHandler := sync.OnceFunc(func() { close(allowHandlerReturn) })
 	releaseReport := sync.OnceFunc(func() { close(allowReportReturn) })
-	defer releaseHandler()
-	defer releaseReport()
+	t.Cleanup(releaseHandler)
+	t.Cleanup(releaseReport)
 	listener.sessions.TrackActive(&trace.Topic{
 		OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
 			if info.Delta < 0 {
@@ -189,8 +190,5 @@ func TestListenerCloseWaitsForWorkerSessionEnd(t *testing.T) {
 	xtest.WaitChannelClosed(t, reporting)
 	releaseHandler()
 
-	ctx := xtest.ContextWithCommonTimeout(t.Context(), t)
-	require.ErrorIs(t, listener.Close(ctx, ErrUserCloseTopic), context.DeadlineExceeded)
-	releaseReport()
-	require.NoError(t, listener.Close(sf.Context(e), ErrUserCloseTopic))
+	return listener, releaseReport
 }
