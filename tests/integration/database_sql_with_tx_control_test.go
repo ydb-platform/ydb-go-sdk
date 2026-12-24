@@ -157,18 +157,25 @@ func TestDatabaseSqlWithTxControl(t *testing.T) {
 					require.ErrorIs(t, err, query.ErrOptionNotForTxExecute)
 
 					var value int
+					commitCtx := ctx
 					matching := ydb.WithTxControl(ctx, tx.SerializableReadWriteTxControl())
 					err = sqlTx.QueryRowContext(matching, "SELECT 1").Scan(&value)
 					if allowMatching {
 						require.NoError(t, err)
 						require.Equal(t, 1, value)
+						commitCtx = matching
 					} else {
 						require.ErrorIs(t, err, query.ErrOptionNotForTxExecute)
 					}
 
-					_, err = sqlTx.ExecContext(ydb.WithCommitTxContext(ctx), "SELECT 1")
+					if _, err = sqlTx.ExecContext(ydb.WithCommitTxContext(commitCtx), "SELECT 1"); err != nil {
+						return err
+					}
 
-					return err
+					_, err = sqlTx.ExecContext(ctx, "SELECT 1")
+					require.ErrorContains(t, err, "execute on completed transaction")
+
+					return nil
 				}, retry.WithIdempotent(true), retry.WithLazyTx(mode.lazy), retry.WithTxOptions(&sql.TxOptions{
 					Isolation: sql.LevelSerializable,
 				})))
