@@ -93,14 +93,15 @@ func TestSelectActiveEndpointsFillsFromFallbackPriority(t *testing.T) {
 }
 
 func TestSelectActiveEndpointsUsesBestDuplicatePriority(t *testing.T) {
-	endpoints := activeSetEndpoints(1, 2)
+	endpoints := activeSetEndpoints(1, 2, 3)
 	endpoints = append(endpoints, endpoints[0])
 	priorities := activeSetPriorities(endpoints)
 	priorities[0].Priority = 2
 	priorities[1].Priority = 1
+	priorities[2].Priority = 1
 
-	selected, _ := selectActiveEndpoints(t, nil, endpoints, priorities, 1, noShuffle)
-	require.Equal(t, endpoints[:1], selected)
+	selected, _ := selectActiveEndpoints(t, nil, endpoints, priorities, 2, noShuffle)
+	require.Equal(t, endpoints[:2], selected)
 }
 
 func TestSelectActiveEndpointsReplacesBannedConnections(t *testing.T) {
@@ -168,39 +169,40 @@ func TestSelectActiveEndpointsRandomizesNewCandidates(t *testing.T) {
 }
 
 func TestActiveExcludedPinDoesNotConsumeSelectionSlot(t *testing.T) {
-	endpoints := activeSetEndpoints(1, 2)
+	endpoints := activeSetEndpoints(1, 2, 3)
 	priorities := activeSetPriorities(endpoints)
-	priorities[1].Excluded = true
-	pinned := testBalancerConn(t, endpoints[1], false)
+	priorities[2].Excluded = true
+	pinned := testBalancerConn(t, endpoints[2], false)
 	pinned.priority.Excluded = true
 	pinned.InFlight.Add(1)
 	previous := makeConnectionsState([]*balancerConn{pinned})
 
 	for _, shuffle := range []func(int, func(int, int)){noShuffle, reverseShuffle} {
-		selected, got := selectActiveEndpoints(t, previous, endpoints, priorities, 1, shuffle)
-		require.Equal(t, endpoints[:1], selected)
-		require.Equal(t, priorities[:1], got)
+		selected, got := selectActiveEndpoints(t, previous, endpoints, priorities, 2, shuffle)
+		require.ElementsMatch(t, endpoints[:2], selected)
+		require.ElementsMatch(t, priorities[:2], got)
 	}
 }
 
 func TestSelectActiveEndpointsDoesNotTreatPinnedOverflowAsSticky(t *testing.T) {
-	endpoints := activeSetEndpoints(1, 2, 3)
+	endpoints := activeSetEndpoints(1, 2, 3, 4)
 	overflow := testBalancerConn(t, endpoints[0], false)
-	active := testBalancerConn(t, endpoints[1], false)
+	first := testBalancerConn(t, endpoints[1], false)
+	second := testBalancerConn(t, endpoints[2], false)
 	overflow.InFlight.Add(1)
 	b := &Balancer{
-		policy:  policy.WithMaxConnections(policy.Policy{}, 1),
+		policy:  policy.WithMaxConnections(policy.Policy{}, 2),
 		shuffle: reverseShuffle,
 	}
-	previous := b.makeConnectionsState(nil, []*balancerConn{overflow, active})
-	require.Same(t, active, previous.Next())
+	previous := b.makeConnectionsState(nil, []*balancerConn{overflow, first, second})
+	require.Equal(t, []*balancerConn{second, first}, previous.snapshot.Load().active)
 
 	selected, _ := selectActiveEndpoints(
 		t, previous,
-		endpoints, activeSetPriorities(endpoints), 1, noShuffle,
+		endpoints, activeSetPriorities(endpoints), 2, noShuffle,
 	)
 
-	require.Equal(t, []endpoint.Endpoint{endpoints[1]}, selected)
+	require.Equal(t, endpoints[1:3], selected)
 }
 
 func selectActiveEndpoints(

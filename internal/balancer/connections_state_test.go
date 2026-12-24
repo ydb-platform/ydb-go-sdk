@@ -67,17 +67,20 @@ func TestConnectionsStateByNodeID(t *testing.T) {
 
 func TestConnectionsStatePinUsesDiscoveryOrder(t *testing.T) {
 	ctx := t.Context()
-	cfg := config.New(config.WithBalancer(policy.WithMaxConnections(policy.Policy{}, 1)))
+	cfg := config.New(config.WithBalancer(policy.WithMaxConnections(policy.Policy{}, 2)))
 	balancer := newTestBalancer(t, cfg)
 	balancer.shuffle = noShuffle
 	a := endpoint.New("node-a:2135", endpoint.WithID(1))
 	b := endpoint.New("node-b:2135", endpoint.WithID(1))
+	c := endpoint.New("node-c:2135", endpoint.WithID(2))
 	pin := endpoint.WithNodeID(ctx, a.NodeID(), endpoint.WithFallback(false))
 
-	require.NoError(t, balancer.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{a, b}, ""))
+	require.NoError(t, balancer.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{a, c, b}, ""))
+	balancer.connections().intN = func(int) int { return 0 }
 	selected, err := balancer.nextConn(pin)
 	require.NoError(t, err)
 	require.Equal(t, b.Key(), selected.Endpoint().Key())
+	require.NotContains(t, balancer.connections().snapshot.Load().active, selected)
 
 	require.True(t, balancer.markBanned(selected))
 	_, err = balancer.nextConn(pin)
@@ -86,7 +89,7 @@ func TestConnectionsStatePinUsesDiscoveryOrder(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, a.Key(), active.Endpoint().Key())
 
-	require.NoError(t, balancer.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{b, a}, ""))
+	require.NoError(t, balancer.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{b, c, a}, ""))
 	selected, err = balancer.nextConn(pin)
 	require.NoError(t, err)
 	require.Equal(t, a.Key(), selected.Endpoint().Key())
@@ -152,7 +155,7 @@ func TestDiscoveryRetainsActivePinnedStream(t *testing.T) {
 	go func() { _ = server.Serve(lis) }()
 	t.Cleanup(server.Stop)
 
-	p := policy.WithMaxConnections(policy.Policy{}, 1)
+	p := policy.WithMaxConnections(policy.Policy{}, 2)
 	cfg := config.New(
 		config.WithBalancer(p),
 		config.WithGrpcOptions(
@@ -167,7 +170,8 @@ func TestDiscoveryRetainsActivePinnedStream(t *testing.T) {
 
 	node1 := endpoint.New("node1:2135", endpoint.WithID(1))
 	node2 := endpoint.New("node2:2135", endpoint.WithID(2))
-	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{node1, node2}, ""))
+	node3 := endpoint.New("node3:2135", endpoint.WithID(3))
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{node1, node3, node2}, ""))
 
 	streamCtx, stopStream := context.WithCancel(endpoint.WithNodeID(ctx, 2, endpoint.WithFallback(false)))
 	defer stopStream()
@@ -179,9 +183,12 @@ func TestDiscoveryRetainsActivePinnedStream(t *testing.T) {
 
 	original := b.connections().connByNodeID[2]
 	require.EqualValues(t, 1, original.InFlight.Load())
+	require.NotContains(t, b.connections().snapshot.Load().active, original)
 
 	updatedAt := node2.LastUpdated().Add(time.Minute)
-	refreshed := []endpoint.Endpoint{node1, node2.Copy(endpoint.WithLastUpdated(updatedAt), endpoint.WithLoadFactor(0.5))}
+	refreshed := []endpoint.Endpoint{
+		node1, node3, node2.Copy(endpoint.WithLastUpdated(updatedAt), endpoint.WithLoadFactor(0.5)),
+	}
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, refreshed, ""))
 
 	next := b.connections().connByNodeID[2]
@@ -192,7 +199,8 @@ func TestDiscoveryRetainsActivePinnedStream(t *testing.T) {
 	require.Equal(t, float32(0.5), next.Endpoint().LoadFactor())
 	require.Zero(t, original.Endpoint().LoadFactor())
 	require.EqualValues(t, 1, next.InFlight.Load())
-	require.EqualValues(t, 1, b.connections().Next().Endpoint().NodeID())
+	require.NotContains(t, b.connections().snapshot.Load().active, next)
+	require.Contains(t, []uint32{1, 3}, b.connections().Next().Endpoint().NodeID())
 
 	healthServer.SetServingStatus("", healthpb.HealthCheckResponse_NOT_SERVING)
 	status, err = stream.Recv()

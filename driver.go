@@ -379,6 +379,10 @@ func New(ctx context.Context, opts ...Option) (_ *Driver, err error) { //nolint:
 	return d, nil
 }
 
+var errInvalidConnectionLimit = errors.New(
+	"balancers.WithMaxConnections does not support 1. Use balancers.SingleConn() or set a limit of at least 2",
+)
+
 //nolint:cyclop, nonamedreturns, funlen
 func driverFromOptions(ctx context.Context, opts ...Option) (_ *Driver, err error) {
 	ctx, driverCtxCancel := xcontext.WithCancel(xcontext.ValueOnly(ctx))
@@ -450,6 +454,9 @@ func driverFromOptions(ctx context.Context, opts ...Option) (_ *Driver, err erro
 		}
 	}
 	d.config = config.New(d.options...)
+	if d.metaBalancer.balancer == nil && d.config.Balancer().MaxConnections() == 1 {
+		return nil, xerrors.WithStackTrace(errInvalidConnectionLimit)
+	}
 
 	return d, nil
 }
