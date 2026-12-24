@@ -14,7 +14,6 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/coordination"
 	"github.com/ydb-platform/ydb-go-sdk/v3/discovery"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer"
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer/policy"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn/gtrace"
 	internalCoordination "github.com/ydb-platform/ydb-go-sdk/v3/internal/coordination"
@@ -380,6 +379,10 @@ func New(ctx context.Context, opts ...Option) (_ *Driver, err error) { //nolint:
 	return d, nil
 }
 
+var errInvalidConnectionLimit = errors.New(
+	"balancers.WithMaxConnections does not support 1. Use balancers.SingleConn() or set a limit of at least 2",
+)
+
 //nolint:cyclop, nonamedreturns, funlen
 func driverFromOptions(ctx context.Context, opts ...Option) (_ *Driver, err error) {
 	ctx, driverCtxCancel := xcontext.WithCancel(xcontext.ValueOnly(ctx))
@@ -451,10 +454,8 @@ func driverFromOptions(ctx context.Context, opts ...Option) (_ *Driver, err erro
 		}
 	}
 	d.config = config.New(d.options...)
-	if d.metaBalancer.balancer == nil {
-		if err = policy.Validate(d.config.Balancer()); err != nil {
-			return nil, xerrors.WithStackTrace(err)
-		}
+	if d.metaBalancer.balancer == nil && d.config.Balancer().MaxConnections() == 1 {
+		return nil, xerrors.WithStackTrace(errInvalidConnectionLimit)
 	}
 
 	return d, nil

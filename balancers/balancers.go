@@ -33,9 +33,9 @@ func SingleConn() policy.Policy {
 // [WithNodeID] can select an endpoint outside the active set. The driver
 // creates a gRPC channel on first use and retains it while discovery lists
 // the endpoint. The number of channels can therefore exceed the limit.
+// Zero disables the limit. Negative values are treated as zero.
 //
-// Pass -1 to remove any limit previously set on p.
-// When creating a balancer, ydb.Open and Driver.With reject other values below 2.
+// When creating a balancer, ydb.Open and Driver.With reject a limit of 1.
 // WithSharedBalancer uses the parent's balancer and ignores the local limit.
 // For one connection use [SingleConn].
 func WithMaxConnections(p policy.Policy, maxConnections int) policy.Policy {
