@@ -63,31 +63,33 @@ func (c *PartitionSessionStorage) WaitForSessionUpdates(ctx context.Context) err
 }
 
 func (c *PartitionSessionStorage) Add(session *PartitionSession) error {
-	tracer, err := c.add(session)
+	active := c.active
+	var tracer *trace.Topic
+	var err error
+
+	c.m.Lock()
+	c.initNeedLock()
+	if _, ok := c.sessions[session.StreamPartitionSessionID]; ok {
+		err = xerrors.WithStackTrace(fmt.Errorf("session id already existed: %v", session.StreamPartitionSessionID))
+	} else {
+		c.sessions[session.StreamPartitionSessionID] = &sessionInfo{Session: session}
+		if active != nil {
+			active.m.Lock()
+			tracer = active.tracer
+			if tracer != nil {
+				session.active.Store(active)
+				active.pending++
+			}
+			active.m.Unlock()
+		}
+	}
+	c.m.Unlock()
+
 	if tracer != nil {
-		c.active.reportStart(tracer, session)
+		active.reportStart(tracer, session)
 	}
 
 	return err
-}
-
-func (c *PartitionSessionStorage) add(session *PartitionSession) (*trace.Topic, error) {
-	c.m.Lock()
-	defer c.m.Unlock()
-
-	c.initNeedLock()
-
-	if _, ok := c.sessions[session.StreamPartitionSessionID]; ok {
-		return nil, xerrors.WithStackTrace(fmt.Errorf("session id already existed: %v", session.StreamPartitionSessionID))
-	}
-	c.sessions[session.StreamPartitionSessionID] = &sessionInfo{Session: session}
-
-	var tracer *trace.Topic
-	if c.active != nil {
-		tracer = c.active.track(session)
-	}
-
-	return tracer, nil
 }
 
 func (c *PartitionSessionStorage) Get(id rawtopicreader.PartitionSessionID) (*PartitionSession, error) {
@@ -170,38 +172,19 @@ type activeSessions struct {
 	drained chan struct{}
 }
 
-func (a *activeSessions) track(session *PartitionSession) *trace.Topic {
-	a.m.Lock()
-	defer a.m.Unlock()
-
-	if a.tracer == nil {
-		return nil
-	}
-	session.active.Store(a)
-	a.pending++
-
-	return a.tracer
-}
-
 func (a *activeSessions) reportStart(tracer *trace.Topic, session *PartitionSession) {
 	defer a.finishReport()
 	a.report(tracer, session.Topic, 1)
-	if !a.countStart(session) {
+	a.m.Lock()
+	counted := a.tracer != nil && session.active.Load() == a
+	if counted {
+		session.activeCounted = true
+		a.counts[session.Topic]++
+	}
+	a.m.Unlock()
+	if !counted {
 		a.report(tracer, session.Topic, -1)
 	}
-}
-
-func (a *activeSessions) countStart(session *PartitionSession) bool {
-	a.m.Lock()
-	defer a.m.Unlock()
-
-	if a.tracer == nil || session.active.Load() != a {
-		return false
-	}
-	session.activeCounted = true
-	a.counts[session.Topic]++
-
-	return true
 }
 
 func (a *activeSessions) drop(session *PartitionSession) {

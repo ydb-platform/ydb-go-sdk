@@ -563,7 +563,6 @@ func TestTopicCounterDetails(t *testing.T) {
 				gtrace.TopicOnReaderDeliveredMessages(&tr, reader, "/orders", 1)
 				gtrace.TopicOnReaderReceivedBytes(&tr, reader, 1)
 				gtrace.TopicOnReaderSessionError(&tr, reader, false, errors.New("failure"))
-				gtrace.TopicOnReaderPartitionSessionsChanged(&tr, reader, "/orders", 1)
 				after := cfg.calls()
 				for _, name := range []string{
 					readerPrefix + "received_messages", readerPrefix + "delivered_messages", readerPrefix + "received_bytes",
@@ -572,7 +571,17 @@ func TestTopicCounterDetails(t *testing.T) {
 				}
 				name := readerPrefix + "session_errors"
 				require.Equal(t, listener && tc.listener, after[name] > before[name], name)
-				require.Greater(t, after["partition_session_count"], before["partition_session_count"])
+
+				gtrace.TopicOnReaderPartitionSessionsChanged(&tr, reader, "/orders", 1)
+				details = 0
+				gtrace.TopicOnReaderPartitionSessionsChanged(&tr, reader, "/orders", 1)
+				gtrace.TopicOnReaderPartitionSessionsChanged(&tr, reader, "/orders", -1)
+				details = tc.details
+				gtrace.TopicOnReaderPartitionSessionsChanged(&tr, reader, "/orders", -1)
+				gauges := cfg.gauges["custom_ydb_topic_reader_partition_session_count"].gauges
+				require.Len(t, gauges, 1)
+				require.Equal(t, []float64{1, 1, -1, -1}, gauges[0].adds)
+				gauges[0].adds = nil
 			}
 			before := cfg.calls()
 			writer := trace.TopicWriterInfo{Topic: "/orders"}
@@ -586,26 +595,6 @@ func TestTopicCounterDetails(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestTopicPartitionSessionGaugeStaysBalancedAcrossDetailChanges(t *testing.T) {
-	details := trace.DetailsAll
-	cfg := newTopicTestConfig(&details)
-	tr := topic(cfg, nil).bind(topicTestDriver(""))
-	for _, listener := range []bool{false, true} {
-		reader := trace.TopicReaderInfo{Listener: listener}
-		gtrace.TopicOnReaderPartitionSessionsChanged(&tr, reader, "/orders", 1)
-		details = 0
-		gtrace.TopicOnReaderPartitionSessionsChanged(&tr, reader, "/orders", 1)
-		gtrace.TopicOnReaderPartitionSessionsChanged(&tr, reader, "/orders", -1)
-		details = trace.DetailsAll
-		gtrace.TopicOnReaderPartitionSessionsChanged(&tr, reader, "/orders", -1)
-	}
-	var adds []float64
-	for _, gauge := range cfg.gauges["custom_ydb_topic_reader_partition_session_count"].gauges {
-		adds = append(adds, gauge.adds...)
-	}
-	require.Equal(t, []float64{1, 1, -1, -1, 1, 1, -1, -1}, adds)
 }
 
 func TestTopicDriversShareVectorsAndBindSeparateLabels(t *testing.T) {
@@ -628,6 +617,16 @@ func TestTopicDriversShareVectorsAndBindSeparateLabels(t *testing.T) {
 		{labels: topicLabels(labels, "database", "/first"), adds: []int64{100, 50}},
 		{labels: topicLabels(labels, "database", "/second"), adds: []int64{250}},
 	}, v.counters)
+
+	gtrace.TopicOnReaderPartitionSessionsChanged(&first, reader, "/orders", 1)
+	gtrace.TopicOnReaderPartitionSessionsChanged(&second, reader, "/orders", 1)
+	gtrace.TopicOnReaderPartitionSessionsChanged(&first, reader, "/orders", -1)
+	gauge := cfg.gauges["custom_ydb_topic_reader_partition_session_count"]
+	require.Equal(t, 1, gauge.registrations)
+	require.Equal(t, []*topicTestGauge{
+		{labels: topicLabels(labels, "database", "/first", "topic", "/orders"), adds: []float64{1, -1}},
+		{labels: topicLabels(labels, "database", "/second", "topic", "/orders"), adds: []float64{1}},
+	}, gauge.gauges)
 
 	writer := trace.TopicWriterInfo{Topic: "orders"}
 	gtrace.TopicOnWriterAcceptedMessages(&first, writer, 2, 20)
@@ -937,12 +936,6 @@ func (c topicTestConfig) calls() map[string]int {
 	for name, v := range c.vectors {
 		for _, counter := range v.counters {
 			calls[name] += len(counter.adds) + counter.incs
-		}
-	}
-	for name, v := range c.gauges {
-		name = strings.TrimPrefix(name, "custom_ydb_topic_reader_")
-		for _, gauge := range v.gauges {
-			calls[name] += len(gauge.adds)
 		}
 	}
 
