@@ -185,3 +185,14 @@ func WithLazyTx(lazyTx bool) options.DoTxOption {
 func AllowImplicitSessions() config.Option {
 	return config.AllowImplicitSessions()
 }
+
+// AllowMatchingTxControlInTx allows [WithTxControl] inside a transaction only
+// for a [BeginTx] with the original settings and no commit flag.
+// Pass ydb.WithQueryConfigOption(query.AllowMatchingTxControlInTx()) to ydb.Open.
+//
+// Deprecated: Set transaction settings at Begin or DoTx and remove [WithTxControl]
+// from queries in the transaction. Use [WithCommit] to commit with the last query.
+// Will be removed after June 2027.
+func AllowMatchingTxControlInTx() config.Option {
+	return config.AllowMatchingTxControlInTx()
+}

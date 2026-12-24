@@ -31,7 +31,8 @@ type Config struct {
 	sessionIddleTimeToLive time.Duration
 	poolWarmUpSize         int
 
-	allowImplicitSessions bool
+	allowImplicitSessions  bool
+	allowMatchingTxControl bool
 
 	lazyTx              bool
 	defaultIdempotent   bool
@@ -92,6 +93,10 @@ func (c *Config) PoolName() string {
 
 func (c *Config) AllowImplicitSessions() bool {
 	return c.allowImplicitSessions
+}
+
+func (c *Config) AllowMatchingTxControlInTx() bool {
+	return c.allowMatchingTxControl
 }
 
 func (c *Config) PoolSessionUsageLimit() uint64 {

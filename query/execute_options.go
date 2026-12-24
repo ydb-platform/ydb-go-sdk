@@ -36,8 +36,9 @@ func WithParameters(parameters params.Parameters) ExecuteOption {
 
 // WithTxControl selects a transaction for a query. Repeated controls must
 // have the same selector, transaction settings and commit flag.
-// Within a transaction, only a BeginTx control matching the original settings
-// without a commit flag is allowed. Use [WithCommit] to commit with the query.
+// By default, queries inside a transaction, including a lazy one, reject
+// WithTxControl with [ErrOptionNotForTxExecute]. Set the mode at Begin or DoTx
+// and use [WithCommit] to commit with the query.
 func WithTxControl(txControl *tx.Control) ExecuteOption {
 	return options.WithTxControl(txControl)
 }

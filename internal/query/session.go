@@ -9,6 +9,7 @@ import (
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/arrow"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/options"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/result"
@@ -31,10 +32,18 @@ type (
 		databaseIdentity         *querytimestamp.Identity
 		trace                    *trace.Query
 		lazyTx                   bool
+		allowMatchingTxControl   bool
 		defaultArrowDecoder      arrow.Decoder
 		streamResultCloseTimeout time.Duration
 	}
 )
+
+func (s *Session) applyConfig(cfg *config.Config) {
+	s.lazyTx = cfg.LazyTx()
+	s.allowMatchingTxControl = cfg.AllowMatchingTxControlInTx()
+	s.databaseIdentity = cfg.DatabaseIdentity()
+	s.defaultArrowDecoder = cfg.DefaultArrowDecoder()
+}
 
 func (s *Session) withDefaultExecuteOptions(opts ...options.Execute) []options.Execute {
 	if s.defaultArrowDecoder == nil {

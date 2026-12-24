@@ -801,9 +801,7 @@ func CreateSession(ctx context.Context, cc grpc.ClientConnInterface, cfg *config
 			return nil, xerrors.WithStackTrace(err)
 		}
 
-		s.lazyTx = cfg.LazyTx()
-		s.databaseIdentity = cfg.DatabaseIdentity()
-		s.defaultArrowDecoder = cfg.DefaultArrowDecoder()
+		s.applyConfig(cfg)
 
 		return s, nil
 	})
@@ -866,9 +864,7 @@ func newWithQueryServiceClient(ctx context.Context,
 				return nil, xerrors.WithStackTrace(err)
 			}
 
-			s.lazyTx = cfg.LazyTx()
-			s.databaseIdentity = cfg.DatabaseIdentity()
-			s.defaultArrowDecoder = cfg.DefaultArrowDecoder()
+			s.applyConfig(cfg)
 
 			return s, nil
 		}),

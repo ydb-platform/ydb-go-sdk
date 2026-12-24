@@ -112,6 +112,9 @@ func WithQueryMode(ctx context.Context, mode QueryMode) context.Context {
 //
 // Allowed the table.TransactionControl and the query.TransactionControl
 // table.TransactionControl and query.TransactionControl are the type aliases to internal tx.Control
+//
+// With Query Service, calls inside an sql.Tx reject non-nil controls by default.
+// Set the isolation level at BeginTx and use [WithCommitTxContext] to commit with a query.
 func WithTxControl(ctx context.Context, txControl *tx.Control) context.Context {
 	return tx.WithTxControl(ctx, txControl)
 }

@@ -217,12 +217,12 @@ func ExecuteSettings(opts ...Execute) *executeSettings {
 	return &settings
 }
 
-func (s *executeSettings) ApplyTxOption(opt Execute, begin tx.Settings) bool {
-	if _, ok := opt.(ExecuteNoTx); ok {
-		return false
-	}
+func (s *executeSettings) ApplyTxOption(opt Execute, begin tx.Settings, allowMatching bool) bool {
 	opt.applyExecuteOption(s)
 	if s.txControlSet && s.snapshot == nil {
+		if !allowMatching {
+			return false
+		}
 		s.compareTxControl(tx.NewControl(tx.BeginTx(begin...)), s.txControl)
 	}
 

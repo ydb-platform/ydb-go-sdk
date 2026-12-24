@@ -318,6 +318,7 @@ func TestTransactionUsesSettingsFromBegin(t *testing.T) {
 			}
 
 			s := newTestSessionWithClient("s", rpc, open != "Begin")
+			s.allowMatchingTxControl = true
 			mode := &testTxMode{TransactionOption: query.WithSerializableReadWrite()}
 			next := query.WithSnapshotReadOnly()
 			applications := 0
@@ -344,6 +345,37 @@ func TestTransactionUsesSettingsFromBegin(t *testing.T) {
 	}
 }
 
+func TestTransactionRejectsTxControlByDefault(t *testing.T) {
+	type wrapped struct{ query.ExecuteOption }
+	mode := &testTxMode{
+		TransactionOption: query.WithSerializableReadWrite(),
+		after:             func() { t.Fatal("unexpected evaluation of transaction settings") },
+	}
+	match := query.WithTxControl(query.SerializableReadWriteTxControl())
+	for _, id := range []string{tx.LazyTxID, "open"} {
+		tr := &Transaction{
+			LazyID:     tx.ID(id),
+			s:          newTestSessionWithClient("s", NewMockQueryServiceClient(gomock.NewController(t)), false),
+			txSettings: query.TxSettings(query.WithSerializableReadWrite()),
+		}
+		for _, opts := range [][]query.ExecuteOption{
+			{match},
+			{wrapped{match}},
+			{match, query.WithCommit()},
+			{query.WithCommit(), match},
+			{query.WithTxControl(nil)},
+			{query.WithTxControl(query.ImplicitTxControl())},
+			{query.WithTxControl(query.TxControl(query.WithTxID(id)))},
+			{query.WithTxControl(query.TxControl(query.BeginTx(mode)))},
+		} {
+			err := tr.Exec(t.Context(), "SELECT 1", opts...)
+			require.ErrorIs(t, err, query.ErrOptionNotForTxExecute)
+			require.ErrorContains(t, err, "query.AllowMatchingTxControlInTx()")
+			require.Equal(t, id, tr.ID())
+		}
+	}
+}
+
 func TestTransactionExecuteWithWrappedTxControl(t *testing.T) {
 	type wrapped struct{ query.ExecuteOption }
 	type noTx struct {
@@ -356,6 +388,7 @@ func TestTransactionExecuteWithWrappedTxControl(t *testing.T) {
 		s:          newTestSessionWithClient("s", NewMockQueryServiceClient(gomock.NewController(t)), false),
 		txSettings: query.TxSettings(query.WithSerializableReadWrite()),
 	}
+	transaction.s.allowMatchingTxControl = true
 	begin := query.WithTxControl(query.SerializableReadWriteTxControl())
 	current := query.WithTxControl(query.TxControl(query.WithTxID(transaction.ID())))
 	_, err := transaction.executeSettings(nil, current)
@@ -371,7 +404,7 @@ func TestTransactionExecuteWithWrappedTxControl(t *testing.T) {
 		require.ErrorIs(t, transaction.Exec(t.Context(), "SELECT 1", opts...), query.ErrOptionNotForTxExecute)
 	}
 
-	lazy := &Transaction{s: newTestSession("s"), txSettings: transaction.txSettings}
+	lazy := &Transaction{s: transaction.s, txSettings: transaction.txSettings}
 	commit := query.WithCommit()
 	for _, tt := range []struct {
 		opts       []query.ExecuteOption
@@ -403,6 +436,7 @@ func TestTransactionExecuteSettingsWithSharedOnlineMode(t *testing.T) {
 		mode := &Ydb_Query.OnlineModeSettings{}
 		settings := query.TxSettings(testOnlineMode{mode: mode, allow: allow})
 		s := newTestSessionWithClient("s", NewMockQueryServiceClient(gomock.NewController(t)), true)
+		s.allowMatchingTxControl = true
 		tr, err := s.Begin(t.Context(), settings)
 		require.NoError(t, err)
 
@@ -431,6 +465,7 @@ func TestLazyTransactionUsesCheckedCommitFlag(t *testing.T) {
 			})).Return(stream, nil)
 
 			s := newTestSessionWithClient("s", client, true)
+			s.allowMatchingTxControl = true
 			tr := &Transaction{s: s, txSettings: query.TxSettings(query.WithSerializableReadWrite())}
 			mode := &testTxMode{TransactionOption: query.WithSerializableReadWrite()}
 			control := query.TxControl(query.BeginTx(mode))

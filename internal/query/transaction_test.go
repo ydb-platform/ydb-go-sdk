@@ -559,6 +559,13 @@ func TestTransactionOnBeforeCommitWithError(t *testing.T) {
 }
 
 func TestTransactionExecuteSettingsWithTxControl(t *testing.T) {
+	compatSession := func(e fixenv.Env) *Session {
+		s := SessionOverGrpcMock(e)
+		s.allowMatchingTxControl = true
+
+		return s
+	}
+
 	t.Run("MatchingTxControlWithLazyTx", func(t *testing.T) {
 		e := fixenv.New(t)
 		// Create a transaction without setting its ID (lazy transaction)
@@ -567,7 +574,7 @@ func TestTransactionExecuteSettingsWithTxControl(t *testing.T) {
 				// Don't set the ID, keep it as LazyTxID
 				return id
 			}(),
-			s:          SessionOverGrpcMock(e),
+			s:          compatSession(e),
 			txSettings: query.TxSettings(query.WithSerializableReadWrite()),
 		}
 
@@ -592,7 +599,7 @@ func TestTransactionExecuteSettingsWithTxControl(t *testing.T) {
 				// Don't set the ID, keep it as LazyTxID
 				return id
 			}(),
-			s:          SessionOverGrpcMock(e),
+			s:          compatSession(e),
 			txSettings: query.TxSettings(query.WithSerializableReadWrite()),
 		}
 
@@ -613,7 +620,7 @@ func TestTransactionExecuteSettingsWithTxControl(t *testing.T) {
 				// Don't set the ID, keep it as LazyTxID
 				return id
 			}(),
-			s:          SessionOverGrpcMock(e),
+			s:          compatSession(e),
 			txSettings: query.TxSettings(query.WithSerializableReadWrite()),
 		}
 
@@ -635,7 +642,7 @@ func TestTransactionExecuteSettingsWithTxControl(t *testing.T) {
 
 				return id
 			}(),
-			s:          SessionOverGrpcMock(e),
+			s:          compatSession(e),
 			txSettings: query.TxSettings(query.WithSerializableReadWrite()),
 		}
 
@@ -661,7 +668,7 @@ func TestTransactionExecuteSettingsWithTxControl(t *testing.T) {
 
 				return id
 			}(),
-			s:          SessionOverGrpcMock(e),
+			s:          compatSession(e),
 			txSettings: query.TxSettings(query.WithSerializableReadWrite()),
 		}
 
@@ -683,7 +690,7 @@ func TestTransactionExecuteSettingsWithTxControl(t *testing.T) {
 
 				return id
 			}(),
-			s:          SessionOverGrpcMock(e),
+			s:          compatSession(e),
 			txSettings: query.TxSettings(query.WithSnapshotReadOnly()),
 		}
 

@@ -272,8 +272,18 @@ func (tx *Transaction) executeSettings(opts ...options.Execute) (_ executeSettin
 		if opt == nil {
 			return nil, xerrors.WithStackTrace(errNilOption)
 		}
-		if !settings.ApplyTxOption(opt, tx.txSettings) {
+		if _, forbidden := opt.(options.ExecuteNoTx); forbidden {
 			return nil, xerrors.WithStackTrace(fmt.Errorf("%T: %w", opt, ErrOptionNotForTxExecute))
+		}
+		if !settings.ApplyTxOption(opt, tx.txSettings, tx.s.allowMatchingTxControl) {
+			if tx.s.allowMatchingTxControl {
+				return nil, xerrors.WithStackTrace(fmt.Errorf("%w: WithTxControl requires a matching BeginTx "+
+					"without CommitTx", ErrOptionNotForTxExecute))
+			}
+
+			return nil, xerrors.WithStackTrace(fmt.Errorf("%w: remove WithTxControl from queries in a transaction "+
+				"or pass ydb.WithQueryConfigOption(query.AllowMatchingTxControlInTx()) to ydb.Open for matching settings",
+				ErrOptionNotForTxExecute))
 		}
 	}
 	settings.BindTx(tx.ID(), tx.txSettings)
