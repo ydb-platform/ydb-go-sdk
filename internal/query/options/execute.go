@@ -222,6 +222,29 @@ func ExecuteSettings(opts ...Execute) *executeSettings {
 	return &settings
 }
 
+func (s *executeSettings) ApplyTxOption(opt Execute) bool {
+	switch opt.(type) {
+	case *TxControlOption:
+		// Compare with the transaction's BeginTx just like a wrapped WithTxControl.
+	case ExecuteNoTx:
+		return false
+	}
+	opt.applyExecuteOption(s)
+
+	return !s.txConflict
+}
+
+func (s *executeSettings) BindTx(id string) {
+	if id != tx.LazyTxID {
+		s.txControl = tx.NewControl(tx.WithTxID(id))
+		s.snapshot = nil
+	}
+	if len(s.commitControls) > 0 {
+		control := *s.txControl
+		s.txControl = tx.WithCommit(&control)
+	}
+}
+
 func (s *executeSettings) TxControl() TxControl {
 	return TxControl{Control: s.txControl, snapshot: s.snapshot}
 }

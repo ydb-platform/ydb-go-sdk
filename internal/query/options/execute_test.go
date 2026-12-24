@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Query"
 	"google.golang.org/grpc"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/params"
@@ -280,59 +279,4 @@ func TestWithResultFormatArrow(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, called)
 	require.Nil(t, ExecuteSettings(WithResultFormatArrow(decoder), WithResultFormatArrow(nil)).ArrowDecoder())
-}
-
-func TestRepeatedTxOptionsUseComparedSettings(t *testing.T) {
-	mode := &Ydb_Query.OnlineModeSettings{}
-	shared := func(allow bool) tx.SettingsOption {
-		return sharedOnlineMode{mode: mode, allow: allow}
-	}
-	control := func(opt tx.SettingsOption) Execute {
-		return WithTxControl(tx.NewControl(tx.BeginTx(opt), tx.CommitTx()))
-	}
-	settings := func(opt tx.SettingsOption) DoTxOption {
-		return WithTxSettings(tx.NewSettings(opt))
-	}
-	for _, allow := range []bool{false, true} {
-		a, b := shared(allow), shared(!allow)
-		require.True(t, ExecuteSettings(control(a), control(b)).HasTxConflict())
-		require.True(t, ParseDoTxOpts(nil, settings(a), settings(b)).HasTxConflict())
-	}
-
-	online := tx.WithOnlineReadOnly()
-	exec := ExecuteSettings(control(shared(false)), control(online))
-	doTx := ParseDoTxOpts(nil, settings(shared(false)), settings(online))
-	require.False(t, exec.HasTxConflict())
-	require.False(t, doTx.HasTxConflict())
-	require.PanicsWithValue(t, "query transaction settings cannot be used with Table Service", func() {
-		doTx.TxSettings().ToYdbTableSettings()
-	})
-	require.True(t, ParseDoTxOpts(nil, settings(online), settings(shared(true)), settings(online)).HasTxConflict())
-
-	mode.AllowInconsistentReads = true
-	for range 2 {
-		req := exec.TxControl().ToYdbQueryTransactionControl()
-		require.NotNil(t, req.GetBeginTx().GetOnlineReadOnly())
-		require.False(t, req.GetBeginTx().GetOnlineReadOnly().GetAllowInconsistentReads())
-		require.True(t, req.GetCommitTx())
-		req.GetBeginTx().TxMode = nil
-		req.CommitTx = false
-
-		begin := doTx.TxSettings().ToYdbQuerySettings()
-		require.NotNil(t, begin.GetOnlineReadOnly())
-		require.False(t, begin.GetOnlineReadOnly().GetAllowInconsistentReads())
-		begin.TxMode = nil
-	}
-}
-
-type sharedOnlineMode struct {
-	tx.SettingsOption
-
-	mode  *Ydb_Query.OnlineModeSettings
-	allow bool
-}
-
-func (opt sharedOnlineMode) ApplyQueryTxSettingsOption(settings *Ydb_Query.TransactionSettings) {
-	opt.mode.AllowInconsistentReads = opt.allow
-	settings.TxMode = &Ydb_Query.TransactionSettings_OnlineReadOnly{OnlineReadOnly: opt.mode}
 }

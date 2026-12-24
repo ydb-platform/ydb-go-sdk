@@ -250,24 +250,53 @@ func TestConflictingDoTxSettings(t *testing.T) {
 
 func TestTransactionExecuteWithWrappedTxControl(t *testing.T) {
 	type wrapped struct{ query.ExecuteOption }
+	type noTx struct {
+		query.ExecuteOption
+		options.ExecuteNoTx
+	}
 
 	transaction := &Transaction{
-		LazyID: tx.ID("open"),
-		s:      newTestSessionWithClient("s", NewMockQueryServiceClient(gomock.NewController(t)), false),
+		LazyID:     tx.ID("open"),
+		s:          newTestSessionWithClient("s", NewMockQueryServiceClient(gomock.NewController(t)), false),
+		txSettings: query.TxSettings(query.WithSerializableReadWrite()),
 	}
-	for _, control := range []*query.TransactionControl{
-		query.TxControl(query.WithTxID("other"), query.CommitTx()),
-		nil,
+	begin := query.WithTxControl(query.SerializableReadWriteTxControl())
+	current := query.WithTxControl(query.TxControl(query.WithTxID(transaction.ID())))
+	_, err := transaction.executeSettings(nil, current)
+	require.ErrorIs(t, err, errNilOption)
+	for _, opts := range [][]query.ExecuteOption{
+		{begin, wrapped{current}},
+		{noTx{ExecuteOption: begin}},
+		{current, nil},
+		{wrapped{current}},
+		{wrapped{query.WithTxControl(query.TxControl(query.WithTxID("other"), query.CommitTx()))}},
+		{wrapped{query.WithTxControl(nil)}},
 	} {
-		err := transaction.Exec(t.Context(), "SELECT 1", wrapped{query.WithTxControl(control)})
-		require.ErrorIs(t, err, query.ErrOptionNotForTxExecute)
+		require.ErrorIs(t, transaction.Exec(t.Context(), "SELECT 1", opts...), query.ErrOptionNotForTxExecute)
+	}
+
+	commit := query.WithCommit()
+	for _, tt := range []struct {
+		opts       []query.ExecuteOption
+		wantCommit bool
+	}{
+		{[]query.ExecuteOption{begin, wrapped{begin}}, false},
+		{[]query.ExecuteOption{commit, begin, wrapped{begin}}, true},
+		{[]query.ExecuteOption{wrapped{begin}, begin, commit}, true},
+	} {
+		settings, err := transaction.executeSettings(tt.opts...)
+		require.NoError(t, err)
+		req, _, err := executeQueryRequest("s", "SELECT 1", settings, options.ResultSetsTypeOrdered)
+		require.NoError(t, err)
+		require.Equal(t, transaction.ID(), req.GetTxControl().GetTxId())
+		require.Equal(t, tt.wantCommit, req.GetTxControl().GetCommitTx())
 	}
 
 	lazy := &Transaction{
 		s:          newTestSession("s"),
-		txSettings: query.TxSettings(query.WithSerializableReadWrite()),
+		txSettings: transaction.txSettings,
 	}
-	settings, err := lazy.executeSettings(wrapped{query.WithTxControl(query.SerializableReadWriteTxControl())})
+	settings, err := lazy.executeSettings(wrapped{begin})
 	require.NoError(t, err)
 	control := settings.TxControl().ToYdbQueryTransactionControl()
 	require.NotNil(t, control.GetBeginTx().GetSerializableReadWrite())
@@ -314,6 +343,54 @@ func TestRepeatedTxControlCommit(t *testing.T) {
 		require.Equal(t, tt.want, req.GetTxControl().GetCommitTx())
 		require.False(t, control.Commit())
 		require.False(t, secondControl.Commit())
+	}
+}
+
+func TestRepeatedTxOptionsUseComparedSettings(t *testing.T) {
+	mode := &Ydb_Query.OnlineModeSettings{}
+	shared := func(allow bool) query.TransactionOption {
+		return testOnlineMode{mode: mode, allow: allow}
+	}
+	control := func(opt query.TransactionOption) query.ExecuteOption {
+		return query.WithTxControl(query.TxControl(query.BeginTx(opt), query.CommitTx()))
+	}
+	settings := func(opt query.TransactionOption) options.DoTxOption {
+		return query.WithTxSettings(query.TxSettings(opt))
+	}
+	for _, allow := range []bool{false, true} {
+		a, b := shared(allow), shared(!allow)
+		require.True(t, options.ExecuteSettings(control(a), control(b)).HasTxConflict())
+		require.True(t, options.ParseDoTxOpts(nil, settings(a), settings(b)).HasTxConflict())
+	}
+
+	last := &testOnlineMode{mode: &Ydb_Query.OnlineModeSettings{}}
+	exec := options.ExecuteSettings(control(shared(false)), control(last))
+	doTx := options.ParseDoTxOpts(nil, settings(shared(false)), settings(last))
+	require.False(t, exec.HasTxConflict())
+	require.False(t, doTx.HasTxConflict())
+
+	online := query.WithOnlineReadOnly()
+	require.True(t, options.ParseDoTxOpts(nil, settings(online), settings(shared(true)), settings(online)).HasTxConflict())
+
+	mode.AllowInconsistentReads = true
+	last.allow = true
+	last.mode.AllowInconsistentReads = true
+	for range 2 {
+		req, _, err := executeQueryRequest("s", "SELECT 1", exec, options.ResultSetsTypeOrdered)
+		require.NoError(t, err)
+		txControl := req.GetTxControl()
+		require.NotNil(t, txControl.GetBeginTx().GetOnlineReadOnly())
+		require.False(t, txControl.GetBeginTx().GetOnlineReadOnly().GetAllowInconsistentReads())
+		require.True(t, txControl.GetCommitTx())
+		txControl.GetBeginTx().GetOnlineReadOnly().AllowInconsistentReads = true
+		txControl.GetBeginTx().TxMode = nil
+		txControl.CommitTx = false
+
+		begin := doTx.TxSettings().ToYdbQuerySettings()
+		require.NotNil(t, begin.GetOnlineReadOnly())
+		require.False(t, begin.GetOnlineReadOnly().GetAllowInconsistentReads())
+		begin.GetOnlineReadOnly().AllowInconsistentReads = true
+		begin.TxMode = nil
 	}
 }
 
