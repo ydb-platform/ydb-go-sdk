@@ -263,98 +263,29 @@ func TestQueryTxControlValidation(t *testing.T) {
 	})
 
 	t.Run("ReadOnlyTransactions", func(t *testing.T) {
-		t.Run("Client", func(t *testing.T) {
-			t.Run("SnapshotReadOnly", func(t *testing.T) {
-				// Read-only transactions should work without CommitTx
-				result, err := db.Query().Query(ctx, "SELECT 1",
-					query.WithTxControl(query.TxControl(
-						query.BeginTx(query.WithSnapshotReadOnly()),
-						// No CommitTx needed for read-only
-					)),
-				)
-				require.NoError(t, err)
-				defer func() { _ = result.Close(ctx) }()
+		for _, tc := range []struct {
+			name string
+			mode query.TransactionOption
+		}{
+			{"SnapshotReadOnly", query.WithSnapshotReadOnly()},
+			{"StaleReadOnly", query.WithStaleReadOnly()},
+			{"OnlineReadOnly", query.WithOnlineReadOnly()},
+		} {
+			begin := query.WithTxControl(query.TxControl(query.BeginTx(tc.mode)))
+			t.Run("Client/"+tc.name, func(t *testing.T) {
+				_, err := db.Query().Query(ctx, "SELECT 1", begin)
+				require.ErrorIs(t, err, query.ErrTxControlWithoutCommit)
+				require.NoError(t, db.Query().Exec(ctx, "SELECT 1", begin, query.WithCommit()))
 			})
-
-			t.Run("StaleReadOnly", func(t *testing.T) {
-				// Read-only transactions should work without CommitTx
-				result, err := db.Query().Query(ctx, "SELECT 1",
-					query.WithTxControl(query.TxControl(
-						query.BeginTx(query.WithStaleReadOnly()),
-						// No CommitTx needed for read-only
-					)),
-				)
-				require.NoError(t, err)
-				defer func() { _ = result.Close(ctx) }()
-			})
-
-			t.Run("OnlineReadOnly", func(t *testing.T) {
-				// Read-only transactions should work without CommitTx
-				result, err := db.Query().Query(ctx, "SELECT 1",
-					query.WithTxControl(query.TxControl(
-						query.BeginTx(query.WithOnlineReadOnly()),
-						// No CommitTx needed for read-only
-					)),
-				)
-				require.NoError(t, err)
-				defer func() { _ = result.Close(ctx) }()
-			})
-		})
-
-		t.Run("Session", func(t *testing.T) {
-			t.Run("SnapshotReadOnly", func(t *testing.T) {
-				// Read-only transactions should work without CommitTx
+			t.Run("Session/"+tc.name, func(t *testing.T) {
 				err := db.Query().Do(ctx, func(ctx context.Context, s query.Session) error {
-					result, err := s.Query(ctx, "SELECT 1",
-						query.WithTxControl(query.TxControl(
-							query.BeginTx(query.WithSnapshotReadOnly()),
-							// No CommitTx needed for read-only
-						)),
-					)
-					if err != nil {
-						return err
-					}
-					defer func() { _ = result.Close(ctx) }()
-					return nil
+					_, err := s.Query(ctx, "SELECT 1", begin)
+					require.ErrorIs(t, err, query.ErrTxControlWithoutCommit)
+
+					return s.Exec(ctx, "SELECT 1", begin, query.WithCommit())
 				})
 				require.NoError(t, err)
 			})
-
-			t.Run("StaleReadOnly", func(t *testing.T) {
-				// Read-only transactions should work without CommitTx
-				err := db.Query().Do(ctx, func(ctx context.Context, s query.Session) error {
-					result, err := s.Query(ctx, "SELECT 1",
-						query.WithTxControl(query.TxControl(
-							query.BeginTx(query.WithStaleReadOnly()),
-							// No CommitTx needed for read-only
-						)),
-					)
-					if err != nil {
-						return err
-					}
-					defer func() { _ = result.Close(ctx) }()
-					return nil
-				})
-				require.NoError(t, err)
-			})
-
-			t.Run("OnlineReadOnly", func(t *testing.T) {
-				// Read-only transactions should work without CommitTx
-				err := db.Query().Do(ctx, func(ctx context.Context, s query.Session) error {
-					result, err := s.Query(ctx, "SELECT 1",
-						query.WithTxControl(query.TxControl(
-							query.BeginTx(query.WithOnlineReadOnly()),
-							// No CommitTx needed for read-only
-						)),
-					)
-					if err != nil {
-						return err
-					}
-					defer func() { _ = result.Close(ctx) }()
-					return nil
-				})
-				require.NoError(t, err)
-			})
-		})
+		}
 	})
 }

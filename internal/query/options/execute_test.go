@@ -163,6 +163,17 @@ func TestExecuteSettings(t *testing.T) {
 	}
 }
 
+func TestBeginTxWithoutCommit(t *testing.T) {
+	begin := WithTxControl(tx.NewControl(tx.BeginTx(tx.WithSnapshotReadOnly())))
+	id := WithTxControl(tx.NewControl(tx.WithTxID("a")))
+	for _, opts := range [][]Execute{{begin}, {begin, begin}} {
+		require.True(t, ExecuteSettings(opts...).TxControl().IsBeginTxWithoutCommit())
+		require.False(t, ExecuteSettings(append(opts, WithCommit())...).TxControl().IsBeginTxWithoutCommit())
+	}
+	require.False(t, ExecuteSettings(id).TxControl().IsBeginTxWithoutCommit())
+	require.False(t, ExecuteSettings(id, id).TxControl().IsBeginTxWithoutCommit())
+}
+
 func TestWithCommitWithoutTxControl(t *testing.T) {
 	var settings *executeSettings
 	require.NotPanics(t, func() {
