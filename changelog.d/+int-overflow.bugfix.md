@@ -1,0 +1,1 @@
+Fixed silent truncation of `int` and `uint` arguments of `database/sql` queries. They still bind as `Int32` and `Uint32`, but a value that does not fit into 32 bits now returns an error. Use `int64` or `uint64` for such values
