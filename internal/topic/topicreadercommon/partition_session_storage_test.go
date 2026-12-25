@@ -66,8 +66,8 @@ func TestPartitionSessionStorageReportsEachActiveSessionOnce(t *testing.T) {
 	require.ElementsMatch(t, []trace.TopicReaderPartitionSessionsInfo{
 		delta("topic", -2), delta("other", -1),
 	}, take())
-	active := other.active.Load()
-	require.True(t, active == nil || active.tracer == nil, "a retained session must release the tracer")
+	active := other.tracking.owner.Load()
+	require.True(t, active == nil || active.report == nil, "a retained session must release the tracer")
 
 	other.Close()
 	releaseActiveIndex(&storage)
@@ -123,10 +123,15 @@ func TestPartitionSessionCloseAndReleaseReportOnce(t *testing.T) {
 
 			waitCtx, cancel := context.WithCancel(t.Context())
 			cancel()
-			require.ErrorIs(t, storage.WaitForSessionUpdates(waitCtx), context.Canceled)
+			waitErr := storage.WaitForFinalSessionCounts(waitCtx)
+			if tc.releaseFirst {
+				require.ErrorIs(t, waitErr, context.Canceled, "the final per-topic report is still running")
+			} else {
+				require.NoError(t, waitErr, "an individual session end does not delay stream reporting")
+			}
 			resumeEnd()
 			xtest.WaitChannelClosed(t, firstDone)
-			require.NoError(t, storage.WaitForSessionUpdates(waitCtx))
+			require.NoError(t, storage.WaitForFinalSessionCounts(waitCtx))
 			require.Len(t, updates, 2)
 			require.Equal(t, []int{1, -1}, []int{<-updates, <-updates})
 		})
@@ -182,10 +187,10 @@ func TestPartitionSessionEndDuringStartPublication(t *testing.T) {
 			}()
 			xtest.WaitChannelClosed(t, ended)
 			require.Len(t, updates, 0, "ending a session must not publish before its start")
-			waitCtx, cancel := context.WithCancel(t.Context())
-			cancel()
 			if tc.stopsTracking {
-				require.ErrorIs(t, storage.WaitForSessionUpdates(waitCtx), context.Canceled)
+				waitCtx, cancel := context.WithCancel(t.Context())
+				cancel()
+				require.NoError(t, storage.WaitForFinalSessionCounts(waitCtx), "no session start has finished reporting")
 			}
 
 			resumeStart()
@@ -194,14 +199,12 @@ func TestPartitionSessionEndDuringStartPublication(t *testing.T) {
 			require.Equal(t, []int{1, -1}, []int{<-updates, <-updates})
 			if tc.stopsTracking {
 				require.NoError(t, session.Context().Err(), "session cancellation belongs to the stream")
-				require.NoError(t, storage.WaitForSessionUpdates(waitCtx))
 			}
 		})
 	}
 }
 
 func releaseActiveIndex(storage *PartitionSessionStorage) {
-	if report := storage.DetachActiveIndex(); report != nil {
-		report()
-	}
+	storage.StopSessionTracking()
+	storage.ReportStoppedSessions()
 }

@@ -10,7 +10,9 @@ func WithTraces(config Config) ydb.Option {
 	if config == nil {
 		return nil
 	}
-	root := config
+	rootWithDescriptors, _ := config.(RegistryWithDescriptors)
+	rootWithGaugeDescriptors, _ := config.(RegistryWithGaugeDescriptors)
+	root := topicDescriptors{counters: rootWithDescriptors, gauges: rootWithGaugeDescriptors}
 	config = config.WithSystem("ydb")
 
 	return ydb.MergeOptions(

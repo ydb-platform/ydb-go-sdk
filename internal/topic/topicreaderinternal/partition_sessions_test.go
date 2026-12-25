@@ -56,7 +56,7 @@ func TestStreamReaderReportsEachPartitionSessionOnce(t *testing.T) {
 	}
 }
 
-func TestReaderCloseWaitsForPartitionSessionUpdate(t *testing.T) {
+func TestReaderCloseWaitsForFinalSessionCounts(t *testing.T) {
 	tracer := &trace.Topic{}
 	stream, report := newStreamWithPausedSessionEnd(t, tracer)
 	defer report.resume()
@@ -70,7 +70,7 @@ func TestReaderCloseWaitsForPartitionSessionUpdate(t *testing.T) {
 	go func() { firstClose <- reader.Close(canceled) }()
 	xtest.WaitChannelClosed(t, report.started)
 	cancel()
-	require.ErrorIs(t, xtest.Receive(t, firstClose, "first Close with a pending session update"), context.Canceled)
+	require.ErrorIs(t, xtest.Receive(t, firstClose, "first Close during final session reporting"), context.Canceled)
 	require.ErrorIs(t, reader.Close(canceled), context.Canceled)
 
 	report.resume()
@@ -78,7 +78,7 @@ func TestReaderCloseWaitsForPartitionSessionUpdate(t *testing.T) {
 	select {
 	case <-report.finished:
 	default:
-		t.Fatal("Close returned before reporting the end of the session")
+		t.Fatal("Close returned before reporting final session counts")
 	}
 }
 
@@ -95,56 +95,7 @@ func TestReaderRepeatedCloseWithoutSessionMetrics(t *testing.T) {
 	require.NoError(t, (&Reader{reader: r}).Close(canceled))
 }
 
-func testReaderCloseWaitsForLateReplacementStream(t *testing.T) {
-	t.Helper()
-	tracer := &trace.Topic{}
-	oldStream, _ := newSessionMetricTestStream(t, &trace.Topic{})
-	replacement, report := newStreamWithPausedSessionEnd(t, tracer)
-	defer report.resume()
-	connecting, connectionCanceled, returnStream := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	deliver := sync.OnceFunc(func() { close(returnStream) })
-	defer deliver()
-	r := &readerReconnector{
-		streamVal: oldStream,
-		initDone:  true,
-		tracer:    tracer,
-		readerConnect: func(ctx context.Context) (batchedStreamReader, error) {
-			close(connecting)
-			select {
-			case <-ctx.Done():
-				close(connectionCanceled)
-			case <-t.Context().Done():
-				return nil, t.Context().Err()
-			}
-			<-returnStream
-
-			return replacement, nil
-		},
-		connectTimeout: value.InfiniteDuration,
-	}
-	r.initChannelsAndClock()
-	r.background.Start("reconnector", r.reconnectionLoop)
-	r.reconnectFromBadStream <- newReconnectRequest(oldStream, nil)
-	xtest.WaitChannelClosed(t, connecting)
-
-	reader := &Reader{reader: r}
-	canceled, cancel := context.WithCancel(t.Context())
-	cancel()
-	require.ErrorIs(t, reader.Close(canceled), context.Canceled)
-	xtest.WaitChannelClosed(t, connectionCanceled)
-
-	deliver()
-	xtest.WaitChannelClosed(t, report.started)
-	require.ErrorIs(t, replacement.ctx.Err(), context.Canceled)
-
-	// A successful Close waits for the late replacement's session end.
-	ctx := xtest.ContextWithCommonTimeout(t.Context(), t)
-	require.ErrorIs(t, reader.Close(ctx), context.DeadlineExceeded)
-	report.resume()
-	require.NoError(t, reader.Close(t.Context()))
-}
-
-func TestReaderReconnectWaitsForOldStreamSessionUpdate(t *testing.T) {
+func TestReaderReconnectWaitsForOldStreamFinalSessionCounts(t *testing.T) {
 	ctx, cancelWait := context.WithCancel(t.Context())
 	defer cancelWait()
 	tracer := &trace.Topic{
@@ -180,7 +131,7 @@ func TestReaderReconnectWaitsForOldStreamSessionUpdate(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, r.CloseWithError(context.Background(), errReaderClosed)) })
 
 	require.ErrorIs(t, r.reconnect(ctx, errReconnect, oldStream), context.Canceled)
-	require.Zero(t, connections.Load(), "the old stream still has a pending session update")
+	require.Zero(t, connections.Load(), "the old stream has yet to report final session counts")
 	report.resume()
 	require.NoError(t, r.reconnect(t.Context(), errReconnect, oldStream))
 	require.EqualValues(t, 1, connections.Load())

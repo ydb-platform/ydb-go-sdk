@@ -156,7 +156,7 @@ func TestListenerWorkerErrorReportsSessionsTogetherAfterCancellation(t *testing.
 	require.Equal(t, update{topic: "test-topic", delta: -2, canceled: true}, <-updates)
 }
 
-func listenerWithPendingWorkerSessionEnd(t *testing.T) (*streamListener, func()) {
+func listenerWithPendingWorkerSessionEnd(t *testing.T) (*streamListener, <-chan int, func()) {
 	t.Helper()
 	e := fixenv.New(t)
 	listener := StreamListener(e)
@@ -167,6 +167,7 @@ func listenerWithPendingWorkerSessionEnd(t *testing.T) (*streamListener, func())
 
 	started, allowHandlerReturn := make(chan struct{}), make(chan struct{})
 	reporting, allowReportReturn := make(chan struct{}), make(chan struct{})
+	deltas := make(chan int, 2)
 	releaseHandler := sync.OnceFunc(func() { close(allowHandlerReturn) })
 	releaseReport := sync.OnceFunc(func() { close(allowReportReturn) })
 	t.Cleanup(releaseHandler)
@@ -177,6 +178,7 @@ func listenerWithPendingWorkerSessionEnd(t *testing.T) (*streamListener, func())
 				close(reporting)
 				<-allowReportReturn
 			}
+			deltas <- info.Delta
 		},
 	}, listener.cfg.TopicReaderInfo)
 	listener.sessions = &sessions
@@ -194,5 +196,5 @@ func listenerWithPendingWorkerSessionEnd(t *testing.T) (*streamListener, func())
 	xtest.WaitChannelClosed(t, reporting)
 	releaseHandler()
 
-	return listener, releaseReport
+	return listener, deltas, releaseReport
 }

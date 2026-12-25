@@ -3,28 +3,28 @@
 package topiclistenerinternal
 
 import (
-	"context"
 	"testing"
 	"testing/synctest"
 
 	"github.com/stretchr/testify/require"
 )
 
-func TestListenerCloseWaitsForWorkerSessionEnd(t *testing.T) {
+func TestListenerCloseCanFinishWhileWorkerReportsSessionEnd(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		listener, releaseReport := listenerWithPendingWorkerSessionEnd(t)
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
+		listener, deltas, releaseReport := listenerWithPendingWorkerSessionEnd(t)
+		defer releaseReport()
+		require.Equal(t, 1, <-deltas)
 
 		closed := make(chan error, 1)
-		go func() { closed <- listener.Close(ctx, ErrUserCloseTopic) }()
+		go func() { closed <- listener.Close(t.Context(), ErrUserCloseTopic) }()
 		synctest.Wait()
-		require.Empty(t, closed, "Close returned while the session end was still being reported")
-
-		cancel()
-		require.ErrorIs(t, <-closed, context.Canceled)
+		require.Len(t, closed, 1, "Close should finish while an individual session end is still being reported")
+		require.NoError(t, <-closed)
+		require.Empty(t, deltas)
 
 		releaseReport()
-		require.NoError(t, listener.Close(t.Context(), ErrUserCloseTopic))
+		synctest.Wait()
+		require.Len(t, deltas, 1)
+		require.Equal(t, -1, <-deltas)
 	})
 }

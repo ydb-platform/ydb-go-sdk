@@ -857,8 +857,10 @@ func (r *topicStreamReaderImpl) CloseWithError(ctx context.Context, reason error
 	if !isFirstClose {
 		return nil
 	}
-	if report := r.sessionController.DetachActiveIndex(); report != nil {
-		r.backgroundWorkers.Start("report partition session ends", func(context.Context) { report() })
+	if r.sessionController.StopSessionTracking() {
+		r.backgroundWorkers.Start("report partition session ends", func(context.Context) {
+			r.sessionController.ReportStoppedSessions()
+		})
 	}
 
 	closeErr = r.committer.Close(ctx, reason)

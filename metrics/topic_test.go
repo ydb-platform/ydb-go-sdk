@@ -271,21 +271,54 @@ func TestWithTracesSelectsTopicDescriptorRegistry(t *testing.T) {
 		require.Equal(t, "{session}", root.gauges[gaugeName].unit)
 	})
 
-	t.Run("gauge descriptors need descriptor counters", func(t *testing.T) {
+	t.Run("root gauge descriptors with legacy counters", func(t *testing.T) {
 		root := topicTestDescriptors{newTopicTestConfig(&details)}
 		scoped := newTopicTestConfig(&details)
 		WithTraces(gaugeRootConfig{Config: scoped, RegistryWithGaugeDescriptors: root})
-		require.Empty(t, root.gauges)
-		require.Equal(t, []string{"endpoint", "database", "topic", "consumer", "reader_name"},
-			scoped.gauges["custom_ydb_ydb_topic_reader_partition_session_count"].names)
+
+		require.Contains(t, root.gauges, gaugeName)
+		require.Equal(t, "{session}", root.gauges[gaugeName].unit)
+		require.NotContains(t, scoped.gauges, "custom_ydb_ydb_topic_reader_partition_session_count")
+		require.Contains(t, scoped.vectors, "custom_ydb_ydb_topic_reader_session_errors")
 	})
+}
+
+func TestTopicDescriptorPartitionSessionGaugeWithLegacyCounters(t *testing.T) {
+	details := trace.TopicReaderMessageEvents
+	cfg := newTopicTestConfig(&details)
+	tr := topic(cfg, topicDescriptors{gauges: topicTestDescriptors{cfg}}).bind(topicTestDriver("/db"))
+	reader := trace.TopicReaderInfo{ReaderName: "orders-reader"}
+
+	gtrace.TopicOnReaderPartitionSessionsChanged(&tr, reader, "/orders", 1)
+	gtrace.TopicOnReaderReceivedMessages(&tr, reader, "/orders", 1)
+
+	const gaugeName = "ydb.topic.reader.partition_session.count"
+	require.Contains(t, cfg.gauges, gaugeName)
+	gauge := cfg.gauges[gaugeName]
+	require.Equal(t, []string{"endpoint", "database", "topic", "consumer", "reader.name"}, gauge.names)
+	require.Equal(t, []*topicTestGauge{{
+		labels: map[string]string{
+			"endpoint": "node:2135", "database": "/db", "topic": "/orders", "reader.name": "orders-reader",
+		},
+		adds: []float64{1},
+	}}, gauge.gauges)
+	requireTopicCounter(t, cfg, "custom_ydb_topic_reader_received_messages", "",
+		[]string{"endpoint", "database", "topic", "consumer", "reader_name"},
+		&topicTestCounter{
+			labels: map[string]string{
+				"endpoint": "node:2135", "database": "/db", "topic": "/orders",
+				"consumer": "", "reader_name": "orders-reader",
+			},
+			adds: []int64{1},
+		},
+	)
 }
 
 func TestTopicLegacyPartitionSessionGaugeWithDescriptorCounters(t *testing.T) {
 	details := trace.DetailsAll
 	cfg := newTopicTestConfig(&details)
 	root := topicTestCounterDescriptors{cfg, topicTestDescriptors{cfg}}
-	tr := topic(cfg, root).bind(topicTestDriver("/db"))
+	tr := topic(cfg, topicDescriptors{counters: root}).bind(topicTestDriver("/db"))
 
 	gtrace.TopicOnReaderPartitionSessionsChanged(&tr, trace.TopicReaderInfo{}, "/orders", 1)
 	gtrace.TopicOnReaderPartitionSessionsChanged(&tr, trace.TopicReaderInfo{}, "/orders", -1)
@@ -349,7 +382,7 @@ func TestTopicCounterRegistryContract(t *testing.T) {
 			writerDetails := trace.TopicWriterStreamEvents
 			writer := newTopicTestConfig(&writerDetails)
 			scopes := topicTestScopes{Config: cfg, reader: registry, writer: writer.withDescriptors(!tc.descriptors)}
-			tr := topic(scopes, nil).bind(topicTestDriver("a/../db"))
+			tr := topic(scopes, topicDescriptors{}).bind(topicTestDriver("a/../db"))
 			emitTopicContractEvents(tr)
 			require.Len(t, cfg.vectors, 4)
 
@@ -537,7 +570,7 @@ func TestTopicCounterDetails(t *testing.T) {
 	)
 	var details trace.Details
 	cfg := newTopicTestConfig(&details)
-	tr := topic(cfg, nil).bind(topicTestDriver(""))
+	tr := topic(cfg, topicDescriptors{}).bind(topicTestDriver(""))
 
 	for _, tc := range []struct {
 		name                   string
@@ -603,7 +636,7 @@ func TestTopicCounterDetails(t *testing.T) {
 func TestTopicDriversShareVectorsAndBindSeparateLabels(t *testing.T) {
 	details := trace.DetailsAll
 	cfg := newTopicTestConfig(&details)
-	vectors := topic(cfg, nil)
+	vectors := topic(cfg, topicDescriptors{})
 	first := vectors.bind(topicTestDriver("/first"))
 	second := vectors.bind(topicTestDriver("/second"))
 	require.Len(t, cfg.vectors, 7)
@@ -656,7 +689,7 @@ func TestTopicDriversShareVectorsAndBindSeparateLabels(t *testing.T) {
 func TestTopicMessageCountersBindOncePerSeries(t *testing.T) {
 	details := trace.TopicReaderMessageEvents | trace.TopicListenerStreamEvents
 	cfg := newTopicTestConfig(&details)
-	tr := topic(cfg, nil).bind(topicTestDriver(""))
+	tr := topic(cfg, topicDescriptors{}).bind(topicTestDriver(""))
 	v := cfg.vectors["custom_ydb_topic_reader_received_messages"]
 	gtrace.TopicOnReaderReceivedMessages(&tr, trace.TopicReaderInfo{}, "/a", 1)
 	gtrace.TopicOnReaderReceivedMessages(&tr, trace.TopicReaderInfo{ReaderName: "default"}, "/a", 2)
@@ -691,7 +724,7 @@ func TestWriterCountersShareBindingsForEquivalentTopicPaths(t *testing.T) {
 		t.Run(tc.database+" "+tc.label, func(t *testing.T) {
 			details := trace.TopicWriterStreamEvents
 			cfg := newTopicTestConfig(&details)
-			tr := topic(cfg, nil).bind(topicTestDriver(tc.database))
+			tr := topic(cfg, topicDescriptors{}).bind(topicTestDriver(tc.database))
 			for _, topic := range tc.topics {
 				for _, name := range []string{"", "default"} {
 					writer := trace.TopicWriterInfo{Topic: topic, WriterName: name}
@@ -715,7 +748,7 @@ func TestTopicCounterCacheKeepsBindingsWhenFull(t *testing.T) {
 	const topics = topicCounterCacheLimit + 1
 	details := trace.TopicReaderMessageEvents
 	cfg := newTopicTestConfig(&details)
-	tr := topic(cfg, nil).bind(topicTestDriver(""))
+	tr := topic(cfg, topicDescriptors{}).bind(topicTestDriver(""))
 	for _, count := range []int{1, 2} {
 		for i := range topics {
 			gtrace.TopicOnReaderReceivedMessages(&tr, trace.TopicReaderInfo{}, strconv.Itoa(i), count)

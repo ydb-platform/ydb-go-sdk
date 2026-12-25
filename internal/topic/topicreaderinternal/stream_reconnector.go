@@ -286,12 +286,12 @@ func (r *readerReconnector) CloseWithError(ctx context.Context, reason error) er
 
 	stream := xsync.WithRLock(&r.m, func() batchedStreamReader { return r.streamVal })
 
-	return waitForStreamSessionUpdates(ctx, stream)
+	return waitForStreamFinalSessionCounts(ctx, stream)
 }
 
-func waitForStreamSessionUpdates(ctx context.Context, stream batchedStreamReader) error {
+func waitForStreamFinalSessionCounts(ctx context.Context, stream batchedStreamReader) error {
 	if stream, ok := stream.(*topicStreamReaderImpl); ok {
-		return stream.sessionController.WaitForSessionUpdates(ctx)
+		return stream.sessionController.WaitForFinalSessionCounts(ctx)
 	}
 
 	return nil
@@ -407,7 +407,7 @@ func (r *readerReconnector) reconnect(ctx context.Context, reason error, oldRead
 
 	if oldReader != nil {
 		_ = oldReader.CloseWithError(ctx, xerrors.WithStackTrace(errReconnect))
-		if err = waitForStreamSessionUpdates(ctx, oldReader); err != nil {
+		if err = waitForStreamFinalSessionCounts(ctx, oldReader); err != nil {
 			return err
 		}
 	}
@@ -458,7 +458,7 @@ func (r *readerReconnector) reconnect(ctx context.Context, reason error, oldRead
 	if err != nil && newStream != nil {
 		_ = newStream.CloseWithError(ctx, err)
 		newStreamClose(err)
-		_ = waitForStreamSessionUpdates(xcontext.ValueOnly(ctx), newStream)
+		_ = waitForStreamFinalSessionCounts(xcontext.ValueOnly(ctx), newStream)
 	}
 
 	return err

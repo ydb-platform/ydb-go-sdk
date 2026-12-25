@@ -146,12 +146,10 @@ func (l *streamListener) Close(ctx context.Context, reason error) error {
 
 // finishClose performs the blocking shutdown work outside the goroutine that
 // initiated it. Its context retains caller values but not cancellation: Close uses
-// the caller context to bound its own wait, while cleanup continues until callbacks
-// and internal workers stop. After all resources are closed, finishClose records the
+// the caller context to bound its own wait, while cleanup continues until the
+// listener's workers stop. After all resources are closed, finishClose records the
 // final error and closes done so concurrent Close and WaitStop calls can proceed.
-func (l *streamListener) finishClose(
-	cleanupCtx context.Context, reason error, reportSessionEnds func(), workersToClose int,
-) {
+func (l *streamListener) finishClose(cleanupCtx context.Context, reason error, workersToClose int) {
 	logCtx := cleanupCtx
 	closeDone := gtrace.TopicOnListenerClose(l.tracer, &logCtx, l.listenerID, l.sessionID, reason)
 
@@ -165,9 +163,7 @@ func (l *streamListener) finishClose(
 		resErrors = append(resErrors, err)
 	}
 
-	if reportSessionEnds != nil {
-		reportSessionEnds()
-	}
+	l.sessions.ReportStoppedSessions()
 
 	// Canceling the listener also stops each partition worker. Its callback
 	// closes the worker asynchronously, because it may run in the worker itself.
@@ -184,7 +180,6 @@ func (l *streamListener) finishClose(
 		for _, session := range l.sessions.GetAll() {
 			session.Close()
 		}
-		_ = l.sessions.WaitForSessionUpdates(cleanupCtx)
 	}
 
 	var shutdownErr error
@@ -206,9 +201,9 @@ func (l *streamListener) goClose(ctx context.Context, reason error) empty.Chan {
 		if l.closing.CompareAndSwap(false, true) {
 			l.shutdownDone = make(empty.Chan)
 			cleanupCtx := xcontext.ValueOnly(ctx)
-			// Detach before a worker can publish an individual session end during shutdown.
-			reportSessionEnds := l.sessions.DetachActiveIndex()
-			go l.finishClose(cleanupCtx, reason, reportSessionEnds, len(l.workers))
+			// Freeze the counts before canceling workers can end individual sessions.
+			l.sessions.StopSessionTracking()
+			go l.finishClose(cleanupCtx, reason, len(l.workers))
 		}
 
 		return l.shutdownDone
