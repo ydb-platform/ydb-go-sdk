@@ -558,6 +558,28 @@ func TestTransactionOnBeforeCommitWithError(t *testing.T) {
 	require.ErrorIs(t, err, expectedErr)
 }
 
+func TestTransactionRejectsIsolation(t *testing.T) {
+	type wrapped struct{ query.ExecuteOption }
+
+	tx := &Transaction{
+		s:          newTestSessionWithClient("s", NewMockQueryServiceClient(gomock.NewController(t)), false),
+		txSettings: query.TxSettings(query.WithSnapshotReadOnly()),
+	}
+	for _, id := range []string{baseTx.LazyTxID, "open"} {
+		tx.SetTxID(id)
+		for _, allowMatching := range []bool{false, true} {
+			tx.s.allowMatchingTxControl = allowMatching
+			for _, opt := range []query.ExecuteOption{query.SnapshotRO, wrapped{query.SnapshotRO}} {
+				err := tx.Exec(t.Context(), "SELECT 1", opt)
+				require.ErrorIs(t, err, query.ErrOptionNotForTxExecute)
+				require.ErrorContains(t, err, "Set isolation at Begin or DoTx")
+				require.ErrorContains(t, err, "matching BeginTx and no CommitTx")
+				require.Equal(t, id, tx.ID())
+			}
+		}
+	}
+}
+
 func TestTransactionExecuteSettingsWithTxControl(t *testing.T) {
 	compatSession := func(e fixenv.Env) *Session {
 		s := SessionOverGrpcMock(e)

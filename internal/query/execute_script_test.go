@@ -17,6 +17,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xsync"
 	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
+	"github.com/ydb-platform/ydb-go-sdk/v3/query"
 )
 
 func TestClientExecuteScriptOperationParams(t *testing.T) {
@@ -48,13 +49,38 @@ func TestClientExecuteScriptOperationParams(t *testing.T) {
 
 	ctx := operation.WithCancelAfter(operation.WithTimeout(t.Context(), 5*time.Second), 3*time.Second)
 
-	op, err := c.ExecuteScript(ctx, "SELECT 1", time.Hour)
+	op, err := c.ExecuteScript(ctx, "SELECT 1", time.Hour,
+		query.WithResourcePool("first"),
+		query.WithTxControl(query.SnapshotReadOnlyTxControl()),
+		query.WithResourcePool("last"),
+	)
 	require.NoError(t, err)
 	require.Equal(t, "123", op.ID)
+	require.Equal(t, "last", request.GetPoolId())
 
 	params := request.GetOperationParams()
 	require.Equal(t, 5*time.Second, params.GetOperationTimeout().AsDuration())
 	require.Equal(t, 3*time.Second, params.GetCancelAfter().AsDuration())
 	// the server rejects a script execution request with the sync operation mode
 	require.Equal(t, Ydb_Operations.OperationParams_ASYNC, params.GetOperationMode())
+}
+
+func TestExecuteScriptRejectsIsolation(t *testing.T) {
+	c := testClient(t, NewMockQueryServiceClient(gomock.NewController(t)))
+	defer func() { _ = c.Close(t.Context()) }()
+
+	type wrapped struct{ query.ExecuteOption }
+
+	for _, opt := range []query.ExecuteOption{query.SnapshotRO, wrapped{query.SnapshotRO}} {
+		_, err := c.ExecuteScript(t.Context(), "SELECT 1", time.Hour, opt)
+		require.ErrorIs(t, err, errScriptIsolation)
+	}
+
+	mode := &testTxMode{
+		TransactionOption: query.WithSnapshotReadOnly(),
+		after:             func() { t.Fatal("unexpected evaluation of transaction settings") },
+	}
+	control := query.WithTxControl(query.TxControl(query.BeginTx(mode)))
+	_, err := c.ExecuteScript(t.Context(), "SELECT 1", time.Hour, control, wrapped{query.SnapshotRO})
+	require.ErrorIs(t, err, errScriptIsolation)
 }

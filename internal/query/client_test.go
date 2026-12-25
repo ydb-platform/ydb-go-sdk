@@ -90,6 +90,30 @@ func TestCreateSessionDoesNotRetryNonRetryableErrorAfterAttemptContextDeadline(t
 	require.True(t, xerrors.IsOperationError(err, Ydb.StatusIds_BAD_REQUEST))
 }
 
+func TestClientQueryRowSnapshotRO(t *testing.T) {
+	ctx := t.Context()
+	ctrl := gomock.NewController(t)
+	service := NewMockQueryServiceClient(ctrl)
+	stream := newExecuteQueryStreamMock(ctrl)
+	stream.EXPECT().Recv().Return(&Ydb_Query.ExecuteQueryResponsePart{
+		Status:    Ydb.StatusIds_SUCCESS,
+		ResultSet: &Ydb.ResultSet{Rows: []*Ydb.Value{{}}},
+	}, nil)
+	stream.EXPECT().Recv().Return(nil, io.EOF)
+	service.EXPECT().ExecuteQuery(gomock.Any(), gomock.Cond(func(v any) bool {
+		control := v.(*Ydb_Query.ExecuteQueryRequest).GetTxControl()
+
+		return control.GetBeginTx().GetSnapshotReadOnly() != nil && control.GetCommitTx()
+	})).Return(stream, nil)
+	client, err := newWithQueryServiceClient(ctx, service, nil, config.New(config.AllowImplicitSessions()))
+	require.NoError(t, err)
+	defer client.Close(ctx)
+
+	row, err := client.QueryRow(ctx, "SELECT 1", query.SnapshotRO)
+	require.NoError(t, err)
+	require.NotNil(t, row)
+}
+
 func TestClient(t *testing.T) {
 	ctx := t.Context()
 	t.Run("createSession", func(t *testing.T) {

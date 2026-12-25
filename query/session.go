@@ -19,6 +19,7 @@ type (
 		Executor
 		ArrowExecutor
 
+		// Begin starts a transaction with the given settings. To use an [Isolation], see [Begin].
 		Begin(ctx context.Context, txSettings TransactionSettings) (Transaction, error)
 	}
 	Stats = stats.QueryStats

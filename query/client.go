@@ -16,20 +16,20 @@ type (
 	Executor interface {
 		// Exec execute query without result
 		//
-		// Exec used by default:
-		// - DefaultTxControl
+		// For a standalone query, pass an [Isolation] such as [SerializableRW].
+		// By default, the server chooses the transaction mode.
 		Exec(ctx context.Context, sql string, opts ...ExecuteOption) error
 
 		// Query execute query with result
 		//
-		// Exec used by default:
-		// - DefaultTxControl
+		// For a standalone query, pass an [Isolation] such as [SnapshotRO].
+		// By default, the server chooses the transaction mode.
 		Query(ctx context.Context, sql string, opts ...ExecuteOption) (Result, error)
 
 		// QueryResultSet execute query and take the exactly single materialized result set from result
 		//
-		// Exec used by default:
-		// - DefaultTxControl
+		// For a standalone query, pass an [Isolation] such as [SnapshotRO].
+		// By default, the server chooses the transaction mode.
 		QueryResultSet(ctx context.Context, sql string, opts ...ExecuteOption) (ClosableResultSet, error)
 
 		// QueryRow execute query and take the exactly single row from exactly single result set from result
@@ -40,8 +40,8 @@ type (
 		// - ErrNoRows: when query returns no rows
 		// - ErrMoreThanOneRow: when query returns more than one row
 		//
-		// Exec used by default:
-		// - DefaultTxControl
+		// For a standalone query, pass an [Isolation] such as [SnapshotRO].
+		// By default, the server chooses the transaction mode.
 		QueryRow(ctx context.Context, sql string, opts ...ExecuteOption) (Row, error)
 	}
 	// Client defines API of query client
@@ -63,8 +63,8 @@ type (
 		//  - deadline was canceled or deadlined
 		//  - retry operation returned nil as error
 		//
-		// DoTx makes auto selector (with TransactionSettings, by default - SerializableReadWrite), commit and
-		// rollback (on error) of transaction.
+		// DoTx uses [SerializableRW] by default. Pass an [Isolation] such as [SnapshotRO]
+		// to select the mode for the entire transaction.
 		//
 		// If op TxOperation returns nil - transaction will be committed
 		// If op TxOperation return non nil - transaction will be rollback
@@ -73,21 +73,23 @@ type (
 
 		// Exec execute query without result
 		//
-		// Exec used by default:
-		// - DefaultTxControl
+		// For a standalone query, pass an [Isolation] such as [SerializableRW].
+		// By default, the server chooses the transaction mode.
 		Exec(ctx context.Context, sql string, opts ...ExecuteOption) error
 
 		// Query execute query with materialized result
 		//
 		// Warning: the large result from query will be materialized and can happened to "OOM killed" problem
 		//
-		// Exec used by default:
-		// - DefaultTxControl
+		// For a standalone query, pass an [Isolation] such as [SnapshotRO].
+		// By default, the server chooses the transaction mode.
 		Query(ctx context.Context, sql string, opts ...ExecuteOption) (Result, error)
 
 		// QueryResultSet is a helper which read all rows from first result set in result
 		//
 		// Warning: the large result set from query will be materialized and can happened to "OOM killed" problem
+		//
+		// Pass an [Isolation] such as [SnapshotRO] to override the server-selected transaction mode.
 		QueryResultSet(ctx context.Context, sql string, opts ...ExecuteOption) (ClosableResultSet, error)
 
 		// QueryRow is a helper which read only one row from first result set in result
@@ -98,9 +100,12 @@ type (
 		// - ErrNoRows: when query returns no rows
 		// - ErrMoreThanOneRow: when query returns more than one row
 		// - ErrMoreThanOneResultSet: when query returns more than one result set
+		//
+		// Pass an [Isolation] such as [SnapshotRO] to override the server-selected transaction mode.
 		QueryRow(ctx context.Context, sql string, opts ...ExecuteOption) (Row, error)
 
-		// ExecuteScript starts long executing script with polling results later
+		// ExecuteScript starts long executing script with polling results later.
+		// It returns an error if passed an [Isolation] option.
 		//
 		// Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
 		ExecuteScript(
@@ -169,8 +174,8 @@ func WithRetryBudget(b budget.Budget) options.RetryOptionsOption {
 }
 
 // WithLazyTx enables or disables lazy transactions for a specific DoTx call.
-// When enabled, Begin captures the transaction settings locally and the first
-// query creates the interactive transaction on the server.
+// When enabled, Begin captures the transaction settings locally. The first
+// operation that needs the transaction starts it on the server.
 //
 // Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
 func WithLazyTx(lazyTx bool) options.DoTxOption {
