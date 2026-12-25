@@ -1,3 +1,9 @@
+## v3.161.0
+
+### Features
+
+* Added experimental `query.Isolation` levels for Query Service calls, `DoTx` and the new `query.Begin` helper
+
 ## v3.160.3
 
 ### Bug fixes
