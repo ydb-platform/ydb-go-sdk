@@ -85,18 +85,20 @@ type PublicMessageContentUnmarshaler interface {
 }
 
 func createReader(decoders *MultiDecoder, codec rawtopiccommon.Codec, rawBytes []byte) oneTimeReader {
-	var maker readerMaker = func() io.Reader {
-		reader, err := decoders.Decode(codec, bytes.NewReader(rawBytes))
-		if err != nil {
-			reader = errorReader{
-				err: fmt.Errorf("failed to decode message with codec '%v': %w", codec, err),
-			}
-		}
+	return newOneTimeReader(func() io.Reader {
+		return decodeMessage(decoders, codec, rawBytes)
+	})
+}
 
-		return reader
+func decodeMessage(decoders *MultiDecoder, codec rawtopiccommon.Codec, rawBytes []byte) io.Reader {
+	reader, err := decoders.Decode(codec, bytes.NewReader(rawBytes))
+	if err != nil {
+		return errorReader{
+			err: fmt.Errorf("failed to decode message with codec '%v': %w", codec, err),
+		}
 	}
 
-	return newOneTimeReader(maker)
+	return reader
 }
 
 type errorReader struct {

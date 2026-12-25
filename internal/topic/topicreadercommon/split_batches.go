@@ -1,11 +1,16 @@
 package topicreadercommon
 
-import "github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicreader"
+import (
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicreader"
+	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
+)
 
 func ReadRawBatchesToPublicBatches(
 	msg *rawtopicreader.ReadResponse,
 	sessions *PartitionSessionStorage,
 	decoders *MultiDecoder,
+	tracer *trace.Topic,
+	reader trace.TopicReaderInfo,
 ) ([]*PublicBatch, error) {
 	batchesCount := 0
 	for i := range msg.PartitionData {
@@ -23,7 +28,7 @@ func ReadRawBatchesToPublicBatches(
 		}
 
 		for bIndex := range p.Batches {
-			batch, err := NewBatchFromStream(decoders, session, p.Batches[bIndex])
+			batch, err := NewBatchFromStream(decoders, session, p.Batches[bIndex], tracer, reader)
 			if err != nil {
 				return nil, err
 			}

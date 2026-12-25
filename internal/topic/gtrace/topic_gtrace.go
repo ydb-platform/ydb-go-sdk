@@ -4,6 +4,7 @@ package gtrace
 
 import (
 	"context"
+	"time"
 
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Topic"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
@@ -722,6 +723,23 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 	}
 	if h1, h2 := lhs.OnReaderDeliveredMessages, rhs.OnReaderDeliveredMessages; h1 != nil || h2 != nil {
 		ret.OnReaderDeliveredMessages = func(t trace.TopicReaderMessagesInfo) {
+			if options.panicCallback != nil {
+				defer func() {
+					if e := recover(); e != nil {
+						options.panicCallback(e)
+					}
+				}()
+			}
+			if h1 != nil {
+				h1(t)
+			}
+			if h2 != nil {
+				h2(t)
+			}
+		}
+	}
+	if h1, h2 := lhs.OnReaderMessageProcessed, rhs.OnReaderMessageProcessed; h1 != nil || h2 != nil {
+		ret.OnReaderMessageProcessed = func(t trace.TopicReaderMessageProcessedInfo) {
 			if options.panicCallback != nil {
 				defer func() {
 					if e := recover(); e != nil {
@@ -1737,6 +1755,13 @@ func onReaderDeliveredMessages(t *trace.Topic, t1 trace.TopicReaderMessagesInfo)
 	}
 	fn(t1)
 }
+func onReaderMessageProcessed(t *trace.Topic, t1 trace.TopicReaderMessageProcessedInfo) {
+	fn := t.OnReaderMessageProcessed
+	if fn == nil {
+		return
+	}
+	fn(t1)
+}
 func onReaderReceivedBytes(t *trace.Topic, t1 trace.TopicReaderReceivedBytesInfo) {
 	fn := t.OnReaderReceivedBytes
 	if fn == nil {
@@ -2373,6 +2398,17 @@ func TopicOnReaderDeliveredMessages(t *trace.Topic, reader trace.TopicReaderInfo
 	p.Topic = topic
 	p.MessagesCount = messagesCount
 	onReaderDeliveredMessages(t, p)
+}
+// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+func TopicOnReaderMessageProcessed(t *trace.Topic, reader trace.TopicReaderInfo, topic string, codec int32, processingDuration time.Duration, compressionDuration time.Duration, e error) {
+	var p trace.TopicReaderMessageProcessedInfo
+	p.Reader = reader
+	p.Topic = topic
+	p.Codec = codec
+	p.ProcessingDuration = processingDuration
+	p.CompressionDuration = compressionDuration
+	p.Error = e
+	onReaderMessageProcessed(t, p)
 }
 // Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 func TopicOnReaderReceivedBytes(t *trace.Topic, reader trace.TopicReaderInfo, bytesSize int) {

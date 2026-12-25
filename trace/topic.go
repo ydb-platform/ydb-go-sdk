@@ -2,6 +2,7 @@ package trace
 
 import (
 	"context"
+	"time"
 
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Topic"
 )
@@ -115,6 +116,8 @@ type (
 		OnReaderReceivedMessages func(TopicReaderMessagesInfo)
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnReaderDeliveredMessages func(TopicReaderMessagesInfo)
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnReaderMessageProcessed func(TopicReaderMessageProcessedInfo)
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnReaderReceivedBytes func(TopicReaderReceivedBytesInfo)
 		// OnReaderSessionError reports a listener session failure that leads to a retry or stop.
@@ -347,6 +350,19 @@ type (
 		Reader        TopicReaderInfo
 		Topic         string
 		MessagesCount int
+	}
+
+	// TopicReaderMessageProcessedInfo reports preparation and decompression of a compressed message.
+	// ProcessingDuration includes CompressionDuration and excludes time waiting for the application.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicReaderMessageProcessedInfo struct {
+		Reader              TopicReaderInfo
+		Topic               string
+		Codec               int32
+		ProcessingDuration  time.Duration
+		CompressionDuration time.Duration
+		Error               error
 	}
 
 	// TopicReaderReceivedBytesInfo reports the size of a read response, including data the SDK discards.

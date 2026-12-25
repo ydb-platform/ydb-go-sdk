@@ -790,6 +790,13 @@ func TestTopicStreamReaderImpl_ReadMessages(t *testing.T) {
 
 	xtest.TestManyTimesWithName(t, "ReadBatch", func(t testing.TB) {
 		e := newTopicReaderTestEnv(t)
+		info := trace.TopicReaderInfo{Consumer: "consumer", ReaderName: "reader"}
+		e.reader.cfg.TopicReaderInfo = info
+		var samples []trace.TopicReaderMessageProcessedInfo
+		e.reader.cfg.Trace.OnReaderMessageProcessed = func(sample trace.TopicReaderMessageProcessedInfo) {
+			samples = append(samples, sample)
+		}
+
 		e.Start()
 
 		compress := func(msg string) []byte {
@@ -1026,6 +1033,14 @@ func TestTopicStreamReaderImpl_ReadMessages(t *testing.T) {
 			require.NoError(t, err)
 			data = append(data, content)
 			topicreadercommon.MessageSetNilDataForTest(batch.Messages[i])
+		}
+
+		require.Len(t, samples, 2)
+		for _, sample := range samples {
+			require.Equal(t, info, sample.Reader)
+			require.Equal(t, "/test", sample.Topic)
+			require.Equal(t, int32(rawtopiccommon.CodecGzip), sample.Codec)
+			require.NoError(t, sample.Error)
 		}
 
 		require.Equal(t, expectedData, data)

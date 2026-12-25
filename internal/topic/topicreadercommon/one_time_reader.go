@@ -38,9 +38,13 @@ func (s *oneTimeReader) Read(p []byte) (n int, err error) {
 
 	n, err = s.reader.Read(p)
 	if err != nil {
+		timed, _ := s.reader.(*timedDecoder)
 		s.err = err
 		s.reader = nil
 		s.readerMaker = nil
+		if timed != nil {
+			timed.finish(err)
+		}
 	}
 
 	return n, err

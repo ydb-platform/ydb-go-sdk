@@ -817,7 +817,9 @@ func (r *topicStreamReaderImpl) onReadResponse(msg *rawtopicreader.ReadResponse)
 		onDone(err)
 	}()
 
-	batches, err2 := topicreadercommon.ReadRawBatchesToPublicBatches(msg, &r.sessionController, r.cfg.Decoders)
+	batches, err2 := topicreadercommon.ReadRawBatchesToPublicBatches(
+		msg, &r.sessionController, r.cfg.Decoders, r.cfg.Trace, r.cfg.TopicReaderInfo,
+	)
 	if err2 != nil {
 		return err2
 	}
