@@ -31,7 +31,7 @@ Choose the isolation level when you start the transaction.
 | Share a snapshot across reads in a callback | `client.DoTx(ctx, op, query.SnapshotRO)` |
 | Begin a read-write transaction and manage its lifetime explicitly | `query.Begin(ctx, session, query.SnapshotRW)` |
 
-For a standalone query, an explicit level starts and commits a transaction in one call.
+For a standalone query, an explicit level starts and commits a transaction in one `ExecuteQuery` request.
 Without one, the server chooses the mode. `DoTx` defaults to `query.SerializableRW`.
 Queries on an open transaction inherit its isolation level. Passing a level to them returns an error.
 

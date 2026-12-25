@@ -26,7 +26,7 @@ type (
 
 // Isolation selects a transaction mode for Query Service.
 // Pass it to Exec, Query, QueryRow, QueryResultSet or Session.QueryArrow to begin
-// and commit in one call, or to [Client.DoTx] for the entire transaction.
+// and commit in one ExecuteQuery request, or to [Client.DoTx] for the entire transaction.
 // Use [Begin] for manual transaction management. Queries in an open
 // transaction inherit its isolation level and reject an Isolation option.
 //
