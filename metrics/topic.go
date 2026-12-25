@@ -80,8 +80,10 @@ func (c *topicCounterCache) bind(key topicCounterKey, counter Counter) func(int6
 	return add
 }
 
-func withTopicMetrics(config Config, rootDescriptors RegistryWithDescriptors) ydb.Option {
-	vectors := topic(config, rootDescriptors)
+func withTopicMetrics(
+	config Config, rootDescriptors RegistryWithDescriptors, rootGaugeDescriptors RegistryWithGaugeDescriptors,
+) ydb.Option {
+	vectors := topic(config, rootDescriptors, rootGaugeDescriptors)
 
 	return func(ctx context.Context, d *ydb.Driver) error {
 		return ydb.WithTraceTopic(vectors.bind(d))(ctx, d)
@@ -122,7 +124,9 @@ func (s *topicMetricScope) counter(scope, name, unit string, labels ...string) C
 }
 
 // topic captures the registry configuration and binds a separate trace to each driver.
-func topic(config Config, rootDescriptors RegistryWithDescriptors) *topicCounterVectors {
+func topic(
+	config Config, rootDescriptors RegistryWithDescriptors, rootGaugeDescriptors RegistryWithGaugeDescriptors,
+) *topicCounterVectors {
 	topicConfig := config.WithSystem("topic")
 	reader := newTopicMetricScope(topicConfig, "reader", rootDescriptors)
 	writer := newTopicMetricScope(topicConfig, "writer", rootDescriptors)
@@ -133,6 +137,8 @@ func topic(config Config, rootDescriptors RegistryWithDescriptors) *topicCounter
 	vectors.delivered = reader.counter("delivered", "messages", "{message}", names...)
 	vectors.bytes = reader.counter("received", "bytes", "By",
 		endpointLabel, databaseLabel, consumerLabel, reader.nameLabel)
+	vectors.queued = reader.counter("commit", "queued", "{message}", names...)
+	vectors.acknowledged = reader.counter("commit", "acknowledged", "{message}", names...)
 	vectors.sessionErrors = reader.counter("session", "errors", "{error}", endpointLabel, databaseLabel, consumerLabel,
 		reader.nameLabel, "retry_decision", "status_code", reader.errorTypeLabel)
 
@@ -141,16 +147,141 @@ func topic(config Config, rootDescriptors RegistryWithDescriptors) *topicCounter
 	vectors.sendingBytes = writer.counter("sending", "bytes", "By", writerLabels...)
 	vectors.written = writer.counter("written", "messages", "{message}", writerLabels...)
 
+	gauges, ok := reader.config.(RegistryWithGaugeDescriptors)
+	if !ok {
+		gauges = rootGaugeDescriptors
+	}
+	vectors.gaugeReaderName, vectors.gaugeDescriptors = "reader_name", gauges != nil
+	if gauges != nil {
+		vectors.gaugeReaderName = "reader.name"
+		labels := []string{endpointLabel, databaseLabel, consumerLabel, vectors.gaugeReaderName}
+		vectors.bufferMessages = gauges.GaugeVecWithDescriptor(
+			"ydb.topic.reader.local_buffer.messages", "{message}", labels...,
+		)
+		vectors.creditBalance = gauges.GaugeVecWithDescriptor("ydb.topic.reader.credit_balance_bytes", "By", labels...)
+	} else {
+		labels := []string{endpointLabel, databaseLabel, consumerLabel, vectors.gaugeReaderName}
+		vectors.bufferMessages = reader.config.WithSystem("local_buffer").GaugeVec("messages", labels...)
+		vectors.creditBalance = reader.config.GaugeVec("credit_balance_bytes", labels...)
+	}
+
 	return &vectors
 }
 
 type topicCounterVectors struct {
 	reader, writer                            topicMetricScope
+	gaugeDescriptors                          bool
+	gaugeReaderName                           string
 	received, delivered, bytes, sessionErrors CounterVec
+	queued, acknowledged                      CounterVec
 	sending, sendingBytes, written            CounterVec
+	bufferMessages, creditBalance             GaugeVec
+}
+
+func (v *topicCounterVectors) bindCommitMetrics(driver topicDriver) func(
+	trace.TopicReaderCommitMetricsStartInfo,
+) func(trace.TopicReaderCommitMetricsUpdateInfo) {
+	var queued, acknowledged topicCounterCache
+	bindCommit := func(cache *topicCounterCache, vec CounterVec, info trace.TopicReaderInfo, topic string) func(int64) {
+		if vec == nil {
+			return nil
+		}
+		key := topicCounterKey{consumer: info.Consumer, name: normalizeTopicClientName(info.ReaderName), topic: topic}
+		if add, ok := cache.bindings.Get(key); ok {
+			return add
+		}
+		values := v.labels(driver, info)
+		values[topicPathLabel] = topic
+
+		return cache.bind(key, vec.With(values))
+	}
+
+	return func(info trace.TopicReaderCommitMetricsStartInfo) func(trace.TopicReaderCommitMetricsUpdateInfo) {
+		events := trace.TopicReaderStreamEvents
+		if info.Reader.Listener {
+			events = trace.TopicListenerStreamEvents
+		}
+		ack := bindCommit(&acknowledged, v.acknowledged, info.Reader, info.Topic)
+		if ack != nil && info.TrackAcknowledged != nil {
+			*info.TrackAcknowledged = true
+		}
+
+		return func(update trace.TopicReaderCommitMetricsUpdateInfo) {
+			if v.reader.config.Details()&events == 0 {
+				return
+			}
+			if update.TrackAcknowledged != nil {
+				if ack != nil {
+					*update.TrackAcknowledged = true
+				}
+
+				return
+			}
+			if update.Queued > 0 {
+				if add := bindCommit(&queued, v.queued, info.Reader, info.Topic); add != nil {
+					add(update.Queued)
+				}
+			}
+			if update.Acknowledged > 0 && ack != nil {
+				ack(update.Acknowledged)
+			}
+		}
+	}
+}
+
+func (v *topicCounterVectors) bindStreamGauge(driver topicDriver) func(
+	trace.TopicReaderStreamGaugeStartInfo,
+) func(trace.TopicReaderStreamGaugeUpdateInfo) {
+	return func(info trace.TopicReaderStreamGaugeStartInfo) func(trace.TopicReaderStreamGaugeUpdateInfo) {
+		var vec GaugeVec
+		switch info.Kind {
+		case trace.TopicReaderLocalBufferMessages:
+			vec = v.bufferMessages
+		case trace.TopicReaderCreditBalanceBytes:
+			vec = v.creditBalance
+		default:
+			return nil
+		}
+		if vec == nil {
+			return nil
+		}
+		gauge := vec.With(topicReaderLabels(driver, info.Reader, v.gaugeReaderName, v.gaugeDescriptors))
+		if gauge == nil {
+			return nil
+		}
+		if info.Enabled != nil {
+			*info.Enabled = true
+		}
+		events := trace.TopicReaderMessageEvents
+		if info.Reader.Listener {
+			events = trace.TopicListenerStreamEvents
+		}
+		var previous int64
+
+		return func(update trace.TopicReaderStreamGaugeUpdateInfo) {
+			value := update.Value
+			if v.reader.config.Details()&events == 0 {
+				value = 0
+			}
+			if delta := value - previous; delta != 0 {
+				gauge.Add(float64(delta))
+				previous = value
+			}
+		}
+	}
+}
+
+func (v *topicCounterVectors) bindStateMetrics(t *trace.Topic, driver topicDriver) {
+	if v.queued != nil || v.acknowledged != nil {
+		t.OnReaderCommitMetrics = v.bindCommitMetrics(driver)
+	}
+	if v.bufferMessages != nil || v.creditBalance != nil {
+		t.OnReaderStreamGauge = v.bindStreamGauge(driver)
+	}
 }
 
 func (v *topicCounterVectors) bind(driver topicDriver) (t trace.Topic) {
+	v.bindStateMetrics(&t, driver)
 	cached := func(vec CounterVec, topicLabel bool) func(trace.TopicReaderInfo, string, int) {
 		var counters topicCounterCache
 
@@ -207,9 +338,15 @@ func (v *topicCounterVectors) bind(driver topicDriver) (t trace.Topic) {
 }
 
 func (v *topicCounterVectors) labels(driver topicDriver, info trace.TopicReaderInfo) map[string]string {
+	return topicReaderLabels(driver, info, v.reader.nameLabel, v.reader.descriptors != nil)
+}
+
+func topicReaderLabels(
+	driver topicDriver, info trace.TopicReaderInfo, nameLabel string, descriptors bool,
+) map[string]string {
 	values := driverLabels(driver)
-	values[v.reader.nameLabel] = normalizeTopicClientName(info.ReaderName)
-	if info.Consumer != "" || v.reader.descriptors == nil {
+	values[nameLabel] = normalizeTopicClientName(info.ReaderName)
+	if info.Consumer != "" || !descriptors {
 		values[consumerLabel] = info.Consumer
 	}
 

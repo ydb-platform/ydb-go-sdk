@@ -207,7 +207,7 @@ func TestWithTracesSelectsTopicDescriptorRegistry(t *testing.T) {
 
 		require.Empty(t, root.vectors)
 		require.Len(t, writer.vectors, 3)
-		require.Len(t, reader.vectors, 4)
+		require.Len(t, reader.vectors, 6)
 		for name := range writer.vectors {
 			require.True(t, strings.HasPrefix(name, "ydb.topic.writer."), name)
 		}
@@ -219,7 +219,7 @@ func TestWithTracesSelectsTopicDescriptorRegistry(t *testing.T) {
 	t.Run("root descriptors with legacy scopes", func(t *testing.T) {
 		root := topicTestDescriptors{newTopicTestConfig(&details)}
 		WithTraces(rootConfig{Config: newTopicTestConfig(&details), RegistryWithDescriptors: root})
-		require.Len(t, root.vectors, 7)
+		require.Len(t, root.vectors, 9)
 		require.Contains(t, root.vectors, name)
 		require.Equal(t, "{error}", root.vectors[name].unit)
 	})
@@ -233,7 +233,7 @@ func TestWithTracesSelectsTopicDescriptorRegistry(t *testing.T) {
 
 		require.Empty(t, writer.vectors)
 		require.Len(t, root.vectors, 3)
-		require.Len(t, reader.vectors, 4)
+		require.Len(t, reader.vectors, 6)
 		require.Contains(t, reader.vectors, name)
 		const sending = "ydb.topic.writer.sending.messages"
 		require.Contains(t, root.vectors, sending)
@@ -286,9 +286,9 @@ func TestTopicCounterRegistryContract(t *testing.T) {
 			writerDetails := trace.TopicWriterStreamEvents
 			writer := newTopicTestConfig(&writerDetails)
 			scopes := topicTestScopes{Config: cfg, reader: registry, writer: writer.withDescriptors(!tc.descriptors)}
-			tr := topic(scopes, nil).bind(topicTestDriver("a/../db"))
+			tr := topic(scopes, nil, nil).bind(topicTestDriver("a/../db"))
 			emitTopicContractEvents(tr)
-			require.Len(t, cfg.vectors, 4)
+			require.Len(t, cfg.vectors, 6)
 
 			messageLabelNames := []string{"endpoint", "database", "topic", "consumer", tc.readerNameLabel}
 			pullMessages := topicLabels(pull, "topic", "/orders")
@@ -463,7 +463,7 @@ func TestTopicCounterDetails(t *testing.T) {
 	)
 	var details trace.Details
 	cfg := newTopicTestConfig(&details)
-	tr := topic(cfg, nil).bind(topicTestDriver(""))
+	tr := topic(cfg, nil, nil).bind(topicTestDriver(""))
 
 	for _, tc := range []struct {
 		name                   string
@@ -518,10 +518,10 @@ func TestTopicCounterDetails(t *testing.T) {
 func TestTopicDriversShareVectorsAndBindSeparateLabels(t *testing.T) {
 	details := trace.DetailsAll
 	cfg := newTopicTestConfig(&details)
-	vectors := topic(cfg, nil)
+	vectors := topic(cfg, nil, nil)
 	first := vectors.bind(topicTestDriver("/first"))
 	second := vectors.bind(topicTestDriver("/second"))
-	require.Len(t, cfg.vectors, 7)
+	require.Len(t, cfg.vectors, 9)
 	for name, vec := range cfg.vectors {
 		require.Equal(t, 1, vec.registrations, name)
 	}
@@ -561,7 +561,7 @@ func TestTopicDriversShareVectorsAndBindSeparateLabels(t *testing.T) {
 func TestTopicMessageCountersBindOncePerSeries(t *testing.T) {
 	details := trace.TopicReaderMessageEvents | trace.TopicListenerStreamEvents
 	cfg := newTopicTestConfig(&details)
-	tr := topic(cfg, nil).bind(topicTestDriver(""))
+	tr := topic(cfg, nil, nil).bind(topicTestDriver(""))
 	v := cfg.vectors["custom_ydb_topic_reader_received_messages"]
 	gtrace.TopicOnReaderReceivedMessages(&tr, trace.TopicReaderInfo{}, "/a", 1)
 	gtrace.TopicOnReaderReceivedMessages(&tr, trace.TopicReaderInfo{ReaderName: "default"}, "/a", 2)
@@ -596,7 +596,7 @@ func TestWriterCountersShareBindingsForEquivalentTopicPaths(t *testing.T) {
 		t.Run(tc.database+" "+tc.label, func(t *testing.T) {
 			details := trace.TopicWriterStreamEvents
 			cfg := newTopicTestConfig(&details)
-			tr := topic(cfg, nil).bind(topicTestDriver(tc.database))
+			tr := topic(cfg, nil, nil).bind(topicTestDriver(tc.database))
 			for _, topic := range tc.topics {
 				for _, name := range []string{"", "default"} {
 					writer := trace.TopicWriterInfo{Topic: topic, WriterName: name}
@@ -620,7 +620,7 @@ func TestTopicCounterCacheKeepsBindingsWhenFull(t *testing.T) {
 	const topics = topicCounterCacheLimit + 1
 	details := trace.TopicReaderMessageEvents
 	cfg := newTopicTestConfig(&details)
-	tr := topic(cfg, nil).bind(topicTestDriver(""))
+	tr := topic(cfg, nil, nil).bind(topicTestDriver(""))
 	for _, count := range []int{1, 2} {
 		for i := range topics {
 			gtrace.TopicOnReaderReceivedMessages(&tr, trace.TopicReaderInfo{}, strconv.Itoa(i), count)
@@ -721,10 +721,14 @@ type topicTestConfig struct {
 	scope   string
 	mask    *trace.Details
 	vectors map[string]*topicTestVector
+	gauges  map[string]*topicTestGaugeVector
 }
 
 func newTopicTestConfig(mask *trace.Details) topicTestConfig {
-	return topicTestConfig{scope: "custom_ydb", mask: mask, vectors: make(map[string]*topicTestVector)}
+	return topicTestConfig{
+		scope: "custom_ydb", mask: mask, vectors: make(map[string]*topicTestVector),
+		gauges: make(map[string]*topicTestGaugeVector),
+	}
 }
 
 func (c topicTestConfig) Details() trace.Details { return *c.mask }
@@ -749,6 +753,49 @@ func (c topicTestConfig) calls() map[string]int {
 func (c topicTestConfig) CounterVec(name string, names ...string) CounterVec {
 	return c.vector(c.scope+"_"+name, "", names)
 }
+
+func (c topicTestConfig) GaugeVec(name string, names ...string) GaugeVec {
+	return c.gaugeVector(c.scope+"_"+name, "", names)
+}
+
+func (c topicTestConfig) gaugeVector(name, unit string, names []string) GaugeVec {
+	v := &topicTestGaugeVector{unit: unit, names: names}
+	c.gauges[name] = v
+
+	return v
+}
+
+type topicTestGaugeDescriptors struct{ topicTestConfig }
+
+func (c topicTestGaugeDescriptors) WithSystem(scope string) Config {
+	return topicTestGaugeDescriptors{c.topicTestConfig.WithSystem(scope).(topicTestConfig)}
+}
+
+func (c topicTestGaugeDescriptors) GaugeVecWithDescriptor(name, unit string, names ...string) GaugeVec {
+	return c.gaugeVector(name, unit, names)
+}
+
+type topicTestGaugeVector struct {
+	unit   string
+	names  []string
+	gauges []*topicTestGauge
+}
+
+func (v *topicTestGaugeVector) With(labels map[string]string) Gauge {
+	gauge := &topicTestGauge{labels: labels}
+	v.gauges = append(v.gauges, gauge)
+
+	return gauge
+}
+
+type topicTestGauge struct {
+	labels map[string]string
+	adds   []float64
+	sets   []float64
+}
+
+func (g *topicTestGauge) Add(n float64) { g.adds = append(g.adds, n) }
+func (g *topicTestGauge) Set(n float64) { g.sets = append(g.sets, n) }
 
 func (c topicTestConfig) vector(name, unit string, names []string) CounterVec {
 	if v := c.vectors[name]; v != nil {
