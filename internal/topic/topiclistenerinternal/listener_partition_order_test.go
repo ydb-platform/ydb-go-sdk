@@ -2,6 +2,7 @@ package topiclistenerinternal
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/rekby/fixenv"
@@ -63,6 +64,64 @@ func TestStreamListenerForcedStopCancelsOnlyRevokedSessionImmediately(t *testing
 	require.ErrorIs(t, firstSession.Context().Err(), context.Canceled,
 		"forced stop must revoke the session before waiting for its queued callbacks")
 	xtest.WaitChannelClosed(t, secondStartCalled)
+}
+
+func TestStreamListenerForcedStopDiscardsBufferedMessagesWhileMetricUpdateIsBlocked(t *testing.T) {
+	e := fixenv.New(t)
+	ctx := sf.Context(e)
+	listener := StreamListener(e)
+	listener.cfg.Decoders = topicreadercommon.NewMultiDecoder()
+	t.Cleanup(func() { require.NoError(t, listener.Close(xtest.Context(t), ErrUserCloseTopic)) })
+
+	started, continueStart := make(chan struct{}), make(chan struct{})
+	resumeStart := sync.OnceFunc(func() { close(continueStart) })
+	defer resumeStart()
+
+	reportingStop, continueStop := make(chan struct{}), make(chan struct{})
+	defer close(continueStop)
+	sessions := topicreadercommon.NewPartitionSessionStorage(&trace.Topic{
+		OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
+			if info.Delta < 0 {
+				close(reportingStop)
+				<-continueStop
+			}
+		},
+	}, listener.cfg.TopicReaderInfo)
+	listener.sessions = &sessions
+
+	handler := EventHandlerMock(e)
+	handler.EXPECT().OnStartPartitionSessionRequest(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, event *PublicEventStartPartitionSession) error {
+			close(started)
+			<-continueStart
+			event.Confirm()
+
+			return nil
+		})
+	delivered := make(chan struct{}, 1)
+	handler.EXPECT().OnReadMessages(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(context.Context, *PublicReadMessages) error {
+			delivered <- struct{}{}
+
+			return nil
+		}).MaxTimes(1)
+	handler.EXPECT().OnStopPartitionSessionRequest(gomock.Any(), gomock.Any()).Return(nil).MaxTimes(1)
+
+	start := createTestStartPartitionRequest()
+	require.NoError(t, listener.routeMessage(ctx, start))
+	xtest.WaitChannelClosed(t, started)
+	const batchBytes = 12
+	batch := createTestReadResponse(start.PartitionSession.PartitionSessionID, batchBytes)
+	require.NoError(t, listener.routeMessage(ctx, batch))
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- listener.routeMessage(ctx, createTestStopPartitionRequest(false)) }()
+	xtest.WaitChannelClosed(t, reportingStop)
+	resumeStart()
+
+	require.Equal(t, batchBytes, xtest.Receive(t, listener.freeBytes, "the buffered batch was processed"))
+	require.Len(t, delivered, 0, "a forced stop discards the buffered batch even while the gauge update runs")
+	require.NoError(t, xtest.Receive(t, stopped, "forced stop while the metric update is blocked"))
 }
 
 func TestStreamListenerReusesWorkerOnlyForTheSameTopicAndPartition(t *testing.T) {

@@ -5,10 +5,13 @@ import (
 	"errors"
 	"io"
 	"maps"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"weak"
 
 	"github.com/rekby/fixenv"
 	"github.com/stretchr/testify/require"
@@ -28,6 +31,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topiclistener"
 	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topicoptions"
+	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topicreader"
 	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topicwriter"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
@@ -190,12 +194,17 @@ func TestTopicWriterCountersUseDriverLabels(t *testing.T) {
 }
 
 func TestWithTracesSelectsTopicDescriptorRegistry(t *testing.T) {
+	type gaugeRootConfig struct {
+		Config
+		RegistryWithGaugeDescriptors
+	}
 	type rootConfig struct {
 		Config
 		RegistryWithDescriptors
+		RegistryWithGaugeDescriptors
 	}
 
-	const name = "ydb.topic.reader.session.errors"
+	const name, gaugeName = "ydb.topic.reader.session.errors", "ydb.topic.reader.partition_session.count"
 	details := trace.TopicListenerStreamEvents
 
 	t.Run("reader and writer prefer their own descriptor registries", func(t *testing.T) {
@@ -203,11 +212,13 @@ func TestWithTracesSelectsTopicDescriptorRegistry(t *testing.T) {
 		writer := topicTestDescriptors{newTopicTestConfig(&details)}
 		root := topicTestDescriptors{newTopicTestConfig(&details)}
 		scopes := topicTestScopes{Config: newTopicTestConfig(&details), reader: reader, writer: writer}
-		WithTraces(rootConfig{Config: scopes, RegistryWithDescriptors: root})
+		WithTraces(rootConfig{Config: scopes, RegistryWithDescriptors: root, RegistryWithGaugeDescriptors: root})
 
 		require.Empty(t, root.vectors)
 		require.Len(t, writer.vectors, 3)
 		require.Len(t, reader.vectors, 4)
+		require.Empty(t, root.gauges)
+		require.Equal(t, "{session}", reader.gauges[gaugeName].unit)
 		for name := range writer.vectors {
 			require.True(t, strings.HasPrefix(name, "ydb.topic.writer."), name)
 		}
@@ -218,10 +229,14 @@ func TestWithTracesSelectsTopicDescriptorRegistry(t *testing.T) {
 
 	t.Run("root descriptors with legacy scopes", func(t *testing.T) {
 		root := topicTestDescriptors{newTopicTestConfig(&details)}
-		WithTraces(rootConfig{Config: newTopicTestConfig(&details), RegistryWithDescriptors: root})
+		scoped := newTopicTestConfig(&details)
+		WithTraces(rootConfig{Config: scoped, RegistryWithDescriptors: root, RegistryWithGaugeDescriptors: root})
 		require.Len(t, root.vectors, 7)
 		require.Contains(t, root.vectors, name)
 		require.Equal(t, "{error}", root.vectors[name].unit)
+		require.NotContains(t, scoped.gauges, "custom_ydb_ydb_topic_reader_partition_session_count")
+		require.Len(t, root.gauges, 1)
+		require.Equal(t, "{session}", root.gauges[gaugeName].unit)
 	})
 
 	t.Run("only writer falls back to root descriptors", func(t *testing.T) {
@@ -239,32 +254,113 @@ func TestWithTracesSelectsTopicDescriptorRegistry(t *testing.T) {
 		require.Contains(t, root.vectors, sending)
 		require.Contains(t, root.vectors[sending].names, "writer.name")
 	})
+
+	t.Run("root gauge descriptors with scoped counter descriptors", func(t *testing.T) {
+		root := topicTestDescriptors{newTopicTestConfig(&details)}
+		reader := topicTestDescriptors{newTopicTestConfig(&details)}
+		scopes := topicTestScopes{
+			Config: newTopicTestConfig(&details),
+			reader: topicTestCounterDescriptors{reader.topicTestConfig, reader},
+			writer: newTopicTestConfig(&details),
+		}
+		WithTraces(gaugeRootConfig{Config: scopes, RegistryWithGaugeDescriptors: root})
+
+		require.Contains(t, reader.vectors, name)
+		require.Empty(t, reader.gauges)
+		require.Contains(t, root.gauges, gaugeName)
+		require.Equal(t, "{session}", root.gauges[gaugeName].unit)
+	})
+
+	t.Run("root gauge descriptors with legacy counters", func(t *testing.T) {
+		root := topicTestDescriptors{newTopicTestConfig(&details)}
+		scoped := newTopicTestConfig(&details)
+		WithTraces(gaugeRootConfig{Config: scoped, RegistryWithGaugeDescriptors: root})
+
+		require.Contains(t, root.gauges, gaugeName)
+		require.Equal(t, "{session}", root.gauges[gaugeName].unit)
+		require.NotContains(t, scoped.gauges, "custom_ydb_ydb_topic_reader_partition_session_count")
+		require.Contains(t, scoped.vectors, "custom_ydb_ydb_topic_reader_session_errors")
+	})
+}
+
+func TestTopicDescriptorPartitionSessionGaugeWithLegacyCounters(t *testing.T) {
+	details := trace.TopicReaderMessageEvents
+	cfg := newTopicTestConfig(&details)
+	tr := topic(cfg, topicDescriptors{gauges: topicTestDescriptors{cfg}}).bind(topicTestDriver("/db"))
+	reader := trace.TopicReaderInfo{ReaderName: "orders-reader"}
+
+	gtrace.TopicOnReaderPartitionSessionsChanged(&tr, reader, "/orders", 1)
+	gtrace.TopicOnReaderReceivedMessages(&tr, reader, "/orders", 1)
+
+	const gaugeName = "ydb.topic.reader.partition_session.count"
+	require.Contains(t, cfg.gauges, gaugeName)
+	gauge := cfg.gauges[gaugeName]
+	require.Equal(t, []string{"endpoint", "database", "topic", "consumer", "reader.name"}, gauge.names)
+	require.Equal(t, []*topicTestGauge{{
+		labels: map[string]string{
+			"endpoint": "node:2135", "database": "/db", "topic": "/orders", "reader.name": "orders-reader",
+		},
+		adds: []float64{1},
+	}}, gauge.gauges)
+	requireTopicCounter(t, cfg, "custom_ydb_topic_reader_received_messages", "",
+		[]string{"endpoint", "database", "topic", "consumer", "reader_name"},
+		&topicTestCounter{
+			labels: map[string]string{
+				"endpoint": "node:2135", "database": "/db", "topic": "/orders",
+				"consumer": "", "reader_name": "orders-reader",
+			},
+			adds: []int64{1},
+		},
+	)
+}
+
+func TestTopicLegacyPartitionSessionGaugeWithDescriptorCounters(t *testing.T) {
+	details := trace.DetailsAll
+	cfg := newTopicTestConfig(&details)
+	root := topicTestCounterDescriptors{cfg, topicTestDescriptors{cfg}}
+	tr := topic(cfg, topicDescriptors{counters: root}).bind(topicTestDriver("/db"))
+
+	gtrace.TopicOnReaderPartitionSessionsChanged(&tr, trace.TopicReaderInfo{}, "/orders", 1)
+	gtrace.TopicOnReaderPartitionSessionsChanged(&tr, trace.TopicReaderInfo{}, "/orders", -1)
+
+	gauge := cfg.gauges["custom_ydb_topic_reader_partition_session_count"]
+	require.Equal(t, []string{"endpoint", "database", "topic", "consumer", "reader_name"}, gauge.names)
+	require.Len(t, gauge.gauges, 1)
+	require.Equal(t, map[string]string{
+		"endpoint": "node:2135", "database": "/db", "topic": "/orders",
+		"consumer": "", "reader_name": "default",
+	}, gauge.gauges[0].labels)
+	require.Equal(t, []float64{1, -1}, gauge.gauges[0].adds)
 }
 
 func TestTopicCounterRegistryContract(t *testing.T) {
 	for _, tc := range []struct {
 		name                                      string
 		received, delivered, bytes, sessionErrors string
+		partitionSessions                         string
 		readerNameLabel, errorTypeLabel           string
 		messageUnit, bytesUnit, errorUnit         string
+		sessionUnit                               string
 		descriptors                               bool
 	}{
 		{
-			name:            "legacy",
-			received:        "custom_ydb_topic_reader_received_messages",
-			delivered:       "custom_ydb_topic_reader_delivered_messages",
-			bytes:           "custom_ydb_topic_reader_received_bytes",
-			sessionErrors:   "custom_ydb_topic_reader_session_errors",
-			readerNameLabel: "reader_name", errorTypeLabel: "error_type",
+			name:              "legacy",
+			received:          "custom_ydb_topic_reader_received_messages",
+			delivered:         "custom_ydb_topic_reader_delivered_messages",
+			bytes:             "custom_ydb_topic_reader_received_bytes",
+			sessionErrors:     "custom_ydb_topic_reader_session_errors",
+			partitionSessions: "custom_ydb_topic_reader_partition_session_count",
+			readerNameLabel:   "reader_name", errorTypeLabel: "error_type",
 		},
 		{
-			name:            "descriptor",
-			received:        "ydb.topic.reader.received.messages",
-			delivered:       "ydb.topic.reader.delivered.messages",
-			bytes:           "ydb.topic.reader.received.bytes",
-			sessionErrors:   "ydb.topic.reader.session.errors",
-			readerNameLabel: "reader.name", errorTypeLabel: "error.type",
-			messageUnit: "{message}", bytesUnit: "By", errorUnit: "{error}",
+			name:              "descriptor",
+			received:          "ydb.topic.reader.received.messages",
+			delivered:         "ydb.topic.reader.delivered.messages",
+			bytes:             "ydb.topic.reader.received.bytes",
+			sessionErrors:     "ydb.topic.reader.session.errors",
+			partitionSessions: "ydb.topic.reader.partition_session.count",
+			readerNameLabel:   "reader.name", errorTypeLabel: "error.type",
+			messageUnit: "{message}", bytesUnit: "By", errorUnit: "{error}", sessionUnit: "{session}",
 			descriptors: true,
 		},
 	} {
@@ -286,7 +382,7 @@ func TestTopicCounterRegistryContract(t *testing.T) {
 			writerDetails := trace.TopicWriterStreamEvents
 			writer := newTopicTestConfig(&writerDetails)
 			scopes := topicTestScopes{Config: cfg, reader: registry, writer: writer.withDescriptors(!tc.descriptors)}
-			tr := topic(scopes, nil).bind(topicTestDriver("a/../db"))
+			tr := topic(scopes, topicDescriptors{}).bind(topicTestDriver("a/../db"))
 			emitTopicContractEvents(tr)
 			require.Len(t, cfg.vectors, 4)
 
@@ -315,6 +411,13 @@ func TestTopicCounterRegistryContract(t *testing.T) {
 				},
 				&topicTestCounter{labels: listenerError, incs: 1},
 			)
+			require.Equal(t, map[string]*topicTestGaugeVector{tc.partitionSessions: {
+				registrations: 1, unit: tc.sessionUnit, names: messageLabelNames,
+				gauges: []*topicTestGauge{
+					{labels: pullMessages, adds: []float64{1, 1, -2}},
+					{labels: listenerMessages, adds: []float64{1}},
+				},
+			}}, cfg.gauges)
 			checkWriterCounters(t, writer, &tr, !tc.descriptors)
 
 			t.Run("independent detail masks", func(t *testing.T) {
@@ -358,6 +461,10 @@ func emitTopicContractEvents(tr trace.Topic) {
 	gtrace.TopicOnReaderDeliveredMessages(&tr, listener, "/payments", 2)
 	gtrace.TopicOnReaderReceivedBytes(&tr, listener, 40)
 	gtrace.TopicOnReaderSessionError(&tr, listener, false, disconnected)
+	gtrace.TopicOnReaderPartitionSessionsChanged(&tr, pull, "/orders", 1)
+	gtrace.TopicOnReaderPartitionSessionsChanged(&tr, pull, "/orders", 1)
+	gtrace.TopicOnReaderPartitionSessionsChanged(&tr, pull, "/orders", -2)
+	gtrace.TopicOnReaderPartitionSessionsChanged(&tr, listener, "/payments", 1)
 }
 
 func requireTopicCounter(
@@ -463,7 +570,7 @@ func TestTopicCounterDetails(t *testing.T) {
 	)
 	var details trace.Details
 	cfg := newTopicTestConfig(&details)
-	tr := topic(cfg, nil).bind(topicTestDriver(""))
+	tr := topic(cfg, topicDescriptors{}).bind(topicTestDriver(""))
 
 	for _, tc := range []struct {
 		name                   string
@@ -500,6 +607,17 @@ func TestTopicCounterDetails(t *testing.T) {
 				}
 				name := readerPrefix + "session_errors"
 				require.Equal(t, listener && tc.listener, after[name] > before[name], name)
+
+				gtrace.TopicOnReaderPartitionSessionsChanged(&tr, reader, "/orders", 1)
+				details = 0
+				gtrace.TopicOnReaderPartitionSessionsChanged(&tr, reader, "/orders", 1)
+				gtrace.TopicOnReaderPartitionSessionsChanged(&tr, reader, "/orders", -1)
+				details = tc.details
+				gtrace.TopicOnReaderPartitionSessionsChanged(&tr, reader, "/orders", -1)
+				gauges := cfg.gauges["custom_ydb_topic_reader_partition_session_count"].gauges
+				require.Len(t, gauges, 1)
+				require.Equal(t, []float64{1, 1, -1, -1}, gauges[0].adds)
+				gauges[0].adds = nil
 			}
 			before := cfg.calls()
 			writer := trace.TopicWriterInfo{Topic: "/orders"}
@@ -518,7 +636,7 @@ func TestTopicCounterDetails(t *testing.T) {
 func TestTopicDriversShareVectorsAndBindSeparateLabels(t *testing.T) {
 	details := trace.DetailsAll
 	cfg := newTopicTestConfig(&details)
-	vectors := topic(cfg, nil)
+	vectors := topic(cfg, topicDescriptors{})
 	first := vectors.bind(topicTestDriver("/first"))
 	second := vectors.bind(topicTestDriver("/second"))
 	require.Len(t, cfg.vectors, 7)
@@ -535,6 +653,16 @@ func TestTopicDriversShareVectorsAndBindSeparateLabels(t *testing.T) {
 		{labels: topicLabels(labels, "database", "/first"), adds: []int64{100, 50}},
 		{labels: topicLabels(labels, "database", "/second"), adds: []int64{250}},
 	}, v.counters)
+
+	gtrace.TopicOnReaderPartitionSessionsChanged(&first, reader, "/orders", 1)
+	gtrace.TopicOnReaderPartitionSessionsChanged(&second, reader, "/orders", 1)
+	gtrace.TopicOnReaderPartitionSessionsChanged(&first, reader, "/orders", -1)
+	gauge := cfg.gauges["custom_ydb_topic_reader_partition_session_count"]
+	require.Equal(t, 1, gauge.registrations)
+	require.Equal(t, []*topicTestGauge{
+		{labels: topicLabels(labels, "database", "/first", "topic", "/orders"), adds: []float64{1, -1}},
+		{labels: topicLabels(labels, "database", "/second", "topic", "/orders"), adds: []float64{1}},
+	}, gauge.gauges)
 
 	writer := trace.TopicWriterInfo{Topic: "orders"}
 	gtrace.TopicOnWriterAcceptedMessages(&first, writer, 2, 20)
@@ -561,7 +689,7 @@ func TestTopicDriversShareVectorsAndBindSeparateLabels(t *testing.T) {
 func TestTopicMessageCountersBindOncePerSeries(t *testing.T) {
 	details := trace.TopicReaderMessageEvents | trace.TopicListenerStreamEvents
 	cfg := newTopicTestConfig(&details)
-	tr := topic(cfg, nil).bind(topicTestDriver(""))
+	tr := topic(cfg, topicDescriptors{}).bind(topicTestDriver(""))
 	v := cfg.vectors["custom_ydb_topic_reader_received_messages"]
 	gtrace.TopicOnReaderReceivedMessages(&tr, trace.TopicReaderInfo{}, "/a", 1)
 	gtrace.TopicOnReaderReceivedMessages(&tr, trace.TopicReaderInfo{ReaderName: "default"}, "/a", 2)
@@ -596,7 +724,7 @@ func TestWriterCountersShareBindingsForEquivalentTopicPaths(t *testing.T) {
 		t.Run(tc.database+" "+tc.label, func(t *testing.T) {
 			details := trace.TopicWriterStreamEvents
 			cfg := newTopicTestConfig(&details)
-			tr := topic(cfg, nil).bind(topicTestDriver(tc.database))
+			tr := topic(cfg, topicDescriptors{}).bind(topicTestDriver(tc.database))
 			for _, topic := range tc.topics {
 				for _, name := range []string{"", "default"} {
 					writer := trace.TopicWriterInfo{Topic: topic, WriterName: name}
@@ -620,7 +748,7 @@ func TestTopicCounterCacheKeepsBindingsWhenFull(t *testing.T) {
 	const topics = topicCounterCacheLimit + 1
 	details := trace.TopicReaderMessageEvents
 	cfg := newTopicTestConfig(&details)
-	tr := topic(cfg, nil).bind(topicTestDriver(""))
+	tr := topic(cfg, topicDescriptors{}).bind(topicTestDriver(""))
 	for _, count := range []int{1, 2} {
 		for i := range topics {
 			gtrace.TopicOnReaderReceivedMessages(&tr, trace.TopicReaderInfo{}, strconv.Itoa(i), count)
@@ -701,6 +829,189 @@ func TestTopicSessionErrorLabels(t *testing.T) {
 	}
 }
 
+func TestTopicPartitionSessionGaugeSharesReaderNameWithCounters(t *testing.T) {
+	const readerName = "orders-reader"
+	const gaugeName = "ydb.topic.reader.partition_session.count"
+	for _, listener := range []bool{false, true} {
+		t.Run(map[bool]string{false: "pull", true: "listener"}[listener], func(t *testing.T) {
+			ctx := t.Context()
+			registry := newRecordingRegistry()
+			server := &topicSessionServer{breakFirst: make(chan struct{})}
+			breakFirstStream := sync.OnceFunc(func() { close(server.breakFirst) })
+			defer breakFirstStream()
+			counted, ended := make(chan struct{}, 2), make(chan struct{}, 2)
+			db, err := ydb.Open(ctx, topicmock.GrpcMockTopicConnString(fixenv.New(t), server),
+				WithTraces(recordingConfig{registry: registry, details: trace.TopicReaderMessageEvents |
+					trace.TopicReaderPartitionEvents | trace.TopicListenerStreamEvents}),
+				// Composed after the metrics hook, so it runs once the counter is updated.
+				ydb.WithTraceTopic(trace.Topic{
+					OnReaderReceivedMessages: func(trace.TopicReaderMessagesInfo) {
+						counted <- struct{}{}
+					},
+					OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
+						if info.Delta < 0 {
+							ended <- struct{}{}
+						}
+					},
+				}),
+			)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close(context.Background()) })
+			labels := map[string]string{
+				"endpoint": db.Endpoint(), "database": db.Name(), "topic": topicSessionServerPath,
+				"consumer": "workers", "reader_name": readerName,
+			}
+			gaugeKey := registry.key(gaugeName, labels)
+			received := func() float64 { return registry.value("ydb.topic.reader.received.messages", labels) }
+
+			read, closeReader := startTopicSessionReader(t, db, listener, readerName,
+				topicoptions.ReadSelectors{{Path: "orders"}, {Path: "idle"}},
+			)
+			read()
+			xtest.Receive(t, counted, "first message counted")
+			require.Equal(t, map[string]float64{gaugeKey: 1}, registry.series(gaugeName))
+			require.Equal(t, float64(1), received())
+
+			breakFirstStream()
+			read()
+			xtest.Receive(t, counted, "second message counted")
+			require.Equal(t, float64(2), received())
+			xtest.Receive(t, ended, "old stream session end")
+			require.Equal(t, map[string]float64{gaugeKey: 1}, registry.series(gaugeName))
+
+			require.NoError(t, closeReader(ctx))
+			xtest.Receive(t, ended, "replacement stream session end")
+			require.Equal(t, map[string]float64{gaugeKey: 0}, registry.series(gaugeName))
+		})
+	}
+}
+
+func TestTopicPartitionSessionGaugeIgnoresLateAssignment(t *testing.T) {
+	ctx := t.Context()
+	registry := newRecordingRegistry()
+	server := &topicSessionServer{firstStreamEnded: make(chan struct{})}
+	received, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+
+	db, err := ydb.Open(ctx, topicmock.GrpcMockTopicConnString(fixenv.New(t), server),
+		WithTraces(recordingConfig{registry: registry}),
+		ydb.WithTraceTopic(trace.Topic{OnReaderReceiveGRPCMessage: func(info trace.TopicReaderReceiveGRPCMessageInfo) {
+			if info.Message.GetStartPartitionSessionRequest() != nil {
+				close(received)
+				<-resume
+			}
+		}}),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close(context.Background()) })
+	reader, err := db.Topic().StartReader("workers", topicoptions.ReadTopic("orders"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = reader.Close(context.Background()) })
+	require.NoError(t, reader.WaitInit(ctx))
+	xtest.WaitChannelClosed(t, received)
+
+	closed := make(chan error, 1)
+	go func() { closed <- reader.Close(ctx) }()
+	xtest.WaitChannelClosed(t, server.firstStreamEnded)
+	release()
+	require.NoError(t, xtest.Receive(t, closed, "reader closed"))
+	require.Empty(t, registry.series("ydb.topic.reader.partition_session.count"))
+}
+
+func TestTopicPartitionSessionGaugeDuringConcurrentClose(t *testing.T) {
+	const metricName = "ydb.topic.reader.partition_session.count"
+	for _, listener := range []bool{false, true} {
+		t.Run(map[bool]string{false: "pull", true: "listener"}[listener], func(t *testing.T) {
+			ctx := t.Context()
+			registry := newRecordingRegistry()
+			server := &topicSessionServer{firstStreamEnded: make(chan struct{})}
+			started, resume, ended := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			resumeStart := sync.OnceFunc(func() { close(resume) })
+			defer resumeStart()
+			db, err := ydb.Open(ctx, topicmock.GrpcMockTopicConnString(fixenv.New(t), server),
+				ydb.WithTraceTopic(trace.Topic{OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
+					if info.Delta > 0 {
+						close(started)
+						<-resume
+					}
+				}}),
+				WithTraces(recordingConfig{registry: registry}),
+				ydb.WithTraceTopic(trace.Topic{OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
+					if info.Delta < 0 {
+						close(ended)
+					}
+				}}),
+			)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close(context.Background()) })
+			_, closeReader := startTopicSessionReader(t, db, listener, "orders-reader", topicoptions.ReadTopic("orders"))
+			xtest.WaitChannelClosed(t, started)
+
+			closed := make(chan error, 1)
+			go func() { closed <- closeReader(ctx) }()
+			xtest.WaitChannelClosed(t, server.firstStreamEnded)
+			require.Empty(t, registry.series(metricName), "closing must not publish before the first start")
+
+			resumeStart()
+			require.NoError(t, xtest.Receive(t, closed, "reader closed"))
+			xtest.WaitChannelClosed(t, ended)
+			labels := map[string]string{
+				"endpoint": db.Endpoint(), "database": db.Name(), "topic": topicSessionServerPath,
+				"consumer": "workers", "reader_name": "orders-reader",
+			}
+			require.Equal(t, map[string]float64{registry.key(metricName, labels): 0}, registry.series(metricName))
+		})
+	}
+}
+
+func TestTopicReaderCloseDoesNotWaitForPartitionSessionGauge(t *testing.T) {
+	for _, listener := range []bool{false, true} {
+		t.Run(map[bool]string{false: "pull", true: "listener"}[listener], func(t *testing.T) {
+			ctx := t.Context()
+			registry := newRecordingRegistry()
+			reportingEnd, releaseEnd := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(releaseEnd) })
+			defer release()
+
+			db, err := ydb.Open(ctx, topicmock.GrpcMockTopicConnString(fixenv.New(t), &topicSessionServer{}),
+				ydb.WithTraceTopic(trace.Topic{OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
+					if info.Delta < 0 {
+						close(reportingEnd)
+						<-releaseEnd
+					}
+				}}),
+				WithTraces(recordingConfig{registry: registry}),
+			)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close(context.Background()) })
+			read, closeReader := startTopicSessionReader(t, db, listener, "orders-reader", topicoptions.ReadTopic("orders"))
+			read()
+
+			closed := make(chan error, 1)
+			go func() { closed <- closeReader(ctx) }()
+			xtest.WaitChannelClosed(t, reportingEnd)
+			require.NoError(t, xtest.Receive(t, closed, "reader closes while the session gauge update is blocked"))
+
+			release()
+		})
+	}
+}
+
+func TestTopicPartitionSessionGaugeReleasesDriverWithRetainedMessage(t *testing.T) {
+	message, driver := readMessageFromClosedDriver(t)
+	defer runtime.KeepAlive(message)
+
+	runtime.GC()
+	runtime.GC()
+	require.True(t, driver.Value() == nil, "keeping a topic message must allow its closed driver to be collected")
+	require.ErrorIs(t, message.Context().Err(), context.Canceled)
+	require.Equal(t, topicSessionServerPath, message.Topic())
+	data, err := io.ReadAll(message)
+	require.NoError(t, err)
+	require.Equal(t, "m", string(data))
+}
+
 func requireNoTopicWriterCounters(t *testing.T, registry *recordingRegistry) {
 	t.Helper()
 	for _, metric := range []string{
@@ -721,10 +1032,14 @@ type topicTestConfig struct {
 	scope   string
 	mask    *trace.Details
 	vectors map[string]*topicTestVector
+	gauges  map[string]*topicTestGaugeVector
 }
 
 func newTopicTestConfig(mask *trace.Details) topicTestConfig {
-	return topicTestConfig{scope: "custom_ydb", mask: mask, vectors: make(map[string]*topicTestVector)}
+	return topicTestConfig{
+		scope: "custom_ydb", mask: mask,
+		vectors: make(map[string]*topicTestVector), gauges: make(map[string]*topicTestGaugeVector),
+	}
 }
 
 func (c topicTestConfig) Details() trace.Details { return *c.mask }
@@ -744,6 +1059,22 @@ func (c topicTestConfig) calls() map[string]int {
 	}
 
 	return calls
+}
+
+func (c topicTestConfig) GaugeVec(name string, names ...string) GaugeVec {
+	return c.gauge(c.scope+"_"+name, "", names)
+}
+
+func (c topicTestConfig) gauge(name, unit string, names []string) GaugeVec {
+	if v := c.gauges[name]; v != nil {
+		v.registrations++
+
+		return v
+	}
+	v := &topicTestGaugeVector{unit: unit, names: names, registrations: 1}
+	c.gauges[name] = v
+
+	return v
 }
 
 func (c topicTestConfig) CounterVec(name string, names ...string) CounterVec {
@@ -793,6 +1124,15 @@ func (c topicTestConfig) withDescriptors(enabled bool) Config {
 
 type topicTestDescriptors struct{ topicTestConfig }
 
+type topicTestCounterDescriptors struct {
+	Config
+	RegistryWithDescriptors
+}
+
+func (c topicTestCounterDescriptors) WithSystem(scope string) Config {
+	return topicTestCounterDescriptors{c.Config.WithSystem(scope), c.RegistryWithDescriptors}
+}
+
 func (c topicTestDescriptors) WithSystem(scope string) Config {
 	return topicTestDescriptors{c.topicTestConfig.WithSystem(scope).(topicTestConfig)}
 }
@@ -800,6 +1140,38 @@ func (c topicTestDescriptors) WithSystem(scope string) Config {
 func (c topicTestDescriptors) CounterVecWithDescriptor(name, unit string, names ...string) CounterVec {
 	return c.vector(name, unit, names)
 }
+
+func (c topicTestDescriptors) GaugeVecWithDescriptor(name, unit string, names ...string) GaugeVec {
+	return c.gauge(name, unit, names)
+}
+
+type topicTestGaugeVector struct {
+	registrations int
+	unit          string
+	names         []string
+	gauges        []*topicTestGauge
+}
+
+func (v *topicTestGaugeVector) With(labels map[string]string) Gauge {
+	for _, gauge := range v.gauges {
+		if maps.Equal(gauge.labels, labels) {
+			return gauge
+		}
+	}
+	gauge := &topicTestGauge{labels: labels}
+	v.gauges = append(v.gauges, gauge)
+
+	return gauge
+}
+
+type topicTestGauge struct {
+	labels map[string]string
+	adds   []float64
+	sets   []float64
+}
+
+func (g *topicTestGauge) Add(delta float64) { g.adds = append(g.adds, delta) }
+func (g *topicTestGauge) Set(value float64) { g.sets = append(g.sets, value) }
 
 type topicTestVector struct {
 	registrations int
@@ -987,4 +1359,166 @@ func sendTopicTestInit(stream Ydb_Topic_V1.TopicService_StreamReadServer) error 
 			InitResponse: &Ydb_Topic.StreamReadMessage_InitResponse{SessionId: "test"},
 		},
 	})
+}
+
+func startTopicSessionReader(
+	t *testing.T, db *ydb.Driver, listener bool, name string, selectors topicoptions.ReadSelectors,
+) (read func(), closeReader func(context.Context) error) {
+	t.Helper()
+	ctx := t.Context()
+	if listener {
+		messages := make(chan struct{}, 2)
+		l, err := db.Topic().StartListener("workers", topicSessionHandler{messages: messages},
+			selectors, topicoptions.WithListenerReaderName(name),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = l.Close(context.Background()) })
+
+		return func() { xtest.Receive(t, messages, "listener message") }, l.Close
+	}
+	reader, err := db.Topic().StartReader("workers", selectors, topicoptions.WithReaderName(name))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = reader.Close(context.Background()) })
+
+	return func() {
+		_, err := reader.ReadMessage(ctx)
+		require.NoError(t, err)
+	}, reader.Close
+}
+
+func readMessageFromClosedDriver(t *testing.T) (*topicreader.Message, weak.Pointer[ydb.Driver]) {
+	t.Helper()
+	ctx := t.Context()
+	ended := make(chan struct{})
+	db, err := ydb.Open(ctx, topicmock.GrpcMockTopicConnString(fixenv.New(t), &topicSessionServer{}),
+		WithTraces(recordingConfig{registry: newRecordingRegistry()}),
+		ydb.WithTraceTopic(trace.Topic{OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
+			if info.Delta < 0 {
+				close(ended)
+			}
+		}}),
+	)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close(ctx)) }()
+	reader, err := db.Topic().StartReader("workers", topicoptions.ReadTopic("orders"))
+	require.NoError(t, err)
+	defer func() { _ = reader.Close(context.Background()) }()
+
+	message, err := reader.ReadMessage(ctx)
+	require.NoError(t, err)
+	require.NoError(t, reader.Close(ctx))
+	xtest.WaitChannelClosed(t, ended)
+
+	return message, weak.Make(db)
+}
+
+type topicSessionHandler struct {
+	topiclistener.BaseHandler
+
+	messages chan<- struct{}
+}
+
+func (h topicSessionHandler) OnReadMessages(context.Context, *topiclistener.ReadMessages) error {
+	h.messages <- struct{}{}
+
+	return nil
+}
+
+// The server path is deliberately non-canonical to detect normalization of metric labels.
+const topicSessionServerPath = "/local//orders"
+
+// topicSessionServer opens one partition session with one message per stream and breaks the first stream
+// when breakFirst is closed.
+type topicSessionServer struct {
+	Ydb_Topic_V1.UnimplementedTopicServiceServer
+
+	breakFirst       chan struct{}
+	firstStreamEnded chan struct{}
+	attempts         atomic.Int64
+}
+
+func (s *topicSessionServer) StreamRead(stream Ydb_Topic_V1.TopicService_StreamReadServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	session := s.attempts.Add(1)
+	if session == 1 && s.firstStreamEnded != nil {
+		defer close(s.firstStreamEnded)
+	}
+	if err := sendTopicTestInit(stream); err != nil {
+		return err
+	}
+	if err := stream.Send(&Ydb_Topic.StreamReadMessage_FromServer{
+		Status: Ydb.StatusIds_SUCCESS,
+		ServerMessage: &Ydb_Topic.StreamReadMessage_FromServer_StartPartitionSessionRequest{
+			StartPartitionSessionRequest: &Ydb_Topic.StreamReadMessage_StartPartitionSessionRequest{
+				PartitionSession: &Ydb_Topic.StreamReadMessage_PartitionSession{
+					PartitionSessionId: session,
+					Path:               topicSessionServerPath,
+				},
+				PartitionOffsets: &Ydb_Topic.OffsetsRange{End: 1},
+			},
+		},
+	}); err != nil {
+		return err
+	}
+	if err := waitForTopicSessionRead(stream, session); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+
+		return err
+	}
+	if err := stream.Send(&Ydb_Topic.StreamReadMessage_FromServer{
+		Status: Ydb.StatusIds_SUCCESS,
+		ServerMessage: &Ydb_Topic.StreamReadMessage_FromServer_ReadResponse{
+			ReadResponse: &Ydb_Topic.StreamReadMessage_ReadResponse{
+				BytesSize: 1,
+				PartitionData: []*Ydb_Topic.StreamReadMessage_ReadResponse_PartitionData{{
+					PartitionSessionId: session,
+					Batches: []*Ydb_Topic.StreamReadMessage_ReadResponse_Batch{{
+						Codec: int32(Ydb_Topic.Codec_CODEC_RAW),
+						MessageData: []*Ydb_Topic.StreamReadMessage_ReadResponse_MessageData{
+							{Data: []byte("m"), UncompressedSize: 1},
+						},
+					}},
+				}},
+			},
+		},
+	}); err != nil {
+		return err
+	}
+	if session == 1 && s.breakFirst != nil {
+		<-s.breakFirst
+
+		return grpcStatus.Error(grpcCodes.Unavailable, "stream lost")
+	}
+	for {
+		if _, err := stream.Recv(); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+
+			return err
+		}
+	}
+}
+
+func waitForTopicSessionRead(stream Ydb_Topic_V1.TopicService_StreamReadServer, session int64) error {
+	var started, hasCredit bool
+	for !started || !hasCredit {
+		request, err := stream.Recv()
+		if err != nil {
+			return err
+		}
+		if response := request.GetStartPartitionSessionResponse(); response != nil {
+			if got := response.GetPartitionSessionId(); got != session {
+				return grpcStatus.Errorf(grpcCodes.InvalidArgument, "start acknowledgement for session %d, want %d", got, session)
+			}
+			started = true
+		}
+		hasCredit = hasCredit || request.GetReadRequest().GetBytesSize() > 0
+	}
+
+	return nil
 }

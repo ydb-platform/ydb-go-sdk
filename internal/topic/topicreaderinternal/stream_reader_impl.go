@@ -168,6 +168,7 @@ func newTopicStreamReaderStopped(
 		batcher:               newBatcher(),
 		readConnectionID:      "preinitID-" + readerConnectionID.String(),
 		readerID:              readerID,
+		sessionController:     topicreadercommon.NewPartitionSessionStorage(cfg.Trace, cfg.TopicReaderInfo),
 		rawMessagesFromBuffer: make(chan rawtopicreader.ServerMessage, 1),
 	}
 

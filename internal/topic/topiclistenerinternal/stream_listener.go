@@ -216,12 +216,13 @@ func (l *streamListener) initVars(sessionIDCounter *atomic.Int64) {
 	l.hasNewMessagesToSend = make(empty.Chan, 1)
 	// A full channel applies backpressure until sendMessagesLoop drains it.
 	l.freeBytes = make(chan int, 1)
-	l.sessions = &topicreadercommon.PartitionSessionStorage{}
 	l.sessionIDCounter = sessionIDCounter
 	l.workers = make(map[partitionKey]*PartitionWorker)
 	if l.cfg == nil {
 		l.cfg = &StreamListenerConfig{}
 	}
+	sessions := topicreadercommon.NewPartitionSessionStorage(l.tracer, l.cfg.TopicReaderInfo)
+	l.sessions = &sessions
 }
 
 func (l *streamListener) initStream(ctx context.Context, client TopicClient) error {
