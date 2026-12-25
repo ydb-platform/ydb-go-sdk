@@ -2,6 +2,7 @@ package trace
 
 import (
 	"context"
+	"time"
 
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Topic"
 )
@@ -164,6 +165,15 @@ type (
 		//
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnWriterWrittenMessages func(TopicWriterWrittenMessagesInfo)
+		// OnWriterMessageProcessed reports the preparation time of each message of a single writer using the topic proxy.
+		//
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnWriterMessageProcessed func(TopicWriterMessageProcessedInfo)
+		// OnWriterMessageAcknowledged runs synchronously after OnWriterWrittenMessages for each acknowledged message
+		// that a single writer using the topic proxy has sent.
+		//
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnWriterMessageAcknowledged func(TopicWriterMessageAcknowledgedInfo)
 
 		// TopicListenerEvents
 
@@ -382,6 +392,8 @@ type (
 		Writer        TopicWriterInfo
 		MessagesCount int
 		BytesSize     int64
+		// BufferWait is how long the write waited for queue capacity. It is zero when the write did not wait.
+		BufferWait time.Duration
 	}
 
 	// TopicWriterWrittenMessagesInfo reports queued messages acknowledged by the server in single-writer mode.
@@ -390,6 +402,26 @@ type (
 	TopicWriterWrittenMessagesInfo struct {
 		Writer        TopicWriterInfo
 		MessagesCount int
+	}
+
+	// TopicWriterMessageProcessedInfo reports how long a writer prepared one message for a compressing codec, from
+	// reserving queue capacity until the message was admitted with a fixed codec or put into its first request.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicWriterMessageProcessedInfo struct {
+		Writer   TopicWriterInfo
+		Codec    int32
+		Duration time.Duration
+		Error    error
+	}
+
+	// TopicWriterMessageAcknowledgedInfo reports the time from the first send of one message until the writer handled
+	// its acknowledgement.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicWriterMessageAcknowledgedInfo struct {
+		Writer   TopicWriterInfo
+		Duration time.Duration
 	}
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
@@ -641,7 +673,9 @@ type (
 
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicWriterCompressMessagesStartInfo struct {
-		Context          *context.Context
+		Context *context.Context
+		// Writer is zero for direct writers and multiwriters.
+		Writer           TopicWriterInfo
 		WriterInstanceID string
 		SessionID        string
 		Codec            int32

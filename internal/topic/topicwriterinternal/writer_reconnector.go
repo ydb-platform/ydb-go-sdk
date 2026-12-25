@@ -259,6 +259,7 @@ func newWriterReconnectorStopped(
 	if !cfg.MultiMode && !cfg.directWriteEnabled {
 		res.queue.tracer = cfg.Tracer
 		res.queue.writer = trace.TopicWriterInfo{Topic: cfg.topic, WriterName: cfg.WriterName}
+		res.queue.clock = cfg.clock
 	}
 
 	for codec, encoder := range cfg.AdditionalEncoders {
@@ -332,26 +333,38 @@ func (w *WriterReconnector) validateWriteMessages(messages []PublicMessage) erro
 	return nil
 }
 
-// acquireQueueSpaceForWrite reserves capacity in the internal message queue for weight messages.
+// acquireQueueSpaceForWrite reserves capacity in the internal message queue for weight messages and returns
+// how long it waited when the queue tracer reports admissions.
 // On success the caller must release the same weight with w.semaphore.Release (typically in defer).
-func (w *WriterReconnector) acquireQueueSpaceForWrite(ctx context.Context, weight int64) error {
+func (w *WriterReconnector) acquireQueueSpaceForWrite(ctx context.Context, weight int64) (time.Duration, error) {
 	if w.cfg.ErrOnQueueFull {
 		// Non-blocking path: fail fast with ErrPublicQueueIsFull when the queue has no room.
 		// This lets callers avoid unbounded memory growth and implement their own back-pressure.
 		if !w.semaphore.TryAcquire(weight) {
-			return xerrors.WithStackTrace(ErrPublicQueueIsFull)
+			return 0, xerrors.WithStackTrace(ErrPublicQueueIsFull)
 		}
 
-		return nil
+		return 0, nil
 	}
 
+	measured := w.queue.tracer != nil && w.queue.tracer.OnWriterAcceptedMessages != nil
+	if measured && w.semaphore.TryAcquire(weight) {
+		return 0, nil
+	}
+	var start time.Time
+	if measured {
+		start = w.cfg.clock.Now()
+	}
 	if err := w.semaphore.Acquire(ctx, weight); err != nil {
-		return xerrors.WithStackTrace(
+		return 0, xerrors.WithStackTrace(
 			fmt.Errorf("ydb: timeout waiting for queue space to become available: %w", err),
 		)
 	}
+	if measured {
+		return w.cfg.clock.Since(start), nil
+	}
 
-	return nil
+	return 0, nil
 }
 
 func (w *WriterReconnector) writePrepared(
@@ -371,23 +384,30 @@ func (w *WriterReconnector) writePrepared(
 	}
 
 	semaphoreWeight := int64(messageCount)
-	if err := w.acquireQueueSpaceForWrite(ctx, semaphoreWeight); err != nil {
+	bufferWait, err := w.acquireQueueSpaceForWrite(ctx, semaphoreWeight)
+	if err != nil {
 		return err
 	}
 	defer func() {
 		w.semaphore.Release(semaphoreWeight)
 	}()
 
+	timings := w.queue.newMessageTimings(messageCount, w.cfg.forceCodec)
 	if err := w.waitFirstInitResponse(ctx); err != nil {
 		return err
 	}
 
 	messages, err := prepareMessages()
 	if err != nil {
+		w.queue.finishProcessing(w.cfg.forceCodec, timings, err)
+
 		return err
 	}
+	for i := range timings {
+		messages[i].Timing = &timings[i]
+	}
 
-	return w.writeCommon(ctx, messages, &semaphoreWeight, preserveAssignedFields)
+	return w.writeCommon(ctx, messages, &semaphoreWeight, preserveAssignedFields, timings, bufferWait)
 }
 
 func (w *WriterReconnector) writeCommon(
@@ -395,18 +415,22 @@ func (w *WriterReconnector) writeCommon(
 	messages []topicwritercommon.MessageWithDataContent,
 	semaphoreWeight *int64,
 	preserveAssignedFields bool,
+	timings []topicwritercommon.MessageTiming,
+	bufferWait time.Duration,
 ) (resErr error) {
 	uncompressedSize, err := w.checkMessages(messages)
-	if err != nil {
-		return err
+	var waiter MessageQueueAckWaiter
+	if err == nil {
+		waiter, err = w.addMessageToInternalQueueWithLock(messages, semaphoreWeight, preserveAssignedFields)
 	}
-
-	waiter, err := w.addMessageToInternalQueueWithLock(messages, semaphoreWeight, preserveAssignedFields)
+	if err != nil || w.cfg.forceCodec != rawtopiccommon.CodecUNSPECIFIED {
+		w.queue.finishProcessing(w.cfg.forceCodec, timings, err)
+	}
 	if err != nil {
 		return err
 	}
 	if w.queue.tracer != nil {
-		gtrace.TopicOnWriterAcceptedMessages(w.queue.tracer, w.queue.writer, len(messages), uncompressedSize)
+		gtrace.TopicOnWriterAcceptedMessages(w.queue.tracer, w.queue.writer, len(messages), uncompressedSize, bufferWait)
 	}
 	defer func() {
 		if resErr != nil {
@@ -479,6 +503,7 @@ func (w *WriterReconnector) createMessagesWithContent(messages []PublicMessage) 
 	onCompressDone := gtrace.TopicOnWriterCompressMessages(
 		w.cfg.Tracer,
 		&logCtx,
+		w.queue.writer,
 		w.writerInstanceID,
 		sessionID,
 		w.cfg.forceCodec.ToInt32(),

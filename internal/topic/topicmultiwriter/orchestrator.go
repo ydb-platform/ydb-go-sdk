@@ -408,6 +408,7 @@ func (o *orchestrator) saveMessageContent(msg *message) error {
 	onCompressDone := gtrace.TopicOnWriterCompressMessages(
 		tracer,
 		&logCtx,
+		trace.TopicWriterInfo{},
 		o.multiWriterCfg.ProducerIDPrefix,
 		"",
 		rawtopiccommon.CodecRaw.ToInt32(),
