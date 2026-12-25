@@ -36,6 +36,13 @@ func TestIsolation(t *testing.T) {
 	}
 }
 
+func TestApplyTxOptionRejectsWrappedIsolation(t *testing.T) {
+	settings := ExecuteSettings()
+	opt := struct{ Execute }{SnapshotRO}
+	require.False(t, settings.ApplyTxOption(opt, IsolationSettings(SnapshotRO), true))
+	require.False(t, settings.txControlSet)
+}
+
 func TestExecuteScriptSettings(t *testing.T) {
 	control := WithTxControl(tx.SnapshotReadOnlyTxControl())
 	_, ok := ExecuteScriptSettings(control)

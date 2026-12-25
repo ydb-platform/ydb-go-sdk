@@ -51,8 +51,8 @@ func IsolationSettings(iso Isolation) tx.Settings {
 func (iso isolation[M]) mode() tx.SettingsOption { return iso.level.mode() }
 
 func (iso isolation[M]) applyExecuteOption(s *executeSettings) {
-	if s.script {
-		s.scriptIsolation = true
+	if s.rejectIsolation {
+		s.isolationRejected = true
 
 		return
 	}
@@ -62,5 +62,3 @@ func (iso isolation[M]) applyExecuteOption(s *executeSettings) {
 func (iso isolation[M]) applyDoTxOption(s *doTxSettings) {
 	WithTxSettings(IsolationSettings(iso)).applyDoTxOption(s)
 }
-
-func (isolation[M]) thisOptionIsNotForExecuteOnTx() {}

@@ -274,8 +274,9 @@ func (tx *Transaction) executeSettings(opts ...options.Execute) (_ executeSettin
 		}
 		_, forbidden := opt.(options.ExecuteNoTx)
 		if forbidden || !settings.ApplyTxOption(opt, tx.txSettings, tx.s.allowMatchingTxControl) {
-			return nil, xerrors.WithStackTrace(fmt.Errorf("%w: set isolation at Begin or DoTx and remove it from this query. "+
-				"query.AllowMatchingTxControlInTx() only accepts WithTxControl with a matching BeginTx and no CommitTx",
+			return nil, xerrors.WithStackTrace(fmt.Errorf("%w: remove WithTxControl or the isolation level from this query. "+
+				"Set isolation at Begin or DoTx. query.AllowMatchingTxControlInTx() only accepts WithTxControl "+
+				"with a matching BeginTx and no CommitTx",
 				ErrOptionNotForTxExecute))
 		}
 	}

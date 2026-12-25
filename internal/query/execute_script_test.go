@@ -75,4 +75,12 @@ func TestExecuteScriptRejectsIsolation(t *testing.T) {
 		_, err := c.ExecuteScript(t.Context(), "SELECT 1", time.Hour, opt)
 		require.ErrorIs(t, err, errScriptIsolation)
 	}
+
+	mode := &testTxMode{
+		TransactionOption: query.WithSnapshotReadOnly(),
+		after:             func() { t.Fatal("unexpected evaluation of transaction settings") },
+	}
+	control := query.WithTxControl(query.TxControl(query.BeginTx(mode)))
+	_, err := c.ExecuteScript(t.Context(), "SELECT 1", time.Hour, control, wrapped{query.SnapshotRO})
+	require.ErrorIs(t, err, errScriptIsolation)
 }

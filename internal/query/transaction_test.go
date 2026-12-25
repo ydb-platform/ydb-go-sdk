@@ -572,7 +572,7 @@ func TestTransactionRejectsIsolation(t *testing.T) {
 			for _, opt := range []query.ExecuteOption{query.SnapshotRO, wrapped{query.SnapshotRO}} {
 				err := tx.Exec(t.Context(), "SELECT 1", opt)
 				require.ErrorIs(t, err, query.ErrOptionNotForTxExecute)
-				require.ErrorContains(t, err, "set isolation at Begin or DoTx")
+				require.ErrorContains(t, err, "Set isolation at Begin or DoTx")
 				require.ErrorContains(t, err, "matching BeginTx and no CommitTx")
 				require.Equal(t, id, tx.ID())
 			}

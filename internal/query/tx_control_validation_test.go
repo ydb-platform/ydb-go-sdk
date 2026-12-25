@@ -402,6 +402,7 @@ func TestTransactionRejectsTxControlByDefault(t *testing.T) {
 		} {
 			err := tr.Exec(t.Context(), "SELECT 1", opts...)
 			require.ErrorIs(t, err, query.ErrOptionNotForTxExecute)
+			require.ErrorContains(t, err, "remove WithTxControl or the isolation level")
 			require.ErrorContains(t, err, "query.AllowMatchingTxControlInTx()")
 			require.Equal(t, id, tr.ID())
 		}

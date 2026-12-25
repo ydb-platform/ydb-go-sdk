@@ -2,6 +2,7 @@ package query_test
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -9,6 +10,19 @@ import (
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/query"
 )
+
+func TestIsolationTypes(t *testing.T) {
+	seen := make(map[reflect.Type]bool)
+	for _, level := range []any{
+		&query.SerializableRW, &query.StrictSerializableRW, &query.SnapshotRO, &query.SnapshotRW,
+		&query.OnlineRO, &query.OnlineROWithInconsistentReads, &query.StaleRO,
+	} {
+		typ := reflect.TypeOf(level).Elem()
+		require.NotEqual(t, reflect.Interface, typ.Kind(), "expected a concrete isolation type, got %v", typ)
+		require.False(t, seen[typ], "duplicate isolation type %v", typ)
+		seen[typ] = true
+	}
+}
 
 func TestBegin(t *testing.T) {
 	for _, tt := range []struct {
