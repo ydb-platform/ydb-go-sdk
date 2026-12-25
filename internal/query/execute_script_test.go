@@ -64,6 +64,16 @@ func TestExecuteScriptRejectsIsolation(t *testing.T) {
 	c := testClient(t, NewMockQueryServiceClient(gomock.NewController(t)))
 	defer func() { _ = c.Close(t.Context()) }()
 
-	_, err := c.ExecuteScript(t.Context(), "SELECT 1", time.Hour, query.SnapshotRO)
-	require.ErrorIs(t, err, errScriptIsolation)
+	type wrapped struct{ query.ExecuteOption }
+
+	for _, opts := range [][]query.ExecuteOption{
+		{query.SnapshotRO},
+		{(*query.Isolation)(nil)},
+		{wrapped{query.SnapshotRO}},
+		{query.Isolation(-1)},
+		{query.WithTxControl(query.SnapshotReadOnlyTxControl()), wrapped{query.SnapshotRO}},
+	} {
+		_, err := c.ExecuteScript(t.Context(), "SELECT 1", time.Hour, opts...)
+		require.ErrorIs(t, err, errScriptIsolation)
+	}
 }

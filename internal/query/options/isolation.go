@@ -40,6 +40,11 @@ func (iso Isolation) mode() tx.SettingsOption {
 }
 
 func (iso Isolation) applyExecuteOption(s *executeSettings) {
+	if s.script {
+		s.scriptIsolation = true
+
+		return
+	}
 	WithTxControl(tx.NewControl(tx.BeginTx(iso.mode()), tx.CommitTx())).applyExecuteOption(s)
 }
 

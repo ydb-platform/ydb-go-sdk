@@ -35,7 +35,8 @@ type (
 // By default DoTx begins before the callback. [WithLazyTx] defers the start
 // until the first query.
 //
-// Only the named constants are valid. Using an unknown value panics.
+// Only the named constants are valid. An unknown value panics when used
+// to start a transaction.
 //
 // Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
 // The experimental designation will be removed in June 2027.

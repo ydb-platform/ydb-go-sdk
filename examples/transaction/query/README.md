@@ -7,7 +7,7 @@ go run -ydb="grpcs://endpoint/?database=database"
 
 ## Strict serializable read-write transactions
 
-Use `query.Begin` with `query.StrictSerializableRW` when beginning an explicit Query Service transaction, or `query.StrictSerializableRW` for a single committed query. The existing serializable mode remains the default.
+Use `query.Begin` with `query.StrictSerializableRW` when beginning an explicit Query Service transaction, or `query.StrictSerializableRW` for a single committed query. `DoTx` defaults to `query.SerializableRW`. For a standalone query without an explicit level, the server chooses the transaction mode.
 
 An explicit transaction exposes the commit timestamp after `CommitTx` succeeds:
 

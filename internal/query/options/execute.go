@@ -51,6 +51,8 @@ type (
 		txControl               *tx.Control
 		txControlSet            bool
 		txConflict              bool
+		script                  bool
+		scriptIsolation         bool
 		commitControls          []*tx.Control
 		snapshot                *Ydb_Query.TransactionControl
 		retryOptions            []retry.Option
@@ -215,6 +217,24 @@ func ExecuteSettings(opts ...Execute) *executeSettings {
 	settings.finishTxControl(slices.Contains(settings.commitControls, settings.txControl))
 
 	return &settings
+}
+
+func ExecuteScriptSettings(opts ...Execute) (*executeSettings, bool) {
+	settings := defaultExecuteSettings()
+	settings.script = true
+	for _, opt := range opts {
+		if opt == (*Isolation)(nil) {
+			return nil, false
+		}
+		if opt != nil {
+			opt.applyExecuteOption(&settings)
+		}
+		if settings.scriptIsolation {
+			return nil, false
+		}
+	}
+
+	return &settings, true
 }
 
 func (s *executeSettings) ApplyTxOption(opt Execute, begin tx.Settings, allowMatching bool) bool {
