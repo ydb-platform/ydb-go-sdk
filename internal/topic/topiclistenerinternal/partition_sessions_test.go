@@ -122,7 +122,15 @@ func TestListenerWorkerErrorEndsBothPartitionSessions(t *testing.T) {
 	updates := make(chan update, 6)
 	sessions := topicreadercommon.NewPartitionSessionStorage(&trace.Topic{
 		OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
-			updates <- update{info.Topic, info.Delta, ctx.Err() != nil}
+			// A rejected partition can be canceled before the listener stops.
+			for _, session := range listener.sessions.GetAll() {
+				if session.Topic == info.Topic {
+					updates <- update{info.Topic, info.Delta, session.Context().Err() != nil}
+
+					return
+				}
+			}
+			t.Errorf("missing partition session for %q", info.Topic)
 		},
 	}, listener.cfg.TopicReaderInfo)
 	listener.sessions = &sessions

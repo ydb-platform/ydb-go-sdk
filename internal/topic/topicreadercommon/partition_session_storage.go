@@ -9,6 +9,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicreader"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xsync"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
@@ -49,17 +50,20 @@ func NewPartitionSessionStorage(tracer *trace.Topic, reader trace.TopicReaderInf
 }
 
 func (c *PartitionSessionStorage) Add(session *PartitionSession) error {
-	c.m.Lock()
-	c.initNeedLock()
-	if _, ok := c.sessions[session.StreamPartitionSessionID]; ok {
-		c.m.Unlock()
+	err := xsync.WithLock(&c.m, func() error {
+		c.initNeedLock()
+		if _, ok := c.sessions[session.StreamPartitionSessionID]; ok {
+			return xerrors.WithStackTrace(fmt.Errorf("session id already existed: %v", session.StreamPartitionSessionID))
+		}
+		c.sessions[session.StreamPartitionSessionID] = &sessionInfo{Session: session}
 
-		return xerrors.WithStackTrace(fmt.Errorf("session id already existed: %v", session.StreamPartitionSessionID))
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-	c.sessions[session.StreamPartitionSessionID] = &sessionInfo{Session: session}
-	c.m.Unlock()
 
-	if report := c.report; report != nil {
+	if report := c.report; report != nil && session.Context().Err() == nil {
 		topic := session.Topic
 		report(topic, 1)
 		// If cancellation raced with publication, AfterFunc still runs the end after the start.

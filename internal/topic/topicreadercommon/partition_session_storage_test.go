@@ -23,6 +23,13 @@ func TestPartitionSessionStorageReportsEndWhenStreamIsCanceled(t *testing.T) {
 	require.NoError(t, storage.Add(session))
 	require.Equal(t, 1, xtest.Receive(t, deltas, "partition session started"))
 
+	require.Error(t, storage.Add(session))
+	require.Empty(t, deltas, "a duplicate must not report another start")
+
 	cancel()
 	require.Equal(t, -1, xtest.Receive(t, deltas, "partition session ended"))
+
+	late := NewPartitionSession(stream, "/late", 2, 1, "", 2, 2, 0)
+	require.NoError(t, storage.Add(late))
+	require.Empty(t, deltas, "an already canceled session must not report a start")
 }
