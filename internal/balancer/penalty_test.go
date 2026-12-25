@@ -156,7 +156,9 @@ func TestOverloadedNodeBeforeFailedNode(t *testing.T) {
 		for range 2 {
 			require.Same(t, remote, b.connections().Next())
 		}
+		before := b.connections()
 		b.penalize(remote, overloadPenalty)
+		require.Same(t, before, b.connections(), "no spare node to rotate in")
 		for range 2 {
 			require.Same(t, remote, b.connections().Next())
 		}
