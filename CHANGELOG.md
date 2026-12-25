@@ -1,3 +1,12 @@
+## v3.160.3
+
+### Bug fixes
+
+* Changed `retry.Retry` and `retry.RetryWithResult` to reset the backoff step only when the backoff type changes.
+* Fixed a panic in `database/sql` when binding a nil pointer to a type with a value-receiver `Value` method. Such arguments now bind as typed NULL when the SDK can determine the YDB type. Unknown types and collections containing such pointers return a binding error
+* Fixed conflicting `WithTxControl` and `WithTxSettings` options silently overriding each other in Query Service calls. `Session.Begin` now captures transaction settings once, even for lazy transactions. `WithCommit` no longer modifies a control reused by another call. Queries inside a transaction now reject `WithTxControl` by default. The deprecated `query.AllowMatchingTxControlInTx()` option restores support for matching `BeginTx` controls and will be removed after June 2027
+* Changed `ydb.Open` and `Driver.With` to reject `balancers.WithMaxConnections(p, 1)` when creating a balancer. Use `balancers.SingleConn()` for a single connection.
+
 ## v3.160.2
 
 ### Bug fixes
