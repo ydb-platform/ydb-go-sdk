@@ -9,6 +9,7 @@ import (
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/arrow"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/options"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/result"
@@ -31,10 +32,18 @@ type (
 		databaseIdentity         *querytimestamp.Identity
 		trace                    *trace.Query
 		lazyTx                   bool
+		allowMatchingTxControl   bool
 		defaultArrowDecoder      arrow.Decoder
 		streamResultCloseTimeout time.Duration
 	}
 )
+
+func (s *Session) applyConfig(cfg *config.Config) {
+	s.lazyTx = cfg.LazyTx()
+	s.allowMatchingTxControl = cfg.AllowMatchingTxControlInTx()
+	s.databaseIdentity = cfg.DatabaseIdentity()
+	s.defaultArrowDecoder = cfg.DefaultArrowDecoder()
+}
 
 func (s *Session) withDefaultExecuteOptions(opts ...options.Execute) []options.Execute {
 	if s.defaultArrowDecoder == nil {
@@ -151,29 +160,26 @@ func (s *Session) Begin(
 		}
 	}()
 
-	if lazyTx := baseTx.LazyTxFromContext(ctx, s.lazyTx); lazyTx {
-		if !s.IsAlive() {
-			return nil, xerrors.WithStackTrace(xerrors.Operation(
-				xerrors.WithStatusCode(Ydb.StatusIds_BAD_SESSION),
-			))
-		}
-
-		return &Transaction{
-			s:          s,
-			txSettings: txSettings,
-		}, nil
+	lazy := baseTx.LazyTxFromContext(ctx, s.lazyTx)
+	if lazy && !s.IsAlive() {
+		return nil, xerrors.WithStackTrace(xerrors.Operation(
+			xerrors.WithStatusCode(Ydb.StatusIds_BAD_SESSION),
+		))
 	}
 
-	txID, err := begin(ctx, s, txSettings)
-	if err != nil {
-		return nil, xerrors.WithStackTrace(err)
-	}
-
-	return &Transaction{
-		LazyID:     baseTx.ID(txID),
-		txSettings: txSettings,
+	tr := &Transaction{
 		s:          s,
-	}, nil
+		txSettings: options.SnapshotTxSettings(txSettings),
+	}
+	if !lazy {
+		txID, err := begin(ctx, s, tr.txSettings)
+		if err != nil {
+			return nil, xerrors.WithStackTrace(err)
+		}
+		tr.SetTxID(txID)
+	}
+
+	return tr, nil
 }
 
 func (s *Session) execute(ctx context.Context,
@@ -315,6 +321,9 @@ func (s *Session) Query(ctx context.Context, q string, opts ...options.Execute) 
 // [Apache Arrow]: https://arrow.apache.org/
 func (s *Session) QueryArrow(ctx context.Context, q string, opts ...options.Execute) (_ arrow.Result, finalErr error) {
 	settings := options.ExecuteSettings(opts...)
+	if settings.HasTxConflict() {
+		return nil, xerrors.WithStackTrace(errConflictingTxOptions)
+	}
 
 	defer func() {
 		if finalErr != nil {

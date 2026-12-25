@@ -236,6 +236,36 @@ func TestQueryTxExecute(t *testing.T) {
 	})
 }
 
+func TestQueryTxControlInTransaction(t *testing.T) {
+	scope := newScope(t)
+	compat := scope.NonCachingDriver(
+		ydb.WithQueryConfigOption(query.AllowMatchingTxControlInTx()), //nolint:staticcheck // Test legacy compatibility.
+	)
+	defer func() { _ = compat.Close(scope.Ctx) }()
+
+	match := query.WithTxControl(query.SerializableReadWriteTxControl())
+	for _, lazy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("lazy=%v", lazy), func(t *testing.T) {
+			err := scope.Driver().Query().DoTx(scope.Ctx, func(ctx context.Context, tx query.TxActor) error {
+				require.ErrorIs(t, tx.Exec(ctx, "SELECT 1", match), query.ErrOptionNotForTxExecute)
+				require.Equal(t, lazy, tx.ID() == baseTx.LazyTxID)
+
+				return tx.Exec(ctx, "SELECT 1", query.WithCommit())
+			}, query.WithLazyTx(lazy))
+			require.NoError(t, err)
+
+			err = compat.Query().DoTx(scope.Ctx, func(ctx context.Context, tx query.TxActor) error {
+				if err := tx.Exec(ctx, "SELECT 1", match); err != nil {
+					return err
+				}
+
+				return tx.Exec(ctx, "SELECT 1", match, query.WithCommit())
+			}, query.WithLazyTx(lazy))
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestQueryLazyTxExecute(t *testing.T) {
 	scope := newScope(t)
 

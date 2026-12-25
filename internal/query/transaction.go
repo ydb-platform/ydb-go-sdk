@@ -208,16 +208,6 @@ func (tx *Transaction) NodeID() uint32 {
 	return tx.s.NodeID()
 }
 
-func (tx *Transaction) txControl() *baseTx.Control {
-	if tx.ID() != baseTx.LazyTxID {
-		return baseTx.NewControl(baseTx.WithTxID(tx.ID()))
-	}
-
-	return baseTx.NewControl(
-		baseTx.BeginTx(tx.txSettings...),
-	)
-}
-
 func (tx *Transaction) Exec(ctx context.Context, q string, opts ...options.Execute) (finalErr error) {
 	txSettings, err := tx.executeSettings(opts...)
 	if err != nil {
@@ -277,41 +267,28 @@ func (tx *Transaction) Exec(ctx context.Context, q string, opts ...options.Execu
 }
 
 func (tx *Transaction) executeSettings(opts ...options.Execute) (_ executeSettings, finalErr error) {
-	opts = tx.s.withDefaultExecuteOptions(opts...)
-	filteredOpts := make([]options.Execute, 0, len(opts))
-	for _, opt := range opts {
+	settings := options.ExecuteSettings()
+	for _, opt := range tx.s.withDefaultExecuteOptions(opts...) {
 		if opt == nil {
 			return nil, xerrors.WithStackTrace(errNilOption)
 		}
-		if _, has := opt.(options.ExecuteNoTx); has {
-			// ExecuteNoTx options are normally not allowed on transactions.
-			// However, if the option is a TxControl and its value matches the
-			// transaction's TxControl settings used to begin the transaction,
-			// we allow it but filter it out (since we'll use tx.txControl() instead).
-			// TxControlOption is defined as type TxControlOption tx.Control
-			if txControlOpt, ok := opt.(*options.TxControlOption); ok {
-				providedControl := (*baseTx.Control)(txControlOpt)
-				// Compare against the original txSettings used to begin the transaction,
-				// not against the current txControl() which may use TxID
-				expectedControl := baseTx.NewControl(baseTx.BeginTx(tx.txSettings...))
-
-				if providedControl.Equal(expectedControl) {
-					// Matching TxControl - skip it and continue (don't add to filteredOpts)
-					continue
-				}
+		if _, forbidden := opt.(options.ExecuteNoTx); forbidden {
+			return nil, xerrors.WithStackTrace(fmt.Errorf("%T: %w", opt, ErrOptionNotForTxExecute))
+		}
+		if !settings.ApplyTxOption(opt, tx.txSettings, tx.s.allowMatchingTxControl) {
+			if tx.s.allowMatchingTxControl {
+				return nil, xerrors.WithStackTrace(fmt.Errorf("%w: WithTxControl requires a matching BeginTx "+
+					"without CommitTx", ErrOptionNotForTxExecute))
 			}
 
-			return nil, xerrors.WithStackTrace(
-				fmt.Errorf("%T: %w", opt, ErrOptionNotForTxExecute),
-			)
+			return nil, xerrors.WithStackTrace(fmt.Errorf("%w: remove WithTxControl from queries in a transaction "+
+				"or pass ydb.WithQueryConfigOption(query.AllowMatchingTxControlInTx()) to ydb.Open for matching settings",
+				ErrOptionNotForTxExecute))
 		}
-		// Add non-ExecuteNoTx options to filtered list
-		filteredOpts = append(filteredOpts, opt)
 	}
+	settings.BindTx(tx.ID(), tx.txSettings)
 
-	return options.ExecuteSettings(append([]options.Execute{
-		options.WithTxControl(tx.txControl()),
-	}, filteredOpts...)...), nil
+	return settings, nil
 }
 
 func (tx *Transaction) Query(ctx context.Context, q string, opts ...options.Execute) (_ query.Result, finalErr error) {

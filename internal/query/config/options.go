@@ -113,6 +113,12 @@ func AllowImplicitSessions() Option {
 	}
 }
 
+func AllowMatchingTxControlInTx() Option {
+	return func(c *Config) {
+		c.allowMatchingTxControl = true
+	}
+}
+
 func WithLazyTx(lazyTx bool) Option {
 	return func(c *Config) {
 		c.lazyTx = lazyTx

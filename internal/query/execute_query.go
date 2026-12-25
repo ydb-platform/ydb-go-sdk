@@ -38,7 +38,7 @@ type executeSettings interface {
 	ResourcePool() string
 	ResponsePartLimitSizeBytes() int64
 	Label() string
-	UserProvidedTxControl() bool
+	HasTxConflict() bool
 	IssuesOpts() func([]*Ydb_Issue.IssueMessage)
 	ResponsePartPrefetch() int
 	ArrowDecoder() arrow.Decoder

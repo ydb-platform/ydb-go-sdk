@@ -169,8 +169,8 @@ func WithRetryBudget(b budget.Budget) options.RetryOptionsOption {
 }
 
 // WithLazyTx enables or disables lazy transactions for a specific DoTx call.
-// When enabled, the Begin call will be a no-op and the first execute will create
-// an interactive transaction with the given transaction settings.
+// When enabled, Begin captures the transaction settings locally and the first
+// query creates the interactive transaction on the server.
 //
 // Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
 func WithLazyTx(lazyTx bool) options.DoTxOption {
@@ -184,4 +184,15 @@ func WithLazyTx(lazyTx bool) options.DoTxOption {
 // Working with `query.Client.{Exec,Query,QueryResultSet,QueryRow}`.
 func AllowImplicitSessions() config.Option {
 	return config.AllowImplicitSessions()
+}
+
+// AllowMatchingTxControlInTx allows [WithTxControl] inside a transaction only
+// for a [BeginTx] with the original settings and no commit flag.
+// Pass ydb.WithQueryConfigOption(query.AllowMatchingTxControlInTx()) to ydb.Open.
+//
+// Deprecated: Set transaction settings at Begin or DoTx and remove [WithTxControl]
+// from queries in the transaction. Use [WithCommit] to commit with the last query.
+// Will be removed after June 2027.
+func AllowMatchingTxControlInTx() config.Option {
+	return config.AllowMatchingTxControlInTx()
 }

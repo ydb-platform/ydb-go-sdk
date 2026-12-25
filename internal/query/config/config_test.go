@@ -22,6 +22,7 @@ func TestNew(t *testing.T) {
 		require.Equal(t, DefaultSessionDeleteTimeout, cfg.SessionDeleteTimeout())
 		require.NotNil(t, cfg.Trace())
 		require.False(t, cfg.AllowImplicitSessions())
+		require.False(t, cfg.AllowMatchingTxControlInTx())
 		require.Equal(t, uint64(0), cfg.PoolSessionUsageLimit())
 		require.Equal(t, time.Duration(0), cfg.PoolSessionUsageTTL())
 		require.Equal(t, time.Duration(0), cfg.SessionIdleTimeToLive())
@@ -101,6 +102,10 @@ func TestNew(t *testing.T) {
 	t.Run("AllowImplicitSessions", func(t *testing.T) {
 		cfg := New(AllowImplicitSessions())
 		require.True(t, cfg.AllowImplicitSessions())
+	})
+
+	t.Run("AllowMatchingTxControlInTx", func(t *testing.T) {
+		require.True(t, New(AllowMatchingTxControlInTx()).AllowMatchingTxControlInTx())
 	})
 
 	t.Run("WithLazyTx", func(t *testing.T) {
