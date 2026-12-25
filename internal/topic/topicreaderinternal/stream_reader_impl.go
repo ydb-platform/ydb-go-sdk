@@ -57,6 +57,7 @@ type topicStreamReaderImpl struct {
 	stream           topicreadercommon.RawTopicReaderStream
 	readConnectionID string
 	readerID         int64
+	balance          topicreadercommon.ReaderBalance
 
 	m       xsync.RWMutex
 	err     error
@@ -376,6 +377,7 @@ func (r *topicStreamReaderImpl) ReadMessageBatch(
 
 	defer func() {
 		if err == nil {
+			r.changeBalance(-len(batch.Messages), 0)
 			r.freeBufferFromMessages(batch)
 		}
 	}()
@@ -676,6 +678,7 @@ func (r *topicStreamReaderImpl) getRestBufferBytes() int {
 func (r *topicStreamReaderImpl) readMessagesLoop(ctx context.Context) {
 	ctx, cancel := xcontext.WithCancel(ctx)
 	defer cancel()
+	defer r.sessionController.ReleasePendingCommits()
 
 	for {
 		serverMessage, err := r.stream.Recv()
@@ -774,6 +777,7 @@ func (r *topicStreamReaderImpl) dataRequestLoop(ctx context.Context) {
 			if err := r.sendDataRequest(sum); err != nil {
 				return
 			}
+			r.changeBalance(0, sum)
 		}
 	}
 }
@@ -808,7 +812,16 @@ func (r *topicStreamReaderImpl) updateTokenLoop(ctx context.Context) {
 	}
 }
 
+func (r *topicStreamReaderImpl) changeBalance(bufferedMessages, creditBytes int) {
+	if r.cfg.Trace.OnReaderBalanceChanged != nil {
+		r.balance.Change(r.cfg.Trace, trace.TopicReaderBalanceInfo{
+			Reader: r.cfg.TopicReaderInfo, BufferedMessages: int64(bufferedMessages), CreditBytes: int64(creditBytes),
+		})
+	}
+}
+
 func (r *topicStreamReaderImpl) onReadResponse(msg *rawtopicreader.ReadResponse) (err error) {
+	r.changeBalance(0, -msg.BytesSize)
 	resCapacity := r.addRestBufferBytes(-msg.BytesSize)
 
 	logCtx := r.cfg.BaseContext
@@ -824,7 +837,12 @@ func (r *topicStreamReaderImpl) onReadResponse(msg *rawtopicreader.ReadResponse)
 
 	for _, batch := range batches {
 		topic, count := topicreadercommon.BatchMetricSnapshot(batch, r.cfg.Trace.OnReaderReceivedMessages != nil)
+		// Reserve before the batch becomes readable, so its release cannot come first.
+		buffered := len(batch.Messages)
+		r.changeBalance(buffered, 0)
 		if err := r.batcher.PushBatches(batch); err != nil {
+			r.changeBalance(-buffered, 0)
+
 			return err
 		}
 		if count > 0 {
@@ -875,6 +893,9 @@ func (r *topicStreamReaderImpl) CloseWithError(ctx context.Context, reason error
 	if closeErr == nil {
 		closeErr = bgCloseErr
 	}
+	if r.cfg.Trace.OnReaderBalanceChanged != nil {
+		r.balance.Close(r.cfg.Trace, r.cfg.TopicReaderInfo)
+	}
 
 	return closeErr
 }
@@ -886,7 +907,7 @@ func (r *topicStreamReaderImpl) onCommitResponse(msg *rawtopicreader.CommitOffse
 		if err != nil {
 			return fmt.Errorf("ydb: can't found session on commit response: %w", err)
 		}
-		partition.SetCommittedOffsetForward(commit.CommittedOffset)
+		messagesCount := topicreadercommon.RegisterCommitAcknowledged(partition, commit.CommittedOffset)
 
 		logCtx := r.cfg.BaseContext
 		gtrace.TopicOnReaderCommittedNotify(
@@ -897,6 +918,8 @@ func (r *topicStreamReaderImpl) onCommitResponse(msg *rawtopicreader.CommitOffse
 			partition.PartitionID,
 			partition.StreamPartitionSessionID.ToInt64(),
 			commit.CommittedOffset.ToInt64(),
+			r.cfg.TopicReaderInfo,
+			messagesCount,
 		)
 
 		r.committer.OnCommitNotify(partition, commit.CommittedOffset)
@@ -933,6 +956,7 @@ func (r *topicStreamReaderImpl) onStartPartitionSessionRequest(m *rawtopicreader
 		clientSessionCounter.Add(1),
 		m.CommittedOffset,
 	)
+	session.SetupCommitMetrics(r.cfg.Trace, r.cfg.TopicReaderInfo)
 	if err := r.sessionController.Add(session); err != nil {
 		return err
 	}
@@ -1006,7 +1030,7 @@ func (r *topicStreamReaderImpl) onStopPartitionSessionRequest(m *rawtopicreader.
 
 	session.SetNoMoreMessages()
 	if !m.Graceful {
-		session.Close()
+		session.ForceStop(m.CommittedOffset, r.readConnectionID)
 	}
 
 	return r.batcher.PushRawMessage(session, m)

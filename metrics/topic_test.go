@@ -207,7 +207,7 @@ func TestWithTracesSelectsTopicDescriptorRegistry(t *testing.T) {
 
 		require.Empty(t, root.vectors)
 		require.Len(t, writer.vectors, 3)
-		require.Len(t, reader.vectors, 4)
+		require.Len(t, reader.vectors, 8)
 		for name := range writer.vectors {
 			require.True(t, strings.HasPrefix(name, "ydb.topic.writer."), name)
 		}
@@ -219,9 +219,23 @@ func TestWithTracesSelectsTopicDescriptorRegistry(t *testing.T) {
 	t.Run("root descriptors with legacy scopes", func(t *testing.T) {
 		root := topicTestDescriptors{newTopicTestConfig(&details)}
 		WithTraces(rootConfig{Config: newTopicTestConfig(&details), RegistryWithDescriptors: root})
-		require.Len(t, root.vectors, 7)
+		require.Len(t, root.vectors, 9)
 		require.Contains(t, root.vectors, name)
 		require.Equal(t, "{error}", root.vectors[name].unit)
+	})
+
+	t.Run("root gauge descriptors with legacy scopes", func(t *testing.T) {
+		type rootGaugeConfig struct {
+			Config
+			RegistryWithDescriptors
+			RegistryWithGaugeDescriptors
+		}
+		root := topicTestDescriptors{newTopicTestConfig(&details)}
+		WithTraces(rootGaugeConfig{
+			Config: newTopicTestConfig(&details), RegistryWithDescriptors: root, RegistryWithGaugeDescriptors: root,
+		})
+		require.Len(t, root.vectors, 11)
+		require.Equal(t, "By", root.vectors["ydb.topic.reader.credit_balance_bytes"].unit)
 	})
 
 	t.Run("only writer falls back to root descriptors", func(t *testing.T) {
@@ -233,7 +247,7 @@ func TestWithTracesSelectsTopicDescriptorRegistry(t *testing.T) {
 
 		require.Empty(t, writer.vectors)
 		require.Len(t, root.vectors, 3)
-		require.Len(t, reader.vectors, 4)
+		require.Len(t, reader.vectors, 8)
 		require.Contains(t, reader.vectors, name)
 		const sending = "ydb.topic.writer.sending.messages"
 		require.Contains(t, root.vectors, sending)
@@ -245,6 +259,7 @@ func TestTopicCounterRegistryContract(t *testing.T) {
 	for _, tc := range []struct {
 		name                                      string
 		received, delivered, bytes, sessionErrors string
+		queued, acknowledged, buffered, credit    string
 		readerNameLabel, errorTypeLabel           string
 		messageUnit, bytesUnit, errorUnit         string
 		descriptors                               bool
@@ -255,6 +270,10 @@ func TestTopicCounterRegistryContract(t *testing.T) {
 			delivered:       "custom_ydb_topic_reader_delivered_messages",
 			bytes:           "custom_ydb_topic_reader_received_bytes",
 			sessionErrors:   "custom_ydb_topic_reader_session_errors",
+			queued:          "custom_ydb_topic_reader_commit_queued",
+			acknowledged:    "custom_ydb_topic_reader_commit_acknowledged",
+			buffered:        "custom_ydb_topic_reader_local_buffer_messages",
+			credit:          "custom_ydb_topic_reader_credit_balance_bytes",
 			readerNameLabel: "reader_name", errorTypeLabel: "error_type",
 		},
 		{
@@ -263,13 +282,17 @@ func TestTopicCounterRegistryContract(t *testing.T) {
 			delivered:       "ydb.topic.reader.delivered.messages",
 			bytes:           "ydb.topic.reader.received.bytes",
 			sessionErrors:   "ydb.topic.reader.session.errors",
+			queued:          "ydb.topic.reader.commit.queued",
+			acknowledged:    "ydb.topic.reader.commit.acknowledged",
+			buffered:        "ydb.topic.reader.local_buffer.messages",
+			credit:          "ydb.topic.reader.credit_balance_bytes",
 			readerNameLabel: "reader.name", errorTypeLabel: "error.type",
 			messageUnit: "{message}", bytesUnit: "By", errorUnit: "{error}",
 			descriptors: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			details := trace.TopicReaderMessageEvents | trace.TopicListenerStreamEvents
+			details := trace.TopicReaderMessageEvents | trace.TopicReaderStreamEvents | trace.TopicListenerStreamEvents
 			cfg := newTopicTestConfig(&details)
 			var registry Config = cfg
 			pull := map[string]string{
@@ -288,7 +311,7 @@ func TestTopicCounterRegistryContract(t *testing.T) {
 			scopes := topicTestScopes{Config: cfg, reader: registry, writer: writer.withDescriptors(!tc.descriptors)}
 			tr := topic(scopes, nil).bind(topicTestDriver("a/../db"))
 			emitTopicContractEvents(tr)
-			require.Len(t, cfg.vectors, 4)
+			require.Len(t, cfg.vectors, 8)
 
 			messageLabelNames := []string{"endpoint", "database", "topic", "consumer", tc.readerNameLabel}
 			pullMessages := topicLabels(pull, "topic", "/orders")
@@ -314,6 +337,22 @@ func TestTopicCounterRegistryContract(t *testing.T) {
 					"retry_decision", "status_code", tc.errorTypeLabel,
 				},
 				&topicTestCounter{labels: listenerError, incs: 1},
+			)
+			requireTopicCounter(t, cfg, tc.queued, tc.messageUnit, messageLabelNames,
+				&topicTestCounter{labels: pullMessages, adds: []int64{5}},
+				&topicTestCounter{labels: listenerMessages, adds: []int64{2}},
+			)
+			requireTopicCounter(t, cfg, tc.acknowledged, tc.messageUnit, messageLabelNames,
+				&topicTestCounter{labels: pullMessages, adds: []int64{4}},
+				&topicTestCounter{labels: listenerMessages, adds: []int64{2}},
+			)
+			streamLabelNames := []string{"endpoint", "database", "consumer", tc.readerNameLabel}
+			requireTopicCounter(t, cfg, tc.buffered, tc.messageUnit, streamLabelNames,
+				&topicTestCounter{labels: pull, adds: []int64{3, -1}},
+				&topicTestCounter{labels: listener, adds: []int64{1}},
+			)
+			requireTopicCounter(t, cfg, tc.credit, tc.bytesUnit, streamLabelNames,
+				&topicTestCounter{labels: pull, adds: []int64{100, -60}},
 			)
 			checkWriterCounters(t, writer, &tr, !tc.descriptors)
 
@@ -347,17 +386,27 @@ func emitTopicContractEvents(tr trace.Topic) {
 		gtrace.TopicOnReaderReceivedMessages(&tr, pull, "/orders", n)
 		gtrace.TopicOnReaderDeliveredMessages(&tr, pull, "/orders", n)
 		gtrace.TopicOnReaderReceivedBytes(&tr, pull, n)
+		gtrace.TopicOnReaderCommitQueued(&tr, pull, "/orders", n)
+		gtrace.TopicOnReaderCommittedNotify(&tr, nil, "", "/orders", 0, 0, 0, pull, int64(n))
 	}
+	gtrace.TopicOnReaderBalanceChanged(&tr, pull, 0, 0)
 	gtrace.TopicOnReaderSessionError(&tr, listener, true, nil)
 	disconnected := grpcStatus.Error(grpcCodes.Unavailable, "disconnected")
 	gtrace.TopicOnReaderReceivedMessages(&tr, pull, "/orders", 12)
 	gtrace.TopicOnReaderDeliveredMessages(&tr, pull, "/orders", 8)
 	gtrace.TopicOnReaderReceivedBytes(&tr, pull, 100)
 	gtrace.TopicOnReaderSessionError(&tr, pull, true, disconnected)
+	gtrace.TopicOnReaderCommitQueued(&tr, pull, "/orders", 5)
+	gtrace.TopicOnReaderCommittedNotify(&tr, nil, "", "/orders", 0, 0, 0, pull, 4)
+	gtrace.TopicOnReaderBalanceChanged(&tr, pull, 3, 100)
+	gtrace.TopicOnReaderBalanceChanged(&tr, pull, -1, -60)
 	gtrace.TopicOnReaderReceivedMessages(&tr, listener, "/payments", 3)
 	gtrace.TopicOnReaderDeliveredMessages(&tr, listener, "/payments", 2)
 	gtrace.TopicOnReaderReceivedBytes(&tr, listener, 40)
 	gtrace.TopicOnReaderSessionError(&tr, listener, false, disconnected)
+	gtrace.TopicOnReaderCommitQueued(&tr, listener, "/payments", 2)
+	gtrace.TopicOnReaderCommittedNotify(&tr, nil, "", "/payments", 0, 0, 0, listener, 2)
+	gtrace.TopicOnReaderBalanceChanged(&tr, listener, 1, 0)
 }
 
 func requireTopicCounter(
@@ -466,25 +515,25 @@ func TestTopicCounterDetails(t *testing.T) {
 	tr := topic(cfg, nil).bind(topicTestDriver(""))
 
 	for _, tc := range []struct {
-		name                   string
-		details                trace.Details
-		pullMessages, listener bool
-		writerMessages         bool
+		name                                string
+		details                             trace.Details
+		pullMessages, pullCommits, listener bool
+		writerMessages                      bool
 	}{
-		{"disabled", trace.TopicReaderCustomerEvents, false, false, false},
-		{"pull messages", trace.TopicReaderMessageEvents, true, false, false},
-		{"pull stream events", trace.TopicReaderStreamEvents, false, false, false},
-		{"listener", trace.TopicListenerStreamEvents, false, true, false},
-		{"writer messages", trace.TopicWriterStreamEvents, false, false, true},
-		{"writer lifecycle", trace.TopicWriterStreamLifeCycleEvents, false, false, false},
-		{"all", trace.DetailsAll, true, true, true},
+		{"disabled", trace.TopicReaderCustomerEvents, false, false, false, false},
+		{"pull messages", trace.TopicReaderMessageEvents, true, false, false, false},
+		{"pull stream events", trace.TopicReaderStreamEvents, false, true, false, false},
+		{"listener", trace.TopicListenerStreamEvents, false, false, true, false},
+		{"writer messages", trace.TopicWriterStreamEvents, false, false, false, true},
+		{"writer lifecycle", trace.TopicWriterStreamLifeCycleEvents, false, false, false, false},
+		{"all", trace.DetailsAll, true, true, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			details = tc.details
 			for _, listener := range []bool{false, true} {
-				messages := tc.pullMessages
+				messages, commits := tc.pullMessages, tc.pullCommits
 				if listener {
-					messages = tc.listener
+					messages, commits = tc.listener, tc.listener
 				}
 				before := cfg.calls()
 				reader := trace.TopicReaderInfo{Listener: listener}
@@ -492,11 +541,20 @@ func TestTopicCounterDetails(t *testing.T) {
 				gtrace.TopicOnReaderDeliveredMessages(&tr, reader, "/orders", 1)
 				gtrace.TopicOnReaderReceivedBytes(&tr, reader, 1)
 				gtrace.TopicOnReaderSessionError(&tr, reader, false, errors.New("failure"))
+				gtrace.TopicOnReaderCommitQueued(&tr, reader, "/orders", 1)
+				gtrace.TopicOnReaderCommittedNotify(&tr, nil, "", "/orders", 0, 0, 0, reader, 1)
+				gtrace.TopicOnReaderBalanceChanged(&tr, reader, 1, 1)
 				after := cfg.calls()
 				for _, name := range []string{
 					readerPrefix + "received_messages", readerPrefix + "delivered_messages", readerPrefix + "received_bytes",
 				} {
 					require.Equal(t, messages, after[name] > before[name], name)
+				}
+				for _, name := range []string{readerPrefix + "commit_queued", readerPrefix + "commit_acknowledged"} {
+					require.Equal(t, commits, after[name] > before[name], name)
+				}
+				for _, name := range []string{readerPrefix + "local_buffer_messages", readerPrefix + "credit_balance_bytes"} {
+					require.Greater(t, after[name], before[name], name)
 				}
 				name := readerPrefix + "session_errors"
 				require.Equal(t, listener && tc.listener, after[name] > before[name], name)
@@ -515,13 +573,27 @@ func TestTopicCounterDetails(t *testing.T) {
 	}
 }
 
+func TestTopicBalanceGaugesStayBalancedAcrossDetailChanges(t *testing.T) {
+	details := trace.TopicReaderMessageEvents
+	cfg := newTopicTestConfig(&details)
+	tr := topic(cfg, nil).bind(topicTestDriver(""))
+	reader := trace.TopicReaderInfo{}
+	gtrace.TopicOnReaderBalanceChanged(&tr, reader, 3, 100)
+	details = 0
+	gtrace.TopicOnReaderBalanceChanged(&tr, reader, -1, -60)
+	details = trace.TopicReaderMessageEvents
+	gtrace.TopicOnReaderBalanceChanged(&tr, reader, -2, -40)
+	require.Equal(t, []int64{3, -1, -2}, cfg.vectors["custom_ydb_topic_reader_local_buffer_messages"].counters[0].adds)
+	require.Equal(t, []int64{100, -60, -40}, cfg.vectors["custom_ydb_topic_reader_credit_balance_bytes"].counters[0].adds)
+}
+
 func TestTopicDriversShareVectorsAndBindSeparateLabels(t *testing.T) {
 	details := trace.DetailsAll
 	cfg := newTopicTestConfig(&details)
 	vectors := topic(cfg, nil)
 	first := vectors.bind(topicTestDriver("/first"))
 	second := vectors.bind(topicTestDriver("/second"))
-	require.Len(t, cfg.vectors, 7)
+	require.Len(t, cfg.vectors, 11)
 	for name, vec := range cfg.vectors {
 		require.Equal(t, 1, vec.registrations, name)
 	}
@@ -750,7 +822,11 @@ func (c topicTestConfig) CounterVec(name string, names ...string) CounterVec {
 	return c.vector(c.scope+"_"+name, "", names)
 }
 
-func (c topicTestConfig) vector(name, unit string, names []string) CounterVec {
+func (c topicTestConfig) GaugeVec(name string, names ...string) GaugeVec {
+	return topicTestGaugeVec{c.vector(c.scope+"_"+name, "", names)}
+}
+
+func (c topicTestConfig) vector(name, unit string, names []string) *topicTestVector {
 	if v := c.vectors[name]; v != nil {
 		v.registrations++
 
@@ -801,6 +877,10 @@ func (c topicTestDescriptors) CounterVecWithDescriptor(name, unit string, names 
 	return c.vector(name, unit, names)
 }
 
+func (c topicTestDescriptors) GaugeVecWithDescriptor(name, unit string, names ...string) GaugeVec {
+	return topicTestGaugeVec{c.vector(name, unit, names)}
+}
+
 type topicTestVector struct {
 	registrations int
 	unit          string
@@ -823,6 +903,17 @@ type topicTestCounter struct {
 
 func (c *topicTestCounter) Add(n int64) { c.adds = append(c.adds, n) }
 func (c *topicTestCounter) Inc()        { c.incs++ }
+
+type topicTestGaugeVec struct{ *topicTestVector }
+
+func (v topicTestGaugeVec) With(labels map[string]string) Gauge {
+	return topicTestGauge{v.topicTestVector.With(labels).(*topicTestCounter)}
+}
+
+type topicTestGauge struct{ counter *topicTestCounter }
+
+func (g topicTestGauge) Add(delta float64) { g.counter.adds = append(g.counter.adds, int64(delta)) }
+func (topicTestGauge) Set(float64)         {}
 
 type topicTestCounterVec func(map[string]string) Counter
 

@@ -53,7 +53,7 @@ func (c *topicCounterCache) add(key topicCounterKey, count int64, counter func()
 	}
 }
 
-func (c *topicCounterCache) bind(key topicCounterKey, counter Counter) func(int64) {
+func (c *topicCounterCache) bind(key topicCounterKey, counter any) func(int64) {
 	var add func(int64)
 	switch counter := counter.(type) {
 	case interface{ Add(delta int64) }:
@@ -121,6 +121,19 @@ func (s *topicMetricScope) counter(scope, name, unit string, labels ...string) C
 	return s.config.WithSystem(scope).CounterVec(name, labels...)
 }
 
+// gaugeDescriptors returns nil unless the counters use descriptors, so every instrument receives the same label names.
+func (s *topicMetricScope) gaugeDescriptors(root RegistryWithDescriptors) RegistryWithGaugeDescriptors {
+	if s.descriptors == nil {
+		return nil
+	}
+	gauges, ok := s.config.(RegistryWithGaugeDescriptors)
+	if !ok {
+		gauges, _ = root.(RegistryWithGaugeDescriptors)
+	}
+
+	return gauges
+}
+
 // topic captures the registry configuration and binds a separate trace to each driver.
 func topic(config Config, rootDescriptors RegistryWithDescriptors) *topicCounterVectors {
 	topicConfig := config.WithSystem("topic")
@@ -135,6 +148,17 @@ func topic(config Config, rootDescriptors RegistryWithDescriptors) *topicCounter
 		endpointLabel, databaseLabel, consumerLabel, reader.nameLabel)
 	vectors.sessionErrors = reader.counter("session", "errors", "{error}", endpointLabel, databaseLabel, consumerLabel,
 		reader.nameLabel, "retry_decision", "status_code", reader.errorTypeLabel)
+	vectors.queued = reader.counter("commit", "queued", "{message}", names...)
+	vectors.acknowledged = reader.counter("commit", "acknowledged", "{message}", names...)
+
+	stream := []string{endpointLabel, databaseLabel, consumerLabel, reader.nameLabel}
+	if gauges := reader.gaugeDescriptors(rootDescriptors); gauges != nil {
+		vectors.buffered = gauges.GaugeVecWithDescriptor(reader.prefix+"local_buffer.messages", "{message}", stream...)
+		vectors.credit = gauges.GaugeVecWithDescriptor(reader.prefix+"credit_balance_bytes", "By", stream...)
+	} else {
+		vectors.buffered = reader.config.WithSystem("local_buffer").GaugeVec("messages", stream...)
+		vectors.credit = reader.config.GaugeVec("credit_balance_bytes", stream...)
+	}
 
 	writerLabels := []string{endpointLabel, databaseLabel, topicPathLabel, writer.nameLabel}
 	vectors.sending = writer.counter("sending", "messages", "{message}", writerLabels...)
@@ -147,36 +171,16 @@ func topic(config Config, rootDescriptors RegistryWithDescriptors) *topicCounter
 type topicCounterVectors struct {
 	reader, writer                            topicMetricScope
 	received, delivered, bytes, sessionErrors CounterVec
+	queued, acknowledged                      CounterVec
+	buffered, credit                          GaugeVec
 	sending, sendingBytes, written            CounterVec
 }
 
 func (v *topicCounterVectors) bind(driver topicDriver) (t trace.Topic) {
-	cached := func(vec CounterVec, topicLabel bool) func(trace.TopicReaderInfo, string, int) {
-		var counters topicCounterCache
-
-		return func(info trace.TopicReaderInfo, topic string, count int) {
-			events := trace.TopicReaderMessageEvents
-			if info.Listener {
-				events = trace.TopicListenerStreamEvents
-			}
-			if count <= 0 || v.reader.config.Details()&events == 0 {
-				return
-			}
-			key := topicCounterKey{consumer: info.Consumer, name: normalizeTopicClientName(info.ReaderName), topic: topic}
-			counters.add(key, int64(count), func() Counter {
-				values := v.labels(driver, info)
-				if topicLabel {
-					values[topicPathLabel] = topic
-				}
-
-				return vec.With(values)
-			})
-		}
-	}
 	if v.received != nil {
-		received := cached(v.received, true)
-		delivered := cached(v.delivered, true)
-		bytes := cached(v.bytes, false)
+		received := v.counter(driver, v.received, true, trace.TopicReaderMessageEvents)
+		delivered := v.counter(driver, v.delivered, true, trace.TopicReaderMessageEvents)
+		bytes := v.counter(driver, v.bytes, false, trace.TopicReaderMessageEvents)
 		t.OnReaderReceivedMessages = func(info trace.TopicReaderMessagesInfo) {
 			received(info.Reader, info.Topic, info.MessagesCount)
 		}
@@ -185,6 +189,24 @@ func (v *topicCounterVectors) bind(driver topicDriver) (t trace.Topic) {
 		}
 		t.OnReaderReceivedBytes = func(info trace.TopicReaderReceivedBytesInfo) {
 			bytes(info.Reader, "", info.BytesSize)
+		}
+	}
+	if v.buffered != nil {
+		// Gauges apply every signed change regardless of the mask: a skipped change would never be compensated.
+		buffered, credit := v.gauge(driver, v.buffered), v.gauge(driver, v.credit)
+		t.OnReaderBalanceChanged = func(info trace.TopicReaderBalanceInfo) {
+			buffered(info.Reader, info.BufferedMessages)
+			credit(info.Reader, info.CreditBytes)
+		}
+	}
+	if v.queued != nil {
+		queued := v.counter(driver, v.queued, true, trace.TopicReaderStreamEvents)
+		acknowledged := v.counter(driver, v.acknowledged, true, trace.TopicReaderStreamEvents)
+		t.OnReaderCommitQueued = func(info trace.TopicReaderMessagesInfo) {
+			queued(info.Reader, info.Topic, info.MessagesCount)
+		}
+		t.OnReaderCommittedNotify = func(info trace.TopicReaderCommittedNotifyInfo) {
+			acknowledged(info.Reader, info.Topic, int(info.MessagesCount))
 		}
 	}
 	if v.sessionErrors != nil {
@@ -204,6 +226,51 @@ func (v *topicCounterVectors) bind(driver topicDriver) (t trace.Topic) {
 	v.bindWriter(driver, &t)
 
 	return t
+}
+
+// counter checks the pull detail bit for pull readers and TopicListenerStreamEvents for listeners.
+func (v *topicCounterVectors) counter(
+	driver topicDriver, vec CounterVec, topicLabel bool, pull trace.Details,
+) func(trace.TopicReaderInfo, string, int) {
+	var counters topicCounterCache
+
+	return func(info trace.TopicReaderInfo, topic string, count int) {
+		events := pull
+		if info.Listener {
+			events = trace.TopicListenerStreamEvents
+		}
+		if count <= 0 || v.reader.config.Details()&events == 0 {
+			return
+		}
+		key := topicCounterKey{consumer: info.Consumer, name: normalizeTopicClientName(info.ReaderName), topic: topic}
+		counters.add(key, int64(count), func() Counter {
+			values := v.labels(driver, info)
+			if topicLabel {
+				values[topicPathLabel] = topic
+			}
+
+			return vec.With(values)
+		})
+	}
+}
+
+// gauge applies signed changes through a binding cache shaped like the counters' one.
+func (v *topicCounterVectors) gauge(driver topicDriver, vec GaugeVec) func(trace.TopicReaderInfo, int64) {
+	var gauges topicCounterCache
+
+	return func(info trace.TopicReaderInfo, delta int64) {
+		if delta == 0 {
+			return
+		}
+		key := topicCounterKey{consumer: info.Consumer, name: normalizeTopicClientName(info.ReaderName)}
+		add, ok := gauges.bindings.Get(key)
+		if !ok {
+			add = gauges.bind(key, vec.With(v.labels(driver, info)))
+		}
+		if add != nil {
+			add(delta)
+		}
+	}
 }
 
 func (v *topicCounterVectors) labels(driver topicDriver, info trace.TopicReaderInfo) map[string]string {
