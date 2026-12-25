@@ -281,20 +281,23 @@ func TestWithTracesSelectsTopicDescriptorRegistry(t *testing.T) {
 	})
 }
 
-func TestTopicLegacyPartitionSessionGaugeIncludesEmptyConsumer(t *testing.T) {
+func TestTopicLegacyPartitionSessionGaugeWithDescriptorCounters(t *testing.T) {
 	details := trace.DetailsAll
 	cfg := newTopicTestConfig(&details)
 	root := topicTestCounterDescriptors{cfg, topicTestDescriptors{cfg}}
 	tr := topic(cfg, root).bind(topicTestDriver("/db"))
 
 	gtrace.TopicOnReaderPartitionSessionsChanged(&tr, trace.TopicReaderInfo{}, "/orders", 1)
+	gtrace.TopicOnReaderPartitionSessionsChanged(&tr, trace.TopicReaderInfo{}, "/orders", -1)
 
 	gauge := cfg.gauges["custom_ydb_topic_reader_partition_session_count"]
+	require.Equal(t, []string{"endpoint", "database", "topic", "consumer", "reader_name"}, gauge.names)
 	require.Len(t, gauge.gauges, 1)
 	require.Equal(t, map[string]string{
 		"endpoint": "node:2135", "database": "/db", "topic": "/orders",
-		"consumer": "", "reader.name": "default",
+		"consumer": "", "reader_name": "default",
 	}, gauge.gauges[0].labels)
+	require.Equal(t, []float64{1, -1}, gauge.gauges[0].adds)
 }
 
 func TestTopicCounterRegistryContract(t *testing.T) {
