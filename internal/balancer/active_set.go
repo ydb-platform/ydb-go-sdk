@@ -22,7 +22,7 @@ func (b *Balancer) orderEndpoints(s *connectionsState) {
 	})
 }
 
-func (b *Balancer) selectActive(s *connectionsState, now time.Time, start int) {
+func (b *Balancer) selectActive(s *connectionsState, now time.Time) {
 	limit := b.policy.MaxConnections()
 	if limit <= 0 || limit > len(s.eligible) {
 		limit = len(s.eligible)
@@ -56,14 +56,17 @@ func (b *Balancer) selectActive(s *connectionsState, now time.Time, start int) {
 	}
 
 	s.active = make([]*balancerConn, 0, limit)
-	for i := range s.eligible {
-		cc := s.eligible[(start+i)%len(s.eligible)]
+	for _, cc := range s.eligible {
 		if cc.penaltyAt(now) == best {
 			s.active = append(s.active, cc)
-			if len(s.active) == limit {
-				break
-			}
 		}
+	}
+	if len(s.active) > limit {
+		// Prefer the least recently penalized peers when the group exceeds the limit.
+		slices.SortFunc(s.active, func(a, b *balancerConn) int {
+			return a.penalty.Load().until.Compare(b.penalty.Load().until)
+		})
+		s.active = s.active[:limit]
 	}
 	s.candidates = s.active
 }

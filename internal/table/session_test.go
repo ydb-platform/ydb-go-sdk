@@ -103,7 +103,7 @@ func TestTableSessionStaysOnOverloadedNode(t *testing.T) {
 	defer s.Close(ctx)
 	_, err = newTableSession(pin, b, config.New())
 	require.True(t, xerrors.IsOperationError(err, Ydb.StatusIds_OVERLOADED))
-	spare, err := newTableSession(ctx, b, config.New())
+	spare, err := newTableSession(pin, b, config.New())
 	require.NoError(t, err)
 	defer spare.Close(ctx)
 

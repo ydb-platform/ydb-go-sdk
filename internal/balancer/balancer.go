@@ -420,19 +420,7 @@ func (b *Balancer) Invoke(
 	return b.wrapCall(ctx, func(ctx context.Context, cc *balancerConn) error {
 		defer cc.InFlight.Add(-1)
 
-		p := cc.penalty.Load()
-		err := cc.Invoke(ctx, method, args, reply, opts...)
-		if err != nil || p == nil || p.succeeded || p.kind == shutdownPenalty {
-			return err
-		}
-		if _, pinned := endpoint.ContextNodeID(ctx); b.policy.MaxConnections() > 0 &&
-			(!pinned || (ctx.Value(ctxSessionCreate{}) != nil && endpoint.ContextFallback(ctx))) {
-			next := *p
-			next.succeeded = true
-			cc.penalty.CompareAndSwap(p, &next)
-		}
-
-		return nil
+		return cc.Invoke(ctx, method, args, reply, opts...)
 	})
 }
 
@@ -552,7 +540,7 @@ func (b *Balancer) selectConnection(ctx context.Context) (*balancerConn, error) 
 	}
 	if !state.expires.IsZero() && !time.Now().Before(state.expires) && b.mu.TryLock() {
 		if state == b.connections() {
-			state = b.refresh(state, time.Now(), 0)
+			state = b.refresh(state, time.Now())
 		}
 		b.mu.Unlock()
 	}
@@ -564,9 +552,9 @@ func (b *Balancer) selectConnection(ctx context.Context) (*balancerConn, error) 
 	return c, nil
 }
 
-func (b *Balancer) refresh(current *connectionsState, now time.Time, start int) *connectionsState {
+func (b *Balancer) refresh(current *connectionsState, now time.Time) *connectionsState {
 	next := *current
-	b.selectActive(&next, now, start)
+	b.selectActive(&next, now)
 	b.connectionsState.Store(&next)
 
 	return &next
@@ -589,12 +577,7 @@ func (b *Balancer) penalize(cc *balancerConn, kind penaltyKind) {
 	if !slices.Contains(s.active, current) {
 		return
 	}
-	if kind <= previous.kind && (b.policy.MaxConnections() == 0 || len(s.active) == len(s.eligible)) {
-		return
+	if kind > previous || (b.policy.MaxConnections() > 0 && len(s.active) < len(s.eligible)) {
+		b.refresh(s, now)
 	}
-	start := slices.Index(s.eligible, current)
-	if previous.kind != noPenalty && !previous.succeeded {
-		start++
-	}
-	b.refresh(s, now, start)
 }

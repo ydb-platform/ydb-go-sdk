@@ -21,9 +21,8 @@ const (
 )
 
 type penalty struct {
-	kind      penaltyKind
-	succeeded bool
-	until     time.Time
+	kind  penaltyKind
+	until time.Time
 }
 
 func (p *penalty) active(now time.Time) bool {
@@ -48,18 +47,18 @@ func newBalancerConn(cc *conn.Conn, priority policy.EndpointPriority, previous *
 	return c
 }
 
-func (c *balancerConn) penalize(kind penaltyKind, now time.Time) penalty {
-	p := penalty{kind: kind, until: now.Add(5 * time.Second)}
-	if old := c.penalty.Load(); old.active(now) && old.kind > kind {
-		p.kind, p.until = old.kind, old.until
-	} else if kind == shutdownPenalty {
-		p.until = now.Add(time.Minute)
+func (c *balancerConn) penalize(kind penaltyKind, now time.Time) penaltyKind {
+	previous := c.penaltyAt(now)
+	if previous > kind {
+		return previous
 	}
-	if previous := c.penalty.Swap(&p); previous.active(now) {
-		return *previous
+	ttl := 5 * time.Second
+	if kind == shutdownPenalty {
+		ttl = time.Minute
 	}
+	c.penalty.Store(&penalty{kind: kind, until: now.Add(ttl)})
 
-	return penalty{}
+	return previous
 }
 
 func (c *balancerConn) penaltyAt(now time.Time) penaltyKind {
@@ -113,7 +112,7 @@ func (b *Balancer) makeConnectionsState(previous *connectionsState, connections 
 	if previous != nil {
 		s.active = previous.active
 	}
-	b.selectActive(s, time.Now(), 0)
+	b.selectActive(s, time.Now())
 
 	return s
 }
