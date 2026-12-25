@@ -150,10 +150,10 @@ func (s *connectionsState) Next() *balancerConn {
 	if second >= first {
 		second++
 	}
-	a, b := candidates[first], candidates[second]
-	if b.InFlight.Load() < a.InFlight.Load() {
-		return b
+	connection := candidates[first]
+	if other := candidates[second]; other.InFlight.Load() < connection.InFlight.Load() {
+		connection = other
 	}
 
-	return a
+	return connection
 }

@@ -140,7 +140,7 @@ func TestDiscoveryPollErrorRecovery(t *testing.T) {
 
 	d.advance(time.Second)
 	full := d.next("")
-	require.Equal(t, failurePenalty, node.penaltyAt(time.Now()))
+	require.Equal(t, failurePenalty, node.penaltyAt(d.clock.Now()))
 	require.Equal(t, []uint32{1}, activeNodeIDs(d.balancer))
 	full.reply <- discoveryReply{hash: "B", node: 2}
 	poll := d.next("B")
