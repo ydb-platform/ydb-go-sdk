@@ -839,14 +839,21 @@ func TestTopicPartitionSessionGaugeSharesReaderNameWithCounters(t *testing.T) {
 			server := &topicSessionServer{breakFirst: make(chan struct{})}
 			breakFirstStream := sync.OnceFunc(func() { close(server.breakFirst) })
 			defer breakFirstStream()
-			counted := make(chan struct{}, 2)
+			counted, ended := make(chan struct{}, 2), make(chan struct{}, 2)
 			db, err := ydb.Open(ctx, topicmock.GrpcMockTopicConnString(fixenv.New(t), server),
 				WithTraces(recordingConfig{registry: registry, details: trace.TopicReaderMessageEvents |
 					trace.TopicReaderPartitionEvents | trace.TopicListenerStreamEvents}),
 				// Composed after the metrics hook, so it runs once the counter is updated.
-				ydb.WithTraceTopic(trace.Topic{OnReaderReceivedMessages: func(trace.TopicReaderMessagesInfo) {
-					counted <- struct{}{}
-				}}),
+				ydb.WithTraceTopic(trace.Topic{
+					OnReaderReceivedMessages: func(trace.TopicReaderMessagesInfo) {
+						counted <- struct{}{}
+					},
+					OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
+						if info.Delta < 0 {
+							ended <- struct{}{}
+						}
+					},
+				}),
 			)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = db.Close(context.Background()) })
@@ -868,10 +875,12 @@ func TestTopicPartitionSessionGaugeSharesReaderNameWithCounters(t *testing.T) {
 			breakFirstStream()
 			read()
 			xtest.Receive(t, counted, "second message counted")
-			require.Equal(t, map[string]float64{gaugeKey: 1}, registry.series(gaugeName), "the lost stream ends its session")
 			require.Equal(t, float64(2), received())
+			xtest.Receive(t, ended, "old stream session end")
+			require.Equal(t, map[string]float64{gaugeKey: 1}, registry.series(gaugeName))
 
 			require.NoError(t, closeReader(ctx))
+			xtest.Receive(t, ended, "replacement stream session end")
 			require.Equal(t, map[string]float64{gaugeKey: 0}, registry.series(gaugeName))
 		})
 	}
@@ -884,7 +893,7 @@ func TestTopicPartitionSessionGaugeDuringConcurrentClose(t *testing.T) {
 			ctx := t.Context()
 			registry := newRecordingRegistry()
 			server := &topicSessionServer{firstStreamEnded: make(chan struct{})}
-			started, resume := make(chan struct{}), make(chan struct{})
+			started, resume, ended := make(chan struct{}), make(chan struct{}), make(chan struct{})
 			resumeStart := sync.OnceFunc(func() { close(resume) })
 			defer resumeStart()
 			db, err := ydb.Open(ctx, topicmock.GrpcMockTopicConnString(fixenv.New(t), server),
@@ -895,6 +904,11 @@ func TestTopicPartitionSessionGaugeDuringConcurrentClose(t *testing.T) {
 					}
 				}}),
 				WithTraces(recordingConfig{registry: registry}),
+				ydb.WithTraceTopic(trace.Topic{OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
+					if info.Delta < 0 {
+						close(ended)
+					}
+				}}),
 			)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = db.Close(context.Background()) })
@@ -908,11 +922,45 @@ func TestTopicPartitionSessionGaugeDuringConcurrentClose(t *testing.T) {
 
 			resumeStart()
 			require.NoError(t, xtest.Receive(t, closed, "reader closed"))
+			xtest.WaitChannelClosed(t, ended)
 			labels := map[string]string{
 				"endpoint": db.Endpoint(), "database": db.Name(), "topic": topicSessionServerPath,
 				"consumer": "workers", "reader_name": "orders-reader",
 			}
 			require.Equal(t, map[string]float64{registry.key(metricName, labels): 0}, registry.series(metricName))
+		})
+	}
+}
+
+func TestTopicReaderCloseDoesNotWaitForPartitionSessionGauge(t *testing.T) {
+	for _, listener := range []bool{false, true} {
+		t.Run(map[bool]string{false: "pull", true: "listener"}[listener], func(t *testing.T) {
+			ctx := t.Context()
+			registry := newRecordingRegistry()
+			reportingEnd, releaseEnd := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(releaseEnd) })
+			defer release()
+
+			db, err := ydb.Open(ctx, topicmock.GrpcMockTopicConnString(fixenv.New(t), &topicSessionServer{}),
+				ydb.WithTraceTopic(trace.Topic{OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
+					if info.Delta < 0 {
+						close(reportingEnd)
+						<-releaseEnd
+					}
+				}}),
+				WithTraces(recordingConfig{registry: registry}),
+			)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close(context.Background()) })
+			read, closeReader := startTopicSessionReader(t, db, listener, "orders-reader", topicoptions.ReadTopic("orders"))
+			read()
+
+			closed := make(chan error, 1)
+			go func() { closed <- closeReader(ctx) }()
+			xtest.WaitChannelClosed(t, reportingEnd)
+			require.NoError(t, xtest.Receive(t, closed, "reader closes while the session gauge update is blocked"))
+
+			release()
 		})
 	}
 }
@@ -1308,17 +1356,25 @@ func startTopicSessionReader(
 func readMessageFromClosedDriver(t *testing.T) (*topicreader.Message, weak.Pointer[ydb.Driver]) {
 	t.Helper()
 	ctx := t.Context()
+	ended := make(chan struct{})
 	db, err := ydb.Open(ctx, topicmock.GrpcMockTopicConnString(fixenv.New(t), &topicSessionServer{}),
 		WithTraces(recordingConfig{registry: newRecordingRegistry()}),
+		ydb.WithTraceTopic(trace.Topic{OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
+			if info.Delta < 0 {
+				close(ended)
+			}
+		}}),
 	)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, db.Close(ctx)) }()
 	reader, err := db.Topic().StartReader("workers", topicoptions.ReadTopic("orders"))
 	require.NoError(t, err)
-	defer func() { require.NoError(t, reader.Close(ctx)) }()
+	defer func() { _ = reader.Close(context.Background()) }()
 
 	message, err := reader.ReadMessage(ctx)
 	require.NoError(t, err)
+	require.NoError(t, reader.Close(ctx))
+	xtest.WaitChannelClosed(t, ended)
 
 	return message, weak.Make(db)
 }

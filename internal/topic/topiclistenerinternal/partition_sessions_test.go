@@ -3,7 +3,6 @@ package topiclistenerinternal
 import (
 	"context"
 	"errors"
-	"sync"
 	"testing"
 
 	"github.com/rekby/fixenv"
@@ -24,24 +23,18 @@ func TestListenerReportsEachPartitionSessionOnce(t *testing.T) {
 			ctx := sf.Context(e)
 			stream := StreamListener(e)
 			t.Cleanup(func() { require.NoError(t, stream.Close(xtest.Context(t), ErrUserCloseTopic)) })
-			var (
-				m      sync.Mutex
-				active = map[string]int{}
-			)
+			deltas := make(chan trace.TopicReaderPartitionSessionsInfo, 6)
 			sessions := topicreadercommon.NewPartitionSessionStorage(&trace.Topic{
 				OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
-					m.Lock()
-					defer m.Unlock()
-					active[info.Topic] += info.Delta
+					deltas <- info
 				},
 			}, stream.cfg.TopicReaderInfo)
 			stream.sessions = &sessions
-			activeSessions := func() int {
-				m.Lock()
-				defer m.Unlock()
-				require.Len(t, active, 1)
-
-				return active["topic"]
+			expectDelta := func(delta int) {
+				t.Helper()
+				require.Equal(t, trace.TopicReaderPartitionSessionsInfo{
+					Reader: stream.cfg.TopicReaderInfo, Topic: "topic", Delta: delta,
+				}, xtest.Receive(t, deltas, "partition session delta"))
 			}
 
 			handler := EventHandlerMock(e)
@@ -71,9 +64,11 @@ func TestListenerReportsEachPartitionSessionOnce(t *testing.T) {
 			first.PartitionSession.PartitionSessionID = 100
 			first.PartitionSession.Path = "topic"
 			require.NoError(t, stream.routeMessage(ctx, first))
-			start := xtest.Receive(t, starts, "start request")
-			require.Equal(t, 1, activeSessions(), "a session counts from its assignment")
-			start.Confirm()
+			require.Len(t, deltas, 1, "a session counts from its assignment")
+			expectDelta(1)
+			firstSession, err := stream.sessions.Get(first.PartitionSession.PartitionSessionID)
+			require.NoError(t, err)
+			xtest.Receive(t, starts, "start request").Confirm()
 			xtest.Receive(t, stream.hasNewMessagesToSend, "start acknowledgement")
 
 			require.NoError(t, stream.routeMessage(ctx, &rawtopicreader.StopPartitionSessionRequest{
@@ -81,14 +76,15 @@ func TestListenerReportsEachPartitionSessionOnce(t *testing.T) {
 			}))
 			stop := xtest.Receive(t, stops, "stop notification")
 			if graceful {
-				require.Equal(t, 1, activeSessions(), "a graceful stop ends the session on local close")
+				require.NoError(t, firstSession.Context().Err(), "a graceful stop waits for confirmation")
+				require.Empty(t, deltas)
 				stop.Confirm()
 				xtest.Receive(t, stream.hasNewMessagesToSend, "graceful stop acknowledgement")
 			} else {
-				require.Equal(t, 0, activeSessions(), "a forced stop ends the session on receipt")
+				require.ErrorIs(t, firstSession.Context().Err(), context.Canceled, "a forced stop cancels on receipt")
 				stop.Confirm()
 			}
-			require.Equal(t, 0, activeSessions())
+			expectDelta(-1)
 
 			replacement := createTestStartPartitionRequest()
 			replacement.PartitionSession = first.PartitionSession
@@ -96,21 +92,25 @@ func TestListenerReportsEachPartitionSessionOnce(t *testing.T) {
 			require.NoError(t, stream.routeMessage(ctx, replacement))
 			xtest.Receive(t, starts, "replacement start").Confirm()
 			xtest.Receive(t, stream.hasNewMessagesToSend, "replacement acknowledgement")
-			require.Equal(t, 1, activeSessions())
+			expectDelta(1)
+			replacementSession, err := stream.sessions.Get(replacement.PartitionSession.PartitionSessionID)
+			require.NoError(t, err)
 
 			require.NoError(t, stream.routeMessage(ctx, &rawtopicreader.StopPartitionSessionRequest{
 				PartitionSessionID: first.PartitionSession.PartitionSessionID,
 			}))
 			require.ErrorIs(t, xtest.Receive(t, lateForced, "late forced stop"), context.Canceled)
-			require.Equal(t, 1, activeSessions(), "a late forced stop of the old session keeps its successor")
+			require.NoError(t, replacementSession.Context().Err(), "a late forced stop of the old session keeps its successor")
 
 			require.NoError(t, stream.Close(ctx, ErrUserCloseTopic))
-			require.Equal(t, 0, activeSessions(), "closing the listener ends the remaining session")
+			require.ErrorIs(t, replacementSession.Context().Err(), context.Canceled)
+			expectDelta(-1)
+			require.Empty(t, deltas)
 		})
 	}
 }
 
-func TestListenerWorkerErrorReportsSessionsTogetherAfterCancellation(t *testing.T) {
+func TestListenerWorkerErrorEndsBothPartitionSessions(t *testing.T) {
 	e := fixenv.New(t)
 	listener := StreamListener(e)
 	ctx := listener.background.Context()
@@ -119,7 +119,7 @@ func TestListenerWorkerErrorReportsSessionsTogetherAfterCancellation(t *testing.
 		delta    int
 		canceled bool
 	}
-	updates := make(chan update, 4)
+	updates := make(chan update, 6)
 	sessions := topicreadercommon.NewPartitionSessionStorage(&trace.Topic{
 		OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
 			updates <- update{info.Topic, info.Delta, ctx.Err() != nil}
@@ -140,61 +140,25 @@ func TestListenerWorkerErrorReportsSessionsTogetherAfterCancellation(t *testing.
 	)
 
 	start := createTestStartPartitionRequest()
+	start.PartitionSession.Path = "accepted"
 	require.NoError(t, listener.routeMessage(ctx, start))
 	xtest.Receive(t, listener.hasNewMessagesToSend, "first start acknowledgement")
 
 	rejected := createTestStartPartitionRequest()
-	rejected.PartitionSession.PartitionID++
+	rejected.PartitionSession.Path = "rejected"
 	rejected.PartitionSession.PartitionSessionID++
 	require.NoError(t, listener.routeMessage(ctx, rejected))
 	xtest.WaitChannelClosed(t, ctx.Done())
 
 	require.NoError(t, listener.Close(sf.Context(e), ErrUserCloseTopic))
-	require.Len(t, updates, 3, "Close must publish one update for both ended sessions")
-	require.Equal(t, update{topic: "test-topic", delta: 1}, <-updates)
-	require.Equal(t, update{topic: "test-topic", delta: 1}, <-updates)
-	require.Equal(t, update{topic: "test-topic", delta: -2, canceled: true}, <-updates)
-}
-
-func listenerWithPendingWorkerSessionEnd(t *testing.T) (*streamListener, <-chan int, func()) {
-	t.Helper()
-	e := fixenv.New(t)
-	listener := StreamListener(e)
-	var cancelWorker context.CancelFunc
-	listener.tracer.OnPartitionWorkerStart = func(info trace.TopicPartitionWorkerStartInfo) {
-		*info.Context, cancelWorker = context.WithCancel(*info.Context)
-	}
-
-	started, allowHandlerReturn := make(chan struct{}), make(chan struct{})
-	reporting, allowReportReturn := make(chan struct{}), make(chan struct{})
-	deltas := make(chan int, 2)
-	releaseHandler := sync.OnceFunc(func() { close(allowHandlerReturn) })
-	releaseReport := sync.OnceFunc(func() { close(allowReportReturn) })
-	t.Cleanup(releaseHandler)
-	t.Cleanup(releaseReport)
-	sessions := topicreadercommon.NewPartitionSessionStorage(&trace.Topic{
-		OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
-			if info.Delta < 0 {
-				close(reporting)
-				<-allowReportReturn
-			}
-			deltas <- info.Delta
-		},
-	}, listener.cfg.TopicReaderInfo)
-	listener.sessions = &sessions
-	EventHandlerMock(e).EXPECT().OnStartPartitionSessionRequest(gomock.Any(), gomock.Any()).
-		DoAndReturn(func(ctx context.Context, _ *PublicEventStartPartitionSession) error {
-			close(started)
-			<-allowHandlerReturn
-
-			return ctx.Err()
-		})
-
-	require.NoError(t, listener.routeMessage(listener.background.Context(), createTestStartPartitionRequest()))
-	xtest.WaitChannelClosed(t, started)
-	cancelWorker()
-	xtest.WaitChannelClosed(t, reporting)
-	releaseHandler()
-
-	return listener, deltas, releaseReport
+	require.Equal(t, update{topic: "accepted", delta: 1}, xtest.Receive(t, updates, "accepted session start"))
+	require.Equal(t, update{topic: "rejected", delta: 1}, xtest.Receive(t, updates, "rejected session start"))
+	require.ElementsMatch(t, []update{
+		{topic: "accepted", delta: -1, canceled: true},
+		{topic: "rejected", delta: -1, canceled: true},
+	}, []update{
+		xtest.Receive(t, updates, "first session end"),
+		xtest.Receive(t, updates, "second session end"),
+	})
+	require.Empty(t, updates)
 }

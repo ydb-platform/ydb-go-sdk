@@ -24,12 +24,6 @@ type PartitionSession struct {
 	lastReceivedOffsetEndVal atomic.Int64
 	committedOffsetVal       atomic.Int64
 	noMoreMessages           atomic.Bool
-	tracking                 partitionSessionTracking
-}
-
-type partitionSessionTracking struct {
-	owner   atomic.Pointer[activeSessions]
-	counted bool // guarded by activeSessions.m
 }
 
 func NewPartitionSession(
@@ -69,9 +63,6 @@ func (s *PartitionSession) SetContext(ctx context.Context) {
 
 func (s *PartitionSession) Close() {
 	s.ctxCancel()
-	if active := s.tracking.owner.Load(); active != nil {
-		active.drop(s)
-	}
 }
 
 func (s *PartitionSession) CommittedOffset() rawtopiccommon.Offset {

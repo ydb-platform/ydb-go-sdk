@@ -199,11 +199,15 @@ func (r *mockCommitRequest) Wait(context.Context) error {
 }
 
 type orderedCommitSender struct {
-	pendingCommit bool
-	order         []string
+	pendingCommit    bool
+	order            []string
+	session          *topicreadercommon.PartitionSession
+	commitContextErr error
+	stopContextErr   error
 }
 
 func (s *orderedCommitSender) SendRaw(rawtopicreader.ClientMessage) {
+	s.stopContextErr = s.session.Context().Err()
 	s.order = append(s.order, "stop")
 }
 
@@ -215,6 +219,7 @@ func (s *orderedCommitSender) newCommitRequest(*topicreadercommon.PublicBatch) b
 
 func (s *orderedCommitSender) flushCommits() error {
 	if s.pendingCommit {
+		s.commitContextErr = s.session.Context().Err()
 		s.order = append(s.order, "commit")
 		s.pendingCommit = false
 	}
@@ -578,15 +583,7 @@ func TestPartitionWorkerInterface_StopPartitionSessionFlow(t *testing.T) {
 func TestPartitionWorkerFlushesConfirmedBatchBeforeGracefulStop(t *testing.T) {
 	ctx := xtest.Context(t)
 	session := createTestPartitionSession()
-	sender := &orderedCommitSender{}
-	sessions := topicreadercommon.NewPartitionSessionStorage(&trace.Topic{
-		OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
-			if info.Delta < 0 {
-				sender.order = append(sender.order, "end")
-			}
-		},
-	}, trace.TopicReaderInfo{Listener: true})
-	require.NoError(t, sessions.Add(session))
+	sender := &orderedCommitSender{session: session}
 	handler := NewMockEventHandler(gomock.NewController(t))
 	handler.EXPECT().OnReadMessages(gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ context.Context, event *PublicReadMessages) error {
@@ -620,7 +617,9 @@ func TestPartitionWorkerFlushesConfirmedBatchBeforeGracefulStop(t *testing.T) {
 	require.NoError(t, worker.processUnifiedMessage(ctx, unifiedMessage{
 		PartitionSession: worker.partitionSession, RawServerMessage: &stopRequest,
 	}))
-	require.Equal(t, []string{"commit", "end", "stop"}, sender.order)
+	require.Equal(t, []string{"commit", "stop"}, sender.order)
+	require.NoError(t, sender.commitContextErr, "flush the commits while the session is active")
+	require.ErrorIs(t, sender.stopContextErr, context.Canceled, "cancel the session before acknowledging the stop")
 }
 
 func TestPartitionWorkerInterface_BatchMessageFlow(t *testing.T) {

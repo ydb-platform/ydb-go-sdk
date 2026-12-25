@@ -66,7 +66,7 @@ func TestStreamListenerForcedStopCancelsOnlyRevokedSessionImmediately(t *testing
 	xtest.WaitChannelClosed(t, secondStartCalled)
 }
 
-func TestStreamListenerForcedStopDiscardsBufferedMessagesDuringMetricUpdate(t *testing.T) {
+func TestStreamListenerForcedStopDiscardsBufferedMessagesWhileMetricUpdateIsBlocked(t *testing.T) {
 	e := fixenv.New(t)
 	ctx := sf.Context(e)
 	listener := StreamListener(e)
@@ -78,8 +78,7 @@ func TestStreamListenerForcedStopDiscardsBufferedMessagesDuringMetricUpdate(t *t
 	defer resumeStart()
 
 	reportingStop, continueStop := make(chan struct{}), make(chan struct{})
-	resumeStop := sync.OnceFunc(func() { close(continueStop) })
-	defer resumeStop()
+	defer close(continueStop)
 	sessions := topicreadercommon.NewPartitionSessionStorage(&trace.Topic{
 		OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
 			if info.Delta < 0 {
@@ -122,8 +121,7 @@ func TestStreamListenerForcedStopDiscardsBufferedMessagesDuringMetricUpdate(t *t
 
 	require.Equal(t, batchBytes, xtest.Receive(t, listener.freeBytes, "the buffered batch was processed"))
 	require.Len(t, delivered, 0, "a forced stop discards the buffered batch even while the gauge update runs")
-	resumeStop()
-	require.NoError(t, xtest.Receive(t, stopped, "forced stop"))
+	require.NoError(t, xtest.Receive(t, stopped, "forced stop while the metric update is blocked"))
 }
 
 func TestStreamListenerReusesWorkerOnlyForTheSameTopicAndPartition(t *testing.T) {

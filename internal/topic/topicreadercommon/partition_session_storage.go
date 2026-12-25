@@ -21,8 +21,7 @@ type PartitionSessionStorage struct {
 	m sync.RWMutex
 
 	sessions map[rawtopicreader.PartitionSessionID]*sessionInfo
-	// active is nil unless OnReaderPartitionSessionsChanged is set.
-	active *activeSessions
+	report   func(topic string, delta int)
 
 	removeIndex              int
 	lastCompactedTime        time.Time
@@ -43,72 +42,31 @@ func NewPartitionSessionStorage(tracer *trace.Topic, reader trace.TopicReaderInf
 	}
 
 	return PartitionSessionStorage{
-		active: &activeSessions{
-			report: func(topic string, delta int) {
-				gtrace.TopicOnReaderPartitionSessionsChanged(tracer, reader, topic, delta)
-			},
-			counts:              make(map[string]int),
-			finalCountsReported: make(chan struct{}),
+		report: func(topic string, delta int) {
+			gtrace.TopicOnReaderPartitionSessionsChanged(tracer, reader, topic, delta)
 		},
 	}
 }
 
-// StopSessionTracking stops accepting changes to the count. It reports whether
-// ReportStoppedSessions needs to publish any remaining counts.
-func (c *PartitionSessionStorage) StopSessionTracking() bool {
-	return c != nil && c.active != nil && c.active.stop()
-}
-
-// ReportStoppedSessions reports the counts frozen by StopSessionTracking.
-// The stream calls it outside its locks.
-func (c *PartitionSessionStorage) ReportStoppedSessions() {
-	if c != nil && c.active != nil {
-		c.active.reportSessionEnds()
-	}
-}
-
-// WaitForFinalSessionCounts waits for the stream's final per-topic deltas.
-func (c *PartitionSessionStorage) WaitForFinalSessionCounts(ctx context.Context) error {
-	if c.active == nil {
-		return nil
-	}
-
-	reported := c.active.finalCountsReported
-	select {
-	case <-reported:
-		return nil
-	default:
-	}
-	select {
-	case <-reported:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
 func (c *PartitionSessionStorage) Add(session *PartitionSession) error {
-	active := c.active
-	var report func(string, int)
-	var err error
-
 	c.m.Lock()
 	c.initNeedLock()
 	if _, ok := c.sessions[session.StreamPartitionSessionID]; ok {
-		err = xerrors.WithStackTrace(fmt.Errorf("session id already existed: %v", session.StreamPartitionSessionID))
-	} else {
-		c.sessions[session.StreamPartitionSessionID] = &sessionInfo{Session: session}
-		if active != nil {
-			report = active.start(session)
-		}
+		c.m.Unlock()
+
+		return xerrors.WithStackTrace(fmt.Errorf("session id already existed: %v", session.StreamPartitionSessionID))
 	}
+	c.sessions[session.StreamPartitionSessionID] = &sessionInfo{Session: session}
 	c.m.Unlock()
 
-	if report != nil {
-		active.reportStart(report, session)
+	if report := c.report; report != nil {
+		topic := session.Topic
+		report(topic, 1)
+		// If cancellation raced with publication, AfterFunc still runs the end after the start.
+		context.AfterFunc(session.Context(), func() { report(topic, -1) })
 	}
 
-	return err
+	return nil
 }
 
 func (c *PartitionSessionStorage) Get(id rawtopicreader.PartitionSessionID) (*PartitionSession, error) {
@@ -177,103 +135,6 @@ func (c *PartitionSessionStorage) doCompactionNeedLock(now time.Time) {
 		newSessions[sessionID] = info
 	}
 	c.sessions = newSessions
-}
-
-// activeSessions counts the active sessions of one stream per topic. A session points only here,
-// so a retained message does not keep the storage of its stream alive.
-type activeSessions struct {
-	m                   sync.Mutex
-	report              func(string, int) // cleared when the stream takes the final counts
-	counts              map[string]int
-	stopping            bool
-	finalCountsReported chan struct{}
-}
-
-func (a *activeSessions) start(session *PartitionSession) func(string, int) {
-	a.m.Lock()
-	defer a.m.Unlock()
-
-	if a.stopping {
-		return nil
-	}
-	session.tracking.owner.Store(a)
-
-	return a.report
-}
-
-func (a *activeSessions) reportStart(report func(string, int), session *PartitionSession) {
-	report(session.Topic, 1)
-	a.m.Lock()
-	counted := !a.stopping && session.tracking.owner.Load() == a
-	if counted {
-		session.tracking.counted = true
-		a.counts[session.Topic]++
-	}
-	a.m.Unlock()
-	if !counted {
-		report(session.Topic, -1)
-	}
-}
-
-func (a *activeSessions) drop(session *PartitionSession) {
-	if !session.tracking.owner.CompareAndSwap(a, nil) {
-		return
-	}
-	a.m.Lock()
-	report := a.report
-	counted := !a.stopping && session.tracking.counted
-	if counted {
-		a.counts[session.Topic]--
-		if a.counts[session.Topic] == 0 {
-			delete(a.counts, session.Topic)
-		}
-	}
-	a.m.Unlock()
-
-	if counted {
-		report(session.Topic, -1)
-	}
-}
-
-func (a *activeSessions) stop() bool {
-	a.m.Lock()
-	defer a.m.Unlock()
-
-	if a.stopping {
-		return false
-	}
-	a.stopping = true
-	if len(a.counts) != 0 {
-		return true
-	}
-	a.counts, a.report = nil, nil
-	close(a.finalCountsReported)
-
-	return false
-}
-
-func (a *activeSessions) reportSessionEnds() {
-	counts, report := a.takeStoppedSessions()
-	if report == nil {
-		return
-	}
-	defer close(a.finalCountsReported)
-	for topic, count := range counts {
-		report(topic, -count)
-	}
-}
-
-func (a *activeSessions) takeStoppedSessions() (map[string]int, func(string, int)) {
-	a.m.Lock()
-	defer a.m.Unlock()
-
-	if !a.stopping || a.report == nil {
-		return nil, nil
-	}
-	counts, report := a.counts, a.report
-	a.counts, a.report = nil, nil
-
-	return counts, report
 }
 
 type sessionInfo struct {

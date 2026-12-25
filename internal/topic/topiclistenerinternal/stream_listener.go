@@ -146,10 +146,10 @@ func (l *streamListener) Close(ctx context.Context, reason error) error {
 
 // finishClose performs the blocking shutdown work outside the goroutine that
 // initiated it. Its context retains caller values but not cancellation: Close uses
-// the caller context to bound its own wait, while cleanup continues until the
-// listener's workers stop. After all resources are closed, finishClose records the
+// the caller context to bound its own wait, while cleanup continues until callbacks
+// and internal workers stop. After all resources are closed, finishClose records the
 // final error and closes done so concurrent Close and WaitStop calls can proceed.
-func (l *streamListener) finishClose(cleanupCtx context.Context, reason error, workersToClose int) {
+func (l *streamListener) finishClose(cleanupCtx context.Context, reason error, done empty.Chan, workersToClose int) {
 	logCtx := cleanupCtx
 	closeDone := gtrace.TopicOnListenerClose(l.tracer, &logCtx, l.listenerID, l.sessionID, reason)
 
@@ -162,8 +162,6 @@ func (l *streamListener) finishClose(cleanupCtx context.Context, reason error, w
 		!errors.Is(err, background.ErrAlreadyClosed) {
 		resErrors = append(resErrors, err)
 	}
-
-	l.sessions.ReportStoppedSessions()
 
 	// Canceling the listener also stops each partition worker. Its callback
 	// closes the worker asynchronously, because it may run in the worker itself.
@@ -188,7 +186,7 @@ func (l *streamListener) finishClose(cleanupCtx context.Context, reason error, w
 		shutdownErr = l.shutdownErr
 	})
 	closeDone(workersToClose, shutdownErr)
-	close(l.shutdownDone)
+	close(done)
 }
 
 // goClose starts shutdown exactly once and returns the channel shared by all
@@ -201,9 +199,7 @@ func (l *streamListener) goClose(ctx context.Context, reason error) empty.Chan {
 		if l.closing.CompareAndSwap(false, true) {
 			l.shutdownDone = make(empty.Chan)
 			cleanupCtx := xcontext.ValueOnly(ctx)
-			// Freeze the counts before canceling workers can end individual sessions.
-			l.sessions.StopSessionTracking()
-			go l.finishClose(cleanupCtx, reason, len(l.workers))
+			go l.finishClose(cleanupCtx, reason, l.shutdownDone, len(l.workers))
 		}
 
 		return l.shutdownDone

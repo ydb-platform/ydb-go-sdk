@@ -369,8 +369,8 @@ type (
 	}
 
 	// TopicReaderPartitionSessionsInfo reports a change in the number of active partition sessions of a topic.
-	// Delta is +1 when a session starts and -1 when it ends; when a stream closes, it is minus the number of
-	// sessions of the topic that were still active.
+	// Delta is +1 when a session starts and -1 after its context is canceled.
+	// An end is reported asynchronously, including when a stream closes.
 	//
 	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 	TopicReaderPartitionSessionsInfo struct {

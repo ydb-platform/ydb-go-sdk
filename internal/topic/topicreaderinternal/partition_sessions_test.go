@@ -2,13 +2,10 @@ package topicreaderinternal
 
 import (
 	"context"
-	"errors"
 	"sync"
-	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"go.uber.org/mock/gomock"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicreader"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/value"
@@ -16,162 +13,93 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
-func TestStreamReaderReportsEachPartitionSessionOnce(t *testing.T) {
+func TestStreamReaderReportsPartitionSessionEnds(t *testing.T) {
 	for _, graceful := range []bool{true, false} {
 		t.Run(map[bool]string{true: "graceful", false: "forced"}[graceful], func(t *testing.T) {
-			var deltas []int
-			reader, stream := newSessionMetricTestStream(t, &trace.Topic{
+			deltas := make(chan trace.TopicReaderPartitionSessionsInfo, 4)
+			reader, stream := newStoppedPartitionSessionTestReader(t, &trace.Topic{
 				OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
-					deltas = append(deltas, info.Delta)
+					deltas <- info
 				},
 			})
+			stream.EXPECT().CloseSend()
 
 			const stopped, kept partitionSessionID = 1, 2
-			for _, id := range []partitionSessionID{stopped, kept} {
-				require.NoError(t, reader.onStartPartitionSessionRequest(&rawtopicreader.StartPartitionSessionRequest{
-					PartitionSession: rawtopicreader.PartitionSession{PartitionSessionID: id, Path: "/test"},
-				}))
-			}
-			require.Equal(t, []int{1, 1}, deltas)
+			require.NoError(t, reader.onStartPartitionSessionRequest(&rawtopicreader.StartPartitionSessionRequest{
+				PartitionSession: rawtopicreader.PartitionSession{PartitionSessionID: stopped, Path: "/stopped"},
+			}))
+			require.NoError(t, reader.onStartPartitionSessionRequest(&rawtopicreader.StartPartitionSessionRequest{
+				PartitionSession: rawtopicreader.PartitionSession{PartitionSessionID: kept, Path: "/kept"},
+			}))
+			require.Len(t, deltas, 2, "starts are reported synchronously")
+			require.Equal(t, trace.TopicReaderPartitionSessionsInfo{Topic: "/stopped", Delta: 1}, <-deltas)
+			require.Equal(t, trace.TopicReaderPartitionSessionsInfo{Topic: "/kept", Delta: 1}, <-deltas)
 
+			stoppedSession, err := reader.sessionController.Get(stopped)
+			require.NoError(t, err)
 			stop := &rawtopicreader.StopPartitionSessionRequest{PartitionSessionID: stopped, Graceful: graceful}
 			require.NoError(t, reader.onStopPartitionSessionRequest(stop))
 			if graceful {
-				require.Equal(t, []int{1, 1}, deltas, "a graceful stop ends the session on local close")
+				require.NoError(t, stoppedSession.Context().Err(), "a graceful stop leaves the session live until local close")
 				stream.EXPECT().Send(&rawtopicreader.StopPartitionSessionResponse{PartitionSessionID: stopped}).
 					DoAndReturn(func(rawtopicreader.ClientMessage) error {
-						require.Equal(t, []int{1, 1, -1}, deltas, "the session ends before acknowledgement")
+						require.ErrorIs(t, stoppedSession.Context().Err(), context.Canceled, "the session closes before acknowledgement")
 
 						return nil
 					})
 			} else {
-				require.Equal(t, []int{1, 1, -1}, deltas, "a forced stop ends the session on receipt")
+				require.ErrorIs(t, stoppedSession.Context().Err(), context.Canceled, "a forced stop closes the session on receipt")
 			}
 			require.NoError(t, reader.onStopPartitionSessionRequestFromBuffer(stop))
-			require.Equal(t, []int{1, 1, -1}, deltas)
+			require.Equal(t, trace.TopicReaderPartitionSessionsInfo{Topic: "/stopped", Delta: -1},
+				xtest.Receive(t, deltas, "stopped session end"))
 
 			require.NoError(t, reader.CloseWithError(t.Context(), errReaderClosed))
-			require.Equal(t, []int{1, 1, -1, -1}, deltas, "closing the stream ends the kept session")
+			require.Equal(t, trace.TopicReaderPartitionSessionsInfo{Topic: "/kept", Delta: -1},
+				xtest.Receive(t, deltas, "stream shutdown ends the remaining session"))
 		})
 	}
 }
 
-func TestReaderCloseWaitsForFinalSessionCounts(t *testing.T) {
-	tracer := &trace.Topic{}
-	stream, report := newStreamWithPausedSessionEnd(t, tracer)
-	defer report.resume()
-	r := &readerReconnector{streamVal: stream, initDone: true, tracer: tracer}
-	r.initChannelsAndClock()
-	reader := &Reader{reader: r}
-
-	canceled, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	firstClose := make(chan error, 1)
-	go func() { firstClose <- reader.Close(canceled) }()
-	xtest.WaitChannelClosed(t, report.started)
-	cancel()
-	require.ErrorIs(t, xtest.Receive(t, firstClose, "first Close during final session reporting"), context.Canceled)
-	require.ErrorIs(t, reader.Close(canceled), context.Canceled)
-
-	report.resume()
-	require.NoError(t, reader.Close(t.Context()))
-	select {
-	case <-report.finished:
-	default:
-		t.Fatal("Close returned before reporting final session counts")
-	}
-}
-
-func TestReaderRepeatedCloseWithoutSessionMetrics(t *testing.T) {
-	r := &readerReconnector{tracer: &trace.Topic{}, initDone: true}
-	r.initChannelsAndClock()
-	connecting := make(chan struct{})
-	defer close(connecting)
-	r.streamConnectionInProgress = connecting
-	require.NoError(t, r.CloseWithError(t.Context(), errReaderClosed))
-
-	canceled, cancel := context.WithCancel(t.Context())
-	cancel()
-	require.NoError(t, (&Reader{reader: r}).Close(canceled))
-}
-
-func TestReaderReconnectWaitsForOldStreamFinalSessionCounts(t *testing.T) {
-	ctx, cancelWait := context.WithCancel(t.Context())
-	defer cancelWait()
+func TestReaderReconnectDoesNotWaitForSessionEnd(t *testing.T) {
+	reporting, resume, reported := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
 	tracer := &trace.Topic{
-		OnReaderClose: func(info trace.TopicReaderCloseStartInfo) func(trace.TopicReaderCloseDoneInfo) {
-			return func(trace.TopicReaderCloseDoneInfo) {
-				if errors.Is(info.CloseReason, errReconnect) {
-					cancelWait()
-				}
+		OnReaderPartitionSessionsChanged: func(info trace.TopicReaderPartitionSessionsInfo) {
+			if info.Delta < 0 {
+				close(reporting)
+				<-resume
+				close(reported)
 			}
 		},
 	}
-	oldStream, report := newStreamWithPausedSessionEnd(t, tracer)
-	defer report.resume()
-	replacement, _ := newSessionMetricTestStream(t, &trace.Topic{})
+	oldStream, oldTransport := newStoppedPartitionSessionTestReader(t, tracer)
+	oldTransport.EXPECT().CloseSend()
+	require.NoError(t, oldStream.onStartPartitionSessionRequest(&rawtopicreader.StartPartitionSessionRequest{
+		PartitionSession: rawtopicreader.PartitionSession{PartitionSessionID: 1, Path: "/test"},
+	}))
 
-	oldStreamClosed := make(chan error, 1)
-	go func() { oldStreamClosed <- oldStream.CloseWithError(t.Context(), errors.New("stream lost")) }()
-	xtest.WaitChannelClosed(t, report.started)
-
-	var connections atomic.Int32
+	replacement, replacementTransport := newStoppedPartitionSessionTestReader(t, &trace.Topic{})
+	replacementTransport.EXPECT().CloseSend()
 	r := &readerReconnector{
 		streamVal: oldStream,
 		initDone:  true,
 		tracer:    tracer,
 		readerConnect: func(context.Context) (batchedStreamReader, error) {
-			connections.Add(1)
-
 			return replacement, nil
 		},
 		connectTimeout: value.InfiniteDuration,
 	}
 	r.initChannelsAndClock()
-	t.Cleanup(func() { require.NoError(t, r.CloseWithError(context.Background(), errReaderClosed)) })
+	t.Cleanup(func() { _ = r.CloseWithError(context.Background(), errReaderClosed) })
 
-	require.ErrorIs(t, r.reconnect(ctx, errReconnect, oldStream), context.Canceled)
-	require.Zero(t, connections.Load(), "the old stream has yet to report final session counts")
-	report.resume()
-	require.NoError(t, r.reconnect(t.Context(), errReconnect, oldStream))
-	require.EqualValues(t, 1, connections.Load())
-	require.NoError(t, xtest.Receive(t, oldStreamClosed, "old stream shutdown"))
-}
+	reconnected := make(chan error, 1)
+	go func() { reconnected <- r.reconnect(t.Context(), errReconnect, oldStream) }()
+	xtest.WaitChannelClosed(t, reporting)
+	require.NoError(t, xtest.Receive(t, reconnected, "reconnect while the old session end is reporting"))
+	require.Same(t, replacement, r.streamVal)
 
-type pausedSessionEnd struct {
-	started, finished <-chan struct{}
-	resume            func()
-}
-
-func newStreamWithPausedSessionEnd(t *testing.T, tracer *trace.Topic) (*topicStreamReaderImpl, pausedSessionEnd) {
-	t.Helper()
-	started, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	tracer.OnReaderPartitionSessionsChanged = func(info trace.TopicReaderPartitionSessionsInfo) {
-		if info.Delta < 0 {
-			close(started)
-			<-release
-			close(finished)
-		}
-	}
-	stream, _ := newSessionMetricTestStream(t, tracer)
-	resume := sync.OnceFunc(func() { close(release) })
-	t.Cleanup(resume)
-	require.NoError(t, stream.onStartPartitionSessionRequest(&rawtopicreader.StartPartitionSessionRequest{
-		PartitionSession: rawtopicreader.PartitionSession{PartitionSessionID: 1, Path: "/test"},
-	}))
-
-	return stream, pausedSessionEnd{started, finished, resume}
-}
-
-func newSessionMetricTestStream(t *testing.T, tracer *trace.Topic) (*topicStreamReaderImpl, *MockRawTopicReaderStream) {
-	t.Helper()
-	rawStream := NewMockRawTopicReaderStream(gomock.NewController(t))
-	rawStream.EXPECT().CloseSend()
-	cfg := newTopicStreamReaderConfig()
-	cfg.BaseContext = t.Context()
-	cfg.Trace = tracer
-	stream := newTopicStreamReaderStopped(nil, 1, rawStream, cfg)
-	t.Cleanup(func() { _ = stream.CloseWithError(context.Background(), errReaderClosed) })
-
-	return stream, rawStream
+	unblock()
+	xtest.WaitChannelClosed(t, reported)
 }

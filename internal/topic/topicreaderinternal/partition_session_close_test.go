@@ -1,66 +1,73 @@
-//go:build go1.25
-
 package topicreaderinternal
 
 import (
 	"context"
 	"sync"
 	"testing"
-	"testing/synctest"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/value"
 	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
-func TestReaderCloseWaitsForLateReplacementStream(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		tracer := &trace.Topic{}
-		oldStream, _ := newSessionMetricTestStream(t, &trace.Topic{})
-		replacement, report := newStreamWithPausedSessionEnd(t, tracer)
-		defer report.resume()
-		connecting, connectionCanceled, returnStream := make(chan struct{}), make(chan struct{}), make(chan struct{})
-		deliver := sync.OnceFunc(func() { close(returnStream) })
-		defer deliver()
-		r := &readerReconnector{
-			streamVal: oldStream,
-			initDone:  true,
-			tracer:    tracer,
-			readerConnect: func(ctx context.Context) (batchedStreamReader, error) {
-				close(connecting)
-				select {
-				case <-ctx.Done():
-					close(connectionCanceled)
-				case <-t.Context().Done():
-					return nil, t.Context().Err()
-				}
-				<-returnStream
+func TestReaderCloseDiscardsLateReplacementStream(t *testing.T) {
+	oldStream, oldTransport := newStoppedPartitionSessionTestReader(t, &trace.Topic{})
+	oldTransport.EXPECT().CloseSend()
+	replacement, replacementTransport := newStoppedPartitionSessionTestReader(t, &trace.Topic{})
+	transportClosed := false
+	replacementTransport.EXPECT().CloseSend().DoAndReturn(func() error {
+		transportClosed = true
 
-				return replacement, nil
-			},
-			connectTimeout: value.InfiniteDuration,
-		}
-		r.initChannelsAndClock()
-		r.background.Start("reconnector", r.reconnectionLoop)
-		r.reconnectFromBadStream <- newReconnectRequest(oldStream, nil)
-		xtest.WaitChannelClosed(t, connecting)
-
-		reader := &Reader{reader: r}
-		canceled, cancel := context.WithCancel(t.Context())
-		cancel()
-		require.ErrorIs(t, reader.Close(canceled), context.Canceled)
-		xtest.WaitChannelClosed(t, connectionCanceled)
-
-		deliver()
-		xtest.WaitChannelClosed(t, report.started)
-		require.ErrorIs(t, replacement.ctx.Err(), context.Canceled)
-
-		// A successful Close waits for the late replacement's final session counts.
-		ctx := xtest.ContextWithCommonTimeout(t.Context(), t)
-		require.ErrorIs(t, reader.Close(ctx), context.DeadlineExceeded)
-		report.resume()
-		require.NoError(t, reader.Close(t.Context()))
+		return nil
 	})
+
+	connecting, returnStream := make(chan struct{}), make(chan struct{})
+	deliver := sync.OnceFunc(func() { close(returnStream) })
+	defer deliver()
+	r := &readerReconnector{
+		streamVal: oldStream,
+		initDone:  true,
+		tracer:    &trace.Topic{},
+		readerConnect: func(context.Context) (batchedStreamReader, error) {
+			close(connecting)
+			<-returnStream
+
+			return replacement, nil
+		},
+		connectTimeout: value.InfiniteDuration,
+	}
+	r.initChannelsAndClock()
+	r.background.Start("reconnector", r.reconnectionLoop)
+	r.reconnectFromBadStream <- newReconnectRequest(oldStream, nil)
+	xtest.WaitChannelClosed(t, connecting)
+	connectionDone := r.streamConnectionInProgress
+
+	reader := &Reader{reader: r}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, reader.Close(canceled), context.Canceled)
+
+	deliver()
+	xtest.WaitChannelClosed(t, connectionDone)
+	assert.True(t, r.streamVal == oldStream, "late replacement was installed after Close")
+	assert.ErrorIs(t, replacement.ctx.Err(), context.Canceled)
+	assert.True(t, transportClosed, "late replacement transport was not closed")
+}
+
+func newStoppedPartitionSessionTestReader(t *testing.T, tracer *trace.Topic) (
+	*topicStreamReaderImpl, *MockRawTopicReaderStream,
+) {
+	t.Helper()
+	rawStream := NewMockRawTopicReaderStream(gomock.NewController(t))
+	cfg := newTopicStreamReaderConfig()
+	cfg.BaseContext = t.Context()
+	cfg.Trace = tracer
+	stream := newTopicStreamReaderStopped(nil, 1, rawStream, cfg)
+	t.Cleanup(func() { _ = stream.CloseWithError(context.Background(), errReaderClosed) })
+
+	return stream, rawStream
 }
