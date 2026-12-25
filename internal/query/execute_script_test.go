@@ -66,14 +66,8 @@ func TestExecuteScriptRejectsIsolation(t *testing.T) {
 
 	type wrapped struct{ query.ExecuteOption }
 
-	for _, opts := range [][]query.ExecuteOption{
-		{query.SnapshotRO},
-		{(*query.Isolation)(nil)},
-		{wrapped{query.SnapshotRO}},
-		{query.Isolation(-1)},
-		{query.WithTxControl(query.SnapshotReadOnlyTxControl()), wrapped{query.SnapshotRO}},
-	} {
-		_, err := c.ExecuteScript(t.Context(), "SELECT 1", time.Hour, opts...)
+	for _, opt := range []query.ExecuteOption{query.SnapshotRO, wrapped{query.SnapshotRO}} {
+		_, err := c.ExecuteScript(t.Context(), "SELECT 1", time.Hour, opt)
 		require.ErrorIs(t, err, errScriptIsolation)
 	}
 }

@@ -41,3 +41,14 @@ func TestUnknownIsolation(t *testing.T) {
 		ExecuteSettings(Isolation(-1))
 	})
 }
+
+func TestExecuteScriptSettings(t *testing.T) {
+	control := WithTxControl(tx.SnapshotReadOnlyTxControl())
+	_, ok := ExecuteScriptSettings(control)
+	require.True(t, ok)
+
+	for _, opt := range []Execute{SnapshotRO, struct{ Execute }{SnapshotRO}, (*Isolation)(nil), Isolation(-1)} {
+		_, ok := ExecuteScriptSettings(control, opt)
+		require.False(t, ok)
+	}
+}
