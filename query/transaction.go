@@ -33,7 +33,9 @@ type (
 // [OnlineRO], [OnlineROWithInconsistentReads] and [StaleRO] do not support
 // a separate BeginTransaction RPC. Use them for standalone queries.
 // By default DoTx begins before the callback. [WithLazyTx] defers the start
-// until the first query.
+// until the first operation that needs the transaction. If a SQL query comes
+// first, the SDK starts the transaction as part of that query. A topic
+// operation can trigger a separate BeginTransaction request.
 //
 // Only the named constants are valid. An unknown value panics when used
 // to start a transaction.

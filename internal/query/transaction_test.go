@@ -559,9 +559,21 @@ func TestTransactionOnBeforeCommitWithError(t *testing.T) {
 }
 
 func TestTransactionRejectsIsolation(t *testing.T) {
-	tx := &Transaction{s: SessionOverGrpcMock(fixenv.New(t))}
-	_, err := tx.executeSettings(query.SnapshotRO)
-	require.ErrorIs(t, err, ErrOptionNotForTxExecute)
+	type wrapped struct{ query.ExecuteOption }
+
+	tx := &Transaction{
+		s:          SessionOverGrpcMock(fixenv.New(t)),
+		txSettings: query.TxSettings(query.WithSnapshotReadOnly()),
+	}
+	for _, allowMatching := range []bool{false, true} {
+		tx.s.allowMatchingTxControl = allowMatching
+		for _, opt := range []query.ExecuteOption{query.SnapshotRO, wrapped{query.SnapshotRO}} {
+			_, err := tx.executeSettings(opt)
+			require.ErrorIs(t, err, ErrOptionNotForTxExecute)
+			require.ErrorContains(t, err, "set isolation at Begin or DoTx")
+			require.ErrorContains(t, err, "matching BeginTx and no CommitTx")
+		}
+	}
 }
 
 func TestTransactionExecuteSettingsWithTxControl(t *testing.T) {

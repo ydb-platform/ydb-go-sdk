@@ -40,7 +40,9 @@ Script execution does not support isolation levels.
 Use `query.OnlineRO`, `query.OnlineROWithInconsistentReads` and `query.StaleRO` for standalone reads.
 YDB rejects these modes with `BAD_REQUEST` on a separate `BeginTransaction` request.
 By default, `Session.Begin` sends this request immediately and `DoTx` sends it before calling the callback.
-With `query.WithLazyTx(true)`, `DoTx` starts the transaction with the first query instead.
+With `query.WithLazyTx(true)`, `DoTx` defers the start until the first operation that needs the transaction.
+If that operation is a SQL query, the SDK starts the transaction as part of the query.
+A topic operation such as `PopMessagesBatchTx` can send a separate `BeginTransaction` request before any SQL runs.
 This does not make these modes suitable for multi-statement transactions.
 
 ## Choosing a result format

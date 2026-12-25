@@ -174,8 +174,8 @@ func WithRetryBudget(b budget.Budget) options.RetryOptionsOption {
 }
 
 // WithLazyTx enables or disables lazy transactions for a specific DoTx call.
-// When enabled, Begin captures the transaction settings locally and the first
-// query creates the interactive transaction on the server.
+// When enabled, Begin captures the transaction settings locally. The first
+// operation that needs the transaction starts it on the server.
 //
 // Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
 func WithLazyTx(lazyTx bool) options.DoTxOption {

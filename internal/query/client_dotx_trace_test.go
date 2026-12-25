@@ -130,7 +130,7 @@ func TestClient_DoTxSnapshotRO(t *testing.T) {
 			require.Equal(t, "tx-1", tx.ID())
 
 			return tx.Exec(ctx, "SELECT 1")
-		}, query.SnapshotRO, query.WithLazyTx(false))
+		}, query.WithLazyTx(false), query.SnapshotRO)
 		require.NoError(t, err)
 	})
 
