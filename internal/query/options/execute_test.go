@@ -259,10 +259,6 @@ func TestStatsMode(t *testing.T) {
 	})
 }
 
-func TestThisOptionIsNotForExecuteOnTx(t *testing.T) {
-	require.NotPanics(t, SnapshotRO.thisOptionIsNotForExecuteOnTx)
-}
-
 func TestWithResultFormatArrow(t *testing.T) {
 	called := false
 	decoder := arrow.Decoder(func(context.Context, []arrow.Column, io.Reader) ([]arrow.Batch, error) {

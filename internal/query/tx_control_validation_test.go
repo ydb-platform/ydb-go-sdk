@@ -183,6 +183,9 @@ func TestConflictingTxControls(t *testing.T) {
 	snapshot := query.WithTxControl(query.SnapshotReadOnlyTxControl())
 	implicit := query.WithTxControl(query.ImplicitTxControl())
 	id := query.WithTxControl(query.TxControl(query.WithTxID("a")))
+	for _, opts := range [][]query.ExecuteOption{{id, query.SerializableRW}, {query.SerializableRW, id}} {
+		require.ErrorIs(t, s.Exec(t.Context(), "SELECT 1", opts...), errConflictingTxOptions)
+	}
 	for _, opts := range [][]query.ExecuteOption{
 		{snapshot, implicit},
 		{implicit, snapshot},
@@ -282,7 +285,13 @@ func TestConflictingDoTxSettings(t *testing.T) {
 	})
 	ro := query.WithTxSettings(query.TxSettings(query.WithSnapshotReadOnly()))
 	rw := query.WithTxSettings(query.TxSettings(query.WithSerializableReadWrite()))
-	for _, opts := range [][]query.DoTxOption{{ro, rw, ro}, {rw, ro}, {query.WithTxSettings(nil), ro}} {
+	for _, opts := range [][]query.DoTxOption{
+		{ro, rw, ro},
+		{rw, ro},
+		{query.WithTxSettings(nil), ro},
+		{rw, query.SnapshotRO},
+		{query.SnapshotRO, rw},
+	} {
 		done = false
 		err := c.DoTx(t.Context(), func(context.Context, query.TxActor) error {
 			t.Fatal("unexpected callback")
@@ -292,6 +301,15 @@ func TestConflictingDoTxSettings(t *testing.T) {
 		require.ErrorIs(t, err, errConflictingTxOptions)
 		require.True(t, done)
 	}
+}
+
+func TestEquivalentIsolationOptions(t *testing.T) {
+	control := query.WithTxControl(query.SnapshotReadOnlyTxControl())
+	settings := query.WithTxSettings(query.TxSettings(query.WithSnapshotReadOnly()))
+	require.NoError(t, validateTxControl(options.ExecuteSettings(control, query.SnapshotRO)))
+	require.NoError(t, validateTxControl(options.ExecuteSettings(query.SnapshotRO, control)))
+	require.False(t, options.ParseDoTxOpts(nil, settings, query.SnapshotRO).HasTxConflict())
+	require.False(t, options.ParseDoTxOpts(nil, query.SnapshotRO, settings).HasTxConflict())
 }
 
 func TestClientDoTxWithRepeatedEquivalentTxSettings(t *testing.T) {

@@ -223,7 +223,7 @@ func ExecuteScriptSettings(opts ...Execute) (*executeSettings, bool) {
 	settings := defaultExecuteSettings()
 	settings.script = true
 	for _, opt := range opts {
-		if opt == (*Isolation)(nil) {
+		if _, ok := opt.(Isolation); ok {
 			return nil, false
 		}
 		if opt != nil {

@@ -49,9 +49,14 @@ func TestClientExecuteScriptOperationParams(t *testing.T) {
 
 	ctx := operation.WithCancelAfter(operation.WithTimeout(t.Context(), 5*time.Second), 3*time.Second)
 
-	op, err := c.ExecuteScript(ctx, "SELECT 1", time.Hour)
+	op, err := c.ExecuteScript(ctx, "SELECT 1", time.Hour,
+		query.WithResourcePool("first"),
+		query.WithTxControl(query.SnapshotReadOnlyTxControl()),
+		query.WithResourcePool("last"),
+	)
 	require.NoError(t, err)
 	require.Equal(t, "123", op.ID)
+	require.Equal(t, "last", request.GetPoolId())
 
 	params := request.GetOperationParams()
 	require.Equal(t, 5*time.Second, params.GetOperationTimeout().AsDuration())

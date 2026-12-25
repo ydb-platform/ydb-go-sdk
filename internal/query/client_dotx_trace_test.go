@@ -52,7 +52,9 @@ func stubDoExecuteQuery(t *testing.T, ctrl *gomock.Controller, client *MockQuery
 	client.EXPECT().ExecuteQuery(gomock.Any(), gomock.Any()).Return(stream, nil)
 }
 
-func testClientWithDriverTrace(t *testing.T, client *MockQueryServiceClient, driverTrace *trace.Query) *Client {
+func testClientWithDriverTrace(
+	t *testing.T, client *MockQueryServiceClient, driverTrace *trace.Query, lazyTx bool,
+) *Client {
 	t.Helper()
 
 	return &Client{
@@ -60,7 +62,7 @@ func testClientWithDriverTrace(t *testing.T, client *MockQueryServiceClient, dri
 		client: client,
 		explicitSessionPool: &mockSessionPool{
 			withFunc: func(ctx context.Context, f func(ctx context.Context, s *Session) error) error {
-				s := newTestSessionWithClient("s-1", client, true)
+				s := newTestSessionWithClient("s-1", client, lazyTx)
 				s.trace = driverTrace
 
 				return f(ctx, s)
@@ -125,7 +127,7 @@ func TestClient_DoTxSnapshotRO(t *testing.T) {
 			return control.GetTxId() == "tx-1" && !control.GetCommitTx()
 		}))
 
-		c := testClientWithDriverTrace(t, client, &trace.Query{})
+		c := testClientWithDriverTrace(t, client, &trace.Query{}, true)
 		err := c.DoTx(t.Context(), func(ctx context.Context, tx query.TxActor) error {
 			require.Equal(t, "tx-1", tx.ID())
 
@@ -143,7 +145,7 @@ func TestClient_DoTxSnapshotRO(t *testing.T) {
 			return control.GetBeginTx().GetSnapshotReadOnly() != nil && !control.GetCommitTx()
 		}))
 
-		c := testClientWithDriverTrace(t, client, &trace.Query{})
+		c := testClientWithDriverTrace(t, client, &trace.Query{}, false)
 		err := c.DoTx(t.Context(), func(ctx context.Context, tx query.TxActor) error {
 			return tx.Exec(ctx, "SELECT 1")
 		}, query.SnapshotRO, query.WithLazyTx(true))
@@ -174,7 +176,7 @@ func TestClient_DoTx_ComposedTrace(t *testing.T) {
 		},
 	}
 
-	c := testClientWithDriverTrace(t, client, driverTrace)
+	c := testClientWithDriverTrace(t, client, driverTrace, true)
 
 	err := c.DoTx(ctx, func(ctx context.Context, tx query.TxActor) error {
 		return tx.Exec(ctx, "SELECT 1")
@@ -243,7 +245,7 @@ func TestClient_Do_ComposedTrace(t *testing.T) {
 		},
 	}
 
-	c := testClientWithDriverTrace(t, client, driverTrace)
+	c := testClientWithDriverTrace(t, client, driverTrace, true)
 
 	err := c.Do(ctx, func(ctx context.Context, s query.Session) error {
 		return s.Exec(ctx, "SELECT 1")

@@ -26,7 +26,7 @@ func TestIsolation(t *testing.T) {
 		control := tx.NewControl(tx.BeginTx(settings...), tx.CommitTx())
 		execute := ExecuteSettings(tt.isolation)
 		got := execute.TxControl().ToYdbQueryTransactionControl()
-		require.True(t, proto.Equal(control.ToYdbQueryTransactionControl(), got), "isolation %d", tt.isolation)
+		require.True(t, proto.Equal(control.ToYdbQueryTransactionControl(), got), "isolation %T", tt.isolation)
 		gotSettings := ParseDoTxOpts(nil, tt.isolation).TxSettings()
 		require.True(t, proto.Equal(settings.ToYdbQuerySettings(), gotSettings.ToYdbQuerySettings()))
 
@@ -36,18 +36,12 @@ func TestIsolation(t *testing.T) {
 	}
 }
 
-func TestUnknownIsolation(t *testing.T) {
-	require.PanicsWithValue(t, "unknown transaction isolation", func() {
-		ExecuteSettings(Isolation(-1))
-	})
-}
-
 func TestExecuteScriptSettings(t *testing.T) {
 	control := WithTxControl(tx.SnapshotReadOnlyTxControl())
 	_, ok := ExecuteScriptSettings(control)
 	require.True(t, ok)
 
-	for _, opt := range []Execute{SnapshotRO, struct{ Execute }{SnapshotRO}, (*Isolation)(nil), Isolation(-1)} {
+	for _, opt := range []Execute{SnapshotRO, struct{ Execute }{SnapshotRO}, (*isolation[snapshotRO])(nil)} {
 		_, ok := ExecuteScriptSettings(control, opt)
 		require.False(t, ok)
 	}

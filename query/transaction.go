@@ -37,8 +37,8 @@ type (
 // first, the SDK starts the transaction as part of that query. A topic
 // operation can trigger a separate BeginTransaction request.
 //
-// Only the named constants are valid. An unknown value panics when used
-// to start a transaction.
+// Each level has its own type. To switch levels at runtime, declare the
+// variable as query.Isolation.
 //
 // Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
 // The experimental designation will be removed in June 2027.
@@ -48,7 +48,7 @@ type Isolation = options.Isolation
 //
 // Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
 // The experimental designation will be removed in June 2027.
-const (
+var (
 	SerializableRW                = options.SerializableRW
 	StrictSerializableRW          = options.StrictSerializableRW
 	SnapshotRO                    = options.SnapshotRO
@@ -59,11 +59,16 @@ const (
 )
 
 // Begin starts a transaction on session with the given isolation level.
+// Begin treats nil, the zero value of [Isolation], as [SerializableRW].
 // The caller must commit or roll back the transaction.
 //
 // Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
 // The experimental designation will be removed in June 2027.
 func Begin(ctx context.Context, session Session, isolation Isolation) (Transaction, error) {
+	if isolation == nil {
+		isolation = SerializableRW
+	}
+
 	return session.Begin(ctx, options.IsolationSettings(isolation))
 }
 

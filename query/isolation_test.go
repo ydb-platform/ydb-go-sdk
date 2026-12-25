@@ -15,6 +15,7 @@ func TestBegin(t *testing.T) {
 		level query.Isolation
 		mode  query.TransactionOption
 	}{
+		{nil, query.WithSerializableReadWrite()},
 		{query.SerializableRW, query.WithSerializableReadWrite()},
 		{query.StrictSerializableRW, query.WithStrictSerializableReadWrite()},
 		{query.SnapshotRO, query.WithSnapshotReadOnly()},
