@@ -228,6 +228,13 @@ func (r *readerReconnector) Commit(
 	return err
 }
 
+// CloseWithError may be waiting for this loop. Wait only for cancellation
+// and let the same cancellation interrupt blocked stream I/O during shutdown.
+func (r *readerReconnector) stopFromLoop(reason error) {
+	go func() { _ = r.CloseWithError(r.background.Context(), reason) }()
+	<-r.background.Done()
+}
+
 func (r *readerReconnector) CloseWithError(ctx context.Context, reason error) error {
 	var closeErr error
 	r.closeOnce.Do(func() {
@@ -328,7 +335,7 @@ func (r *readerReconnector) reconnectionLoop(ctx context.Context) {
 					return
 				}
 			} else {
-				_ = r.CloseWithError(ctx, stopRetryReason)
+				r.stopFromLoop(stopRetryReason)
 				logCtx := r.logContext
 				gtrace.TopicOnReaderReconnect(r.tracer, &logCtx, request.reason)(stopRetryReason)
 
@@ -399,7 +406,7 @@ func (r *readerReconnector) reconnect(ctx context.Context, reason error, oldRead
 		})
 	default:
 		// unretriable error
-		_ = r.CloseWithError(ctx, err)
+		r.stopFromLoop(err)
 	}
 
 	r.m.WithLock(func() {
@@ -556,7 +563,7 @@ func (r *readerReconnector) stream(ctx context.Context) (batchedStreamReader, er
 
 func (r *readerReconnector) handlePanic() {
 	if p := recover(); p != nil {
-		_ = r.CloseWithError(context.Background(), xerrors.WithStackTrace(fmt.Errorf("handled panic: %v", p)))
+		r.stopFromLoop(xerrors.WithStackTrace(fmt.Errorf("handled panic: %v", p)))
 	}
 }
 
