@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"reflect"
 	"sort"
@@ -24,6 +25,7 @@ import (
 var (
 	errUnsupportedType         = errors.New("unsupported type")
 	errUnsupportedNull         = fmt.Errorf("%w for NULL", errUnsupportedType)
+	errIntOverflow             = errors.New("value does not fit into 32 bits")
 	errUnnamedParam            = errors.New("unnamed param")
 	errMultipleQueryParameters = errors.New("only one query arg *table.QueryParameters allowed")
 )
@@ -321,7 +323,7 @@ func convertValue(v any, inCollection bool) (_ value.Value, err error) {
 
 	if inner, valid := sqlNullFields(reflect.ValueOf(v)); inner.IsValid() {
 		val, err := asSQLNullGeneric(inner.Interface(), valid, inCollection)
-		if err == nil || errors.Is(err, errUnsupportedNull) {
+		if err == nil || errors.Is(err, errUnsupportedNull) || errors.Is(err, errIntOverflow) {
 			return val, err
 		}
 	}
@@ -389,8 +391,20 @@ func convertValue(v any, inCollection bool) (_ value.Value, err error) {
 	case bool:
 		return value.BoolValue(x), nil
 	case int:
+		if int64(x) < math.MinInt32 || int64(x) > math.MaxInt32 {
+			return nil, xerrors.WithStackTrace(
+				fmt.Errorf("cannot bind int %d as Int32: %w, use int64 instead", x, errIntOverflow),
+			)
+		}
+
 		return value.Int32Value(int32(x)), nil
 	case uint:
+		if uint64(x) > math.MaxUint32 {
+			return nil, xerrors.WithStackTrace(
+				fmt.Errorf("cannot bind uint %d as Uint32: %w, use uint64 instead", x, errIntOverflow),
+			)
+		}
+
 		return value.Uint32Value(uint32(x)), nil
 	case int8:
 		return value.Int8Value(x), nil
