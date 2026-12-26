@@ -127,22 +127,33 @@ func TestIsTransportError(t *testing.T) {
 
 func TestIsNonRetryableTransportError(t *testing.T) {
 	for _, tt := range []struct {
+		code    grpcCodes.Code
 		message string
 		want    bool
 	}{
-		{"grpc: message after decompression larger than max (200 vs. 100)", true},
-		{"grpc: received message after decompression larger than max 100", true},
-		{"grpc: message too large (4294967296 bytes)", true},
-		{"SERVER: Received message larger than max (200 vs. 100)", true},
-		{"SERVER: Sent message larger than max (200 vs. 100)", true},
-		{"received initial metadata size exceeds soft limit", false},
-		{"received metadata size exceeds hard limit", false},
-		{"node overloaded", false},
+		{grpcCodes.ResourceExhausted, "grpc: message after decompression larger than max (200 vs. 100)", true},
+		{grpcCodes.ResourceExhausted, "grpc: received message after decompression larger than max 100", true},
+		{grpcCodes.ResourceExhausted, "grpc: message too large (4294967296 bytes)", true},
+		{grpcCodes.ResourceExhausted, "SERVER: Received message larger than max (200 vs. 100)", true},
+		{grpcCodes.ResourceExhausted, "SERVER: Sent message larger than max (200 vs. 100)", true},
+		{grpcCodes.ResourceExhausted, "received initial metadata size exceeds soft limit", false},
+		{grpcCodes.ResourceExhausted, "received metadata size exceeds hard limit", false},
+		{grpcCodes.ResourceExhausted, "node overloaded", false},
+		{grpcCodes.OutOfRange, "permanent failure", true},
+		{grpcCodes.InvalidArgument, "invalid argument", true},
+		{grpcCodes.PermissionDenied, "permission denied", true},
+		{grpcCodes.Unimplemented, "unimplemented", true},
+		{grpcCodes.Unavailable, "unavailable", false},
+		{grpcCodes.Aborted, "aborted", false},
+		{grpcCodes.Canceled, "canceled", false},
+		{grpcCodes.DeadlineExceeded, "deadline exceeded", false},
+		{grpcCodes.Internal, "internal", false},
 	} {
-		err := grpcStatus.Error(grpcCodes.ResourceExhausted, tt.message)
+		err := grpcStatus.Error(tt.code, tt.message)
 		require.Equal(t, tt.want, IsNonRetryableTransportError(err), tt.message)
 		require.Equal(t, tt.want, IsNonRetryableTransportError(WithStackTrace(Transport(err))), tt.message)
 	}
+	require.False(t, IsNonRetryableTransportError(nil))
 }
 
 func TestGrpcError(t *testing.T) {
