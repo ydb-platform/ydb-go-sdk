@@ -102,6 +102,10 @@ func beginTx(ctx context.Context, c *Conn, txOptions driver.TxOptions) (common.T
 		return nil, xerrors.WithStackTrace(err)
 	}
 
+	if callback := onTxBeginFromContext(ctx); callback != nil {
+		callback(nativeTx)
+	}
+
 	return &transaction{
 		conn: c,
 		tx:   nativeTx,
