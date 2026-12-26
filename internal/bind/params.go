@@ -348,7 +348,7 @@ func convertValue(v any, inCollection bool) (_ value.Value, err error) {
 
 	switch x := v.(type) {
 	case nil:
-		return value.VoidValue(), nil
+		return value.LiteralNullValue(), nil
 	case reflect.Value:
 		return convertValue(x.Interface(), inCollection)
 	case value.Value:
