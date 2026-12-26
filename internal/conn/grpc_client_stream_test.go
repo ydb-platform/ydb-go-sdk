@@ -52,6 +52,28 @@ func TestGrpcClientStream_OversizedMessage(t *testing.T) {
 	}
 }
 
+func TestGrpcClientStream_NonRetryableTransportErrorBeforeSend(t *testing.T) {
+	mockStream := mock.NewMockClientStream(gomock.NewController(t))
+	msg := &Ydb_Query.ExecuteQueryResponsePart{}
+	outOfRangeErr := grpcStatus.Error(grpcCodes.OutOfRange, "permanent failure")
+	mockStream.EXPECT().SendMsg(msg).Return(outOfRangeErr)
+	mockStream.EXPECT().RecvMsg(msg).Return(outOfRangeErr)
+	mockStream.EXPECT().Trailer().Return(metadata.MD{})
+	s := &grpcClientStream{
+		parentConn: &Conn{endpoint: endpoint.New("test"), trace: &trace.Driver{}},
+		stream:     mockStream,
+		requestCtx: t.Context(),
+		wrapping:   true,
+		sentMark:   &modificationMark{},
+	}
+	for _, err := range []error{s.SendMsg(msg), s.RecvMsg(msg)} {
+		require.ErrorIs(t, err, outOfRangeErr)
+		require.False(t, xerrors.IsRetryableError(err))
+		require.False(t, retry.Check(err).MustRetry(true))
+		require.False(t, retry.Check(err).MustRetry(false))
+	}
+}
+
 func TestGrpcClientStream_Header(t *testing.T) {
 	t.Run("ReturnsHeaderFromUnderlyingStream", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
