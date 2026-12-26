@@ -3,86 +3,102 @@ package balancer
 import (
 	"cmp"
 	"slices"
-
-	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
+	"time"
 )
 
-type activeSelectionRank int
-
-const (
-	newCandidateRank     activeSelectionRank = 0
-	previouslyActiveRank activeSelectionRank = newCandidateRank - 1
-	previouslyBannedRank activeSelectionRank = newCandidateRank + 1
-)
-
-func (b *Balancer) activeRanks(state *connectionsState) map[endpoint.Key]activeSelectionRank {
-	if b.policy.MaxConnections() <= 0 || len(state.All()) == 0 {
-		return nil
-	}
-	snapshot := state.snapshot.Load()
-	ranks := make(map[endpoint.Key]activeSelectionRank, len(snapshot.active))
-	for _, cc := range snapshot.active {
-		ranks[cc.priority.Key] = previouslyActiveRank
-	}
-
-	return ranks
-}
-
-func (b *Balancer) discoveryRanks(previous *connectionsState) map[endpoint.Key]activeSelectionRank {
-	ranks := b.activeRanks(previous)
-	if ranks == nil {
-		return nil
-	}
-	// Discovery clears bans. Previously banned nodes rank last among peers.
-	for key, cc := range previous.connByKey {
-		if cc.banned.Load() {
-			ranks[key] = previouslyBannedRank
+func (b *Balancer) orderEndpoints(s *connectionsState) {
+	for _, cc := range s.discovered {
+		if !cc.priority.Excluded && s.byKey(cc.priority.Key) == cc {
+			s.eligible = append(s.eligible, cc)
 		}
 	}
-
-	return ranks
-}
-
-func (b *Balancer) refreshActiveSet(current *connectionsState) {
-	active := current.snapshot.Load().active
 	if b.policy.MaxConnections() > 0 {
-		active = b.selectActive(current, b.activeRanks(current))
+		b.shuffle(len(s.eligible), func(i, j int) {
+			s.eligible[i], s.eligible[j] = s.eligible[j], s.eligible[i]
+		})
 	}
-	current.Refresh(active)
+	slices.SortStableFunc(s.eligible, func(a, b *balancerConn) int {
+		return cmp.Compare(a.priority.Priority, b.priority.Priority)
+	})
 }
 
-func (b *Balancer) selectActive(
-	current *connectionsState,
-	ranks map[endpoint.Key]activeSelectionRank,
-) []*balancerConn {
+func (b *Balancer) selectActive(s *connectionsState, now time.Time) {
 	limit := b.policy.MaxConnections()
-	candidates := current.discovered
-	if limit > 0 || slices.ContainsFunc(candidates, current.excluded) {
-		// Discovery owns a pool reference for every entry in the original slice.
-		candidates = slices.DeleteFunc(slices.Clone(candidates), current.excluded)
+	if limit <= 0 || limit > len(s.eligible) {
+		limit = len(s.eligible)
 	}
-	if limit <= 0 {
-		return candidates
+	s.expires = time.Time{}
+	best := shutdownPenalty
+	for _, cc := range s.eligible {
+		p := cc.penalty.Load()
+		if !p.active(now) {
+			best = noPenalty
+
+			continue
+		}
+		best = min(best, p.kind)
+		if s.expires.IsZero() || p.until.Before(s.expires) {
+			s.expires = p.until
+		}
 	}
-	b.shuffle(len(candidates), func(i, j int) {
-		candidates[i], candidates[j] = candidates[j], candidates[i]
-	})
-	slices.SortStableFunc(candidates, func(a, b *balancerConn) int {
-		aBanned, bBanned := a.banned.Load(), b.banned.Load()
-		if aBanned != bBanned {
-			if aBanned {
-				return 1
+
+	s.candidates = nil
+	if best == noPenalty || limit == 0 {
+		s.active = s.healthyNodes(now, limit)
+		for i, cc := range s.active {
+			if cc.priority.Priority != s.active[0].priority.Priority {
+				break
 			}
-
-			return -1
-		}
-		// Keep the last active nodes as a fallback when all candidates are banned.
-		if !aBanned && a.priority.Priority != b.priority.Priority {
-			return cmp.Compare(a.priority.Priority, b.priority.Priority)
+			s.candidates = s.active[:i+1]
 		}
 
-		return cmp.Compare(ranks[a.priority.Key], ranks[b.priority.Key])
-	})
+		return
+	}
 
-	return candidates[:min(limit, len(candidates))]
+	s.active = make([]*balancerConn, 0, limit)
+	for _, cc := range s.eligible {
+		if cc.penaltyAt(now) == best {
+			s.active = append(s.active, cc)
+		}
+	}
+	if len(s.active) > limit {
+		// Several penalties can have the same expiry within one clock tick.
+		slices.SortFunc(s.active, func(a, b *balancerConn) int {
+			return cmp.Compare(a.penalty.Load().seq, b.penalty.Load().seq)
+		})
+		s.active = s.active[:limit]
+	}
+	s.candidates = s.active
+}
+
+// Keep healthy active nodes before filling vacancies at the same priority.
+func (s *connectionsState) healthyNodes(now time.Time, limit int) []*balancerConn {
+	var previous map[*balancerConn]bool
+	if limit < len(s.eligible) && len(s.active) != 0 {
+		previous = make(map[*balancerConn]bool, len(s.active))
+		for _, cc := range s.active {
+			previous[s.byKey(cc.priority.Key)] = true
+		}
+	}
+
+	active := make([]*balancerConn, 0, limit)
+	var spare []*balancerConn
+	for i, cc := range s.eligible {
+		if cc.penaltyAt(now) == noPenalty {
+			if previous == nil || previous[cc] {
+				active = append(active, cc)
+			} else if len(spare) < limit {
+				spare = append(spare, cc)
+			}
+		}
+		if i+1 == len(s.eligible) || s.eligible[i+1].priority.Priority != cc.priority.Priority {
+			active = append(active, spare[:min(len(spare), limit-len(active))]...)
+			spare = spare[:0]
+		}
+		if len(active) == limit {
+			break
+		}
+	}
+
+	return active
 }

@@ -2,6 +2,7 @@ package balancer
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -30,27 +31,50 @@ func TestSelectActiveEndpointsUnlimited(t *testing.T) {
 	for i, e := range endpoints {
 		require.Same(t, e, all[i].Endpoint())
 	}
-	active := current.snapshot.Load().active
+	active := current.active
 	require.Len(t, active, 2)
 	require.Same(t, all[0], active[0])
 	require.Same(t, all[2], active[1])
 	require.Same(t, all[0], current.Next())
 
-	require.True(t, b.markBanned(all[0]))
-	require.Same(t, all[2], current.Next())
-	require.Same(t, &active[0], &current.snapshot.Load().active[0])
-
-	b.clearBans(ctx)
-	require.Same(t, all[0], current.Next())
-	require.Same(t, &active[0], &current.snapshot.Load().active[0])
+	b.penalize(all[0], failurePenalty)
+	require.Same(t, all[2], b.connections().Next())
+	require.Same(t, all[0], current.Next(), "the previous snapshot is immutable")
+	b.refresh(b.connections(), all[0].penalty.Load().until)
+	require.Same(t, all[0], b.connections().Next())
 
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{fallback, excluded}, "local"))
 	next := b.connections()
 	require.Len(t, next.All(), 2)
-	active = next.snapshot.Load().active
+	active = next.active
 	require.Len(t, active, 1)
 	require.Same(t, fallback, active[0].Endpoint())
 	require.Same(t, active[0], next.Next())
+}
+
+func TestSelectActiveEndpointsKeepsActiveSetAfterPenaltiesExpire(t *testing.T) {
+	p := userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 2)
+	b, clock := newTestBalancerWithClock(t, config.New(config.WithBalancer(p)))
+	b.shuffle = noShuffle
+	endpoints := activeSetEndpoints(1, 2, 3, 4)
+	require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), endpoints, ""))
+
+	nodes := b.connections().All()
+	b.penalize(nodes[0], failurePenalty)
+	b.penalize(nodes[1], failurePenalty)
+	require.ElementsMatch(t, []uint32{3, 4}, activeNodeIDs(b))
+
+	clock.Advance(5 * time.Second)
+	_, err := b.nextConn(t.Context())
+	require.NoError(t, err)
+	require.ElementsMatch(t, []uint32{3, 4}, activeNodeIDs(b))
+
+	b.penalize(nodes[2], failurePenalty)
+	active := activeNodeIDs(b)
+	require.Len(t, active, 2)
+	require.Contains(t, active, uint32(4))
+	require.NotContains(t, active, uint32(3))
+	require.NotEqual(t, active[0], active[1])
 }
 
 func TestSelectActiveEndpointsUsesPriorityBeforeStickiness(t *testing.T) {
@@ -104,7 +128,7 @@ func TestSelectActiveEndpointsUsesBestDuplicatePriority(t *testing.T) {
 	require.Equal(t, endpoints[:2], selected)
 }
 
-func TestSelectActiveEndpointsReplacesBannedConnections(t *testing.T) {
+func TestSelectActiveEndpointsReplacesPenalizedConnections(t *testing.T) {
 	endpoints := activeSetEndpoints(1, 2, 3, 4)
 	priorities := activeSetPriorities(endpoints)
 	previous := []*balancerConn{
@@ -120,7 +144,7 @@ func TestSelectActiveEndpointsReplacesBannedConnections(t *testing.T) {
 	require.Equal(t, []endpoint.Endpoint{endpoints[1], endpoints[2]}, selected)
 }
 
-func TestSelectActiveEndpointsUsesPriorityBeforePreviousBans(t *testing.T) {
+func TestSelectActiveEndpointsPrefersHealthyFallback(t *testing.T) {
 	endpoints := activeSetEndpoints(1, 2, 3)
 	priorities := []policy.EndpointPriority{
 		{Key: endpoints[0].Key()},
@@ -138,7 +162,7 @@ func TestSelectActiveEndpointsUsesPriorityBeforePreviousBans(t *testing.T) {
 		endpoints, priorities, 3, noShuffle,
 	)
 
-	require.Equal(t, []endpoint.Endpoint{endpoints[1], endpoints[0], endpoints[2]}, selected)
+	require.Equal(t, []endpoint.Endpoint{endpoints[1], endpoints[2]}, selected)
 }
 
 func TestSelectActiveEndpointsExcludesIneligibleEndpoints(t *testing.T) {
@@ -194,8 +218,8 @@ func TestSelectActiveEndpointsDoesNotTreatPinnedOverflowAsSticky(t *testing.T) {
 		policy:  policy.WithMaxConnections(policy.Policy{}, 2),
 		shuffle: reverseShuffle,
 	}
-	previous := b.makeConnectionsState(nil, []*balancerConn{overflow, first, second})
-	require.Equal(t, []*balancerConn{second, first}, previous.snapshot.Load().active)
+	previous := b.makeConnectionsState(nil, []*balancerConn{overflow, first, second}, time.Now())
+	require.Equal(t, []*balancerConn{second, first}, previous.active)
 
 	selected, _ := selectActiveEndpoints(
 		t, previous,
@@ -216,14 +240,17 @@ func selectActiveEndpoints(
 	connections := make([]*balancerConn, 0, len(endpoints))
 	for i, e := range endpoints {
 		cc := testBalancerConn(t, e, false)
+		if old := previous.byKey(e.Key()); old != nil {
+			cc.penalty = old.penalty
+		}
 		cc.priority = priorities[i]
 		connections = append(connections, cc)
 	}
 	b := &Balancer{policy: policy.WithMaxConnections(policy.Policy{}, limit), shuffle: shuffle}
-	current := b.makeConnectionsState(previous, connections)
+	current := b.makeConnectionsState(previous, connections, time.Now())
 	var selected []endpoint.Endpoint
 	var selectedPriorities []policy.EndpointPriority
-	for _, cc := range current.snapshot.Load().active {
+	for _, cc := range current.active {
 		selected = append(selected, cc.Endpoint())
 		selectedPriorities = append(selectedPriorities, cc.priority)
 	}

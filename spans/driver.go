@@ -218,17 +218,6 @@ func driver(adapter Adapter) trace.Driver { //nolint:gocyclo,funlen
 				}
 			}
 		},
-		OnConnBan: func(info trace.DriverConnBanStartInfo) func(trace.DriverConnBanDoneInfo) {
-			if adapter.Details()&trace.DriverConnEvents == 0 {
-				return nil
-			}
-			s := adapter.SpanFromContext(safeContextPtr(info.Context))
-			s.Log(safeCall(info.Call),
-				kv.String("cause", safeError(info.Cause)),
-			)
-
-			return nil
-		},
 		OnConnStateChange: func(info trace.DriverConnStateChangeStartInfo) func(trace.DriverConnStateChangeDoneInfo) {
 			if adapter.Details()&trace.DriverConnEvents == 0 {
 				return nil

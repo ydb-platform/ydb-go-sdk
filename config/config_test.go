@@ -24,7 +24,7 @@ func TestWithTracePreservesUnsetHooks(t *testing.T) {
 	}))
 	require.NotNil(t, cfg.Trace().OnConnInvoke)
 	require.Nil(t, cfg.Trace().OnBalancerUpdate)
-	require.Nil(t, cfg.Trace().OnConnAllow)
+	require.Nil(t, cfg.Trace().OnConnClose)
 }
 
 func TestWithCertificateAfterWithTLSConfig(t *testing.T) {

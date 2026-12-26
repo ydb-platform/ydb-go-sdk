@@ -129,7 +129,7 @@ func execute(
 	executeCtx, executeCancel := xcontext.WithCancel(xcontext.ValueOnly(ctx))
 	// An implicit query creates its session on the chosen node, so a retry can use another node's capacity.
 	if sessionID == "" {
-		executeCtx = balancer.BanOnOperationError(executeCtx, Ydb.StatusIds_OVERLOADED, Ydb.StatusIds_UNAVAILABLE)
+		executeCtx = balancer.PenalizeOnImplicitQuery(executeCtx)
 	}
 
 	// AfterFunc propagates parent cancellation to executeCtx during ExecuteQuery,

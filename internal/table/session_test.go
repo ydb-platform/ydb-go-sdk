@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"reflect"
 	"testing"
 	"time"
@@ -19,21 +20,96 @@ import (
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Scheme"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Table"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/durationpb"
 
+	"github.com/ydb-platform/ydb-go-sdk/v3/balancers"
+	driverConfig "github.com/ydb-platform/ydb-go-sdk/v3/config"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/mock"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/operation"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/table/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/tx"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/types"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/value"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xcontext"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
 	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table/options"
 	"github.com/ydb-platform/ydb-go-sdk/v3/table/result"
 	"github.com/ydb-platform/ydb-go-sdk/v3/testutil"
 )
+
+func TestTableSessionStaysOnOverloadedNode(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	server := mock.Server(t, mock.WithClusterNodes(1, 2))
+	addr, err := url.Parse(server.ConnString())
+	require.NoError(t, err)
+	id := testutil.SessionID(testutil.WithNodeID(1))
+	result, err := anypb.New(&Ydb_Table.CreateSessionResult{SessionId: id})
+	require.NoError(t, err)
+
+	var owner *grpc.ClientConn
+	intercept := func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn,
+		invoke grpc.UnaryInvoker, opts ...grpc.CallOption,
+	) error {
+		switch res := reply.(type) {
+		case *Ydb_Table.CreateSessionResponse:
+			if owner == nil {
+				owner = cc
+				res.Operation = &Ydb_Operations.Operation{Ready: true, Status: Ydb.StatusIds_SUCCESS, Result: result}
+			} else if cc == owner {
+				res.Operation = &Ydb_Operations.Operation{Ready: true, Status: Ydb.StatusIds_OVERLOADED}
+			} else {
+				return invoke(ctx, method, req, reply, cc, opts...)
+			}
+		case *Ydb_Table.CopyTableResponse:
+			require.Same(t, owner, cc)
+			require.Equal(t, id, req.(*Ydb_Table.CopyTableRequest).GetSessionId())
+
+			return status.Error(codes.ResourceExhausted, "overloaded")
+		case *Ydb_Table.AlterTableResponse:
+			require.Same(t, owner, cc)
+			require.Equal(t, id, req.(*Ydb_Table.AlterTableRequest).GetSessionId())
+			res.Operation = &Ydb_Operations.Operation{Ready: true, Status: Ydb.StatusIds_SUCCESS}
+		default:
+			return invoke(ctx, method, req, reply, cc, opts...)
+		}
+
+		return nil
+	}
+	cfg := driverConfig.New(
+		driverConfig.WithEndpoint(addr.Host), driverConfig.WithDatabase(addr.Path),
+		driverConfig.WithBalancer(balancers.RandomChoice()),
+		driverConfig.WithGrpcOptions(grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithUnaryInterceptor(intercept)),
+	)
+	pool := conn.NewPool(ctx, cfg)
+	defer func() { require.NoError(t, pool.RemoveRef(ctx)) }()
+	b, err := balancer.New(ctx, cfg, pool)
+	require.NoError(t, err)
+	defer b.Close(ctx)
+
+	pin := balancers.WithNodeID(ctx, 1)
+	s, err := newTableSession(pin, b, config.New())
+	require.NoError(t, err)
+	defer s.Close(ctx)
+	_, err = newTableSession(pin, b, config.New())
+	require.True(t, xerrors.IsOperationError(err, Ydb.StatusIds_OVERLOADED))
+	spare, err := newTableSession(pin, b, config.New())
+	require.NoError(t, err)
+	defer spare.Close(ctx)
+
+	require.True(t, xerrors.IsTransportError(s.CopyTable(ctx, "backup", "items"), codes.ResourceExhausted))
+	require.NoError(t, s.AlterTable(ctx, "items", options.WithDropColumn("old")))
+}
 
 func TestSessionCancelsStreamOnFirstResponseError(t *testing.T) {
 	for _, tt := range []struct {

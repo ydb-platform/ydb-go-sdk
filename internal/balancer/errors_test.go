@@ -2,7 +2,6 @@ package balancer
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"testing"
 
@@ -15,155 +14,152 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 )
 
-func TestIsBadConn(t *testing.T) {
+func TestPenaltyForError(t *testing.T) {
 	ctx := xtest.Context(t)
 
 	for i, tt := range []struct {
-		err           error
-		goodConnCodes []grpcCodes.Code
-		badConn       bool
+		err         error
+		ignoreCodes []grpcCodes.Code
+		penalty     penaltyKind
 	}{
 		{
 			err:     fmt.Errorf("test"),
-			badConn: false,
+			penalty: noPenalty,
 		},
 		{
 			err:     xerrors.Operation(),
-			badConn: false,
+			penalty: noPenalty,
 		},
 		{
 			err:     xerrors.Transport(grpcStatus.Error(grpcCodes.ResourceExhausted, "")),
-			badConn: false,
+			penalty: overloadPenalty,
 		},
 		{
 			err:     xerrors.Transport(grpcStatus.Error(grpcCodes.Unavailable, "")),
-			badConn: true,
+			penalty: failurePenalty,
 		},
 		{
 			err:     xerrors.Transport(grpcStatus.Error(grpcCodes.OK, "")),
-			badConn: false,
+			penalty: noPenalty,
 		},
 		{
 			err:     xerrors.Transport(grpcStatus.Error(grpcCodes.Canceled, "")),
-			badConn: false,
+			penalty: noPenalty,
 		},
 		{
 			err:     xerrors.Transport(grpcStatus.Error(grpcCodes.Unknown, "")),
-			badConn: true,
+			penalty: failurePenalty,
 		},
 		{
 			err:     xerrors.Transport(grpcStatus.Error(grpcCodes.InvalidArgument, "")),
-			badConn: true,
+			penalty: failurePenalty,
 		},
 		{
 			err:     xerrors.Transport(grpcStatus.Error(grpcCodes.DeadlineExceeded, "")),
-			badConn: true,
+			penalty: failurePenalty,
 		},
 		{
 			err:     xerrors.Transport(grpcStatus.Error(grpcCodes.NotFound, "")),
-			badConn: true,
+			penalty: failurePenalty,
 		},
 		{
 			err:     xerrors.Transport(grpcStatus.Error(grpcCodes.AlreadyExists, "")),
-			badConn: true,
+			penalty: failurePenalty,
 		},
 		{
 			err:     xerrors.Transport(grpcStatus.Error(grpcCodes.PermissionDenied, "")),
-			badConn: true,
+			penalty: failurePenalty,
 		},
 		{
 			err:     xerrors.Transport(grpcStatus.Error(grpcCodes.FailedPrecondition, "")),
-			badConn: true,
+			penalty: failurePenalty,
 		},
 		{
 			err:     xerrors.Transport(grpcStatus.Error(grpcCodes.Aborted, "")),
-			badConn: true,
+			penalty: failurePenalty,
 		},
 		{
 			err:     xerrors.Transport(grpcStatus.Error(grpcCodes.OutOfRange, "")),
-			badConn: false,
+			penalty: noPenalty,
 		},
 		{
 			err:     xerrors.Transport(grpcStatus.Error(grpcCodes.Unimplemented, "")),
-			badConn: true,
+			penalty: failurePenalty,
 		},
 		{
 			err:     xerrors.Transport(grpcStatus.Error(grpcCodes.Internal, "")),
-			badConn: true,
+			penalty: failurePenalty,
 		},
 		{
 			err:     xerrors.Transport(grpcStatus.Error(grpcCodes.DataLoss, "")),
-			badConn: true,
+			penalty: failurePenalty,
 		},
 		{
 			err:     xerrors.Transport(grpcStatus.Error(grpcCodes.Unauthenticated, "")),
-			badConn: true,
+			penalty: failurePenalty,
 		},
 		{
 			err: xerrors.Transport(grpcStatus.Error(grpcCodes.Unauthenticated, "")),
-			goodConnCodes: []grpcCodes.Code{
+			ignoreCodes: []grpcCodes.Code{
 				grpcCodes.Unauthenticated,
 			},
-			badConn: false,
+			penalty: noPenalty,
 		},
 	} {
 		t.Run(fmt.Sprintf("%d. %v", i, tt.err), func(t *testing.T) {
-			require.Equal(t, tt.badConn, IsBadConn(ctx, tt.err, tt.goodConnCodes...))
-			require.Equal(t, tt.badConn, IsBadConn(ctx, xerrors.WithStackTrace(tt.err), tt.goodConnCodes...))
-			require.Equal(t, tt.badConn, IsBadConn(ctx, xerrors.Retryable(tt.err), tt.goodConnCodes...))
+			require.Equal(t, tt.penalty, penaltyForError(ctx, tt.err, tt.ignoreCodes...))
+			require.Equal(t, tt.penalty, penaltyForError(ctx, xerrors.WithStackTrace(tt.err), tt.ignoreCodes...))
+			require.Equal(t, tt.penalty, penaltyForError(ctx, xerrors.Retryable(tt.err), tt.ignoreCodes...))
 		})
 	}
 }
 
-func TestBanOnOperationError(t *testing.T) {
-	ctx := xtest.Context(t)
-	// Ban on operation error ABORTED only
-	ctx = BanOnOperationError(ctx, Ydb.StatusIds_ABORTED)
-	require.False(t, IsBadConn(ctx, nil))
-	require.False(t, IsBadConn(ctx, errors.New("test")))
-	require.False(t, IsBadConn(ctx, xerrors.WithStackTrace(
-		xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_OVERLOADED))),
-	))
-	require.True(t, IsBadConn(ctx, xerrors.WithStackTrace(
-		xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_ABORTED))),
-	))
-
-	// Add OVERLOADED to operation error codes
-	ctx = BanOnOperationError(ctx, Ydb.StatusIds_OVERLOADED)
-	require.False(t, IsBadConn(ctx, nil))
-	require.False(t, IsBadConn(ctx, errors.New("test")))
-	require.True(t, IsBadConn(ctx, xerrors.WithStackTrace(
-		xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_OVERLOADED))),
-	))
-	require.True(t, IsBadConn(ctx, xerrors.WithStackTrace(
-		xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_ABORTED))),
-	))
+func TestPenaltyForResourceExhausted(t *testing.T) {
+	for _, tt := range []struct {
+		message string
+		penalty penaltyKind
+	}{
+		{"node overloaded", overloadPenalty},
+		{"grpc: received message larger than max (200 vs. 100)", noPenalty},
+		{"grpc: trying to send message larger than max (200 vs. 100)", noPenalty},
+		{"grpc: received message after decompression larger than max (200 vs. 100)", noPenalty},
+		{"grpc: message too large (200 vs. 100)", noPenalty},
+		{"received initial metadata size exceeds soft limit (9800 vs. 8192)", noPenalty},
+		{"received initial metadata size exceeds hard limit (20000 vs. 16384)", noPenalty},
+		{"received metadata size exceeds soft limit (9800 vs. 8192)", noPenalty},
+		{"received metadata size exceeds hard limit (20000 vs. 16384)", noPenalty},
+	} {
+		t.Run(tt.message, func(t *testing.T) {
+			err := grpcStatus.Error(grpcCodes.ResourceExhausted, tt.message)
+			require.Equal(t, tt.penalty, penaltyForError(t.Context(), err))
+			require.Equal(t, tt.penalty, penaltyForError(t.Context(), xerrors.WithStackTrace(xerrors.Transport(err))))
+			require.Equal(t, noPenalty, penaltyForError(t.Context(), err, grpcCodes.ResourceExhausted))
+		})
+	}
 }
 
-func TestBanOnContextDeadlineExceeded(t *testing.T) {
-	ctx := xtest.Context(t)
-
-	require.False(t, IsBadConn(ctx, context.DeadlineExceeded))
-	require.False(t, IsBadConn(ctx, xerrors.WithStackTrace(context.DeadlineExceeded)))
-
-	ctx = BanOnContextDeadlineExceeded(ctx)
-	require.False(t, IsBadConn(ctx, context.Canceled))
-	require.True(t, IsBadConn(ctx, context.DeadlineExceeded))
-	require.True(t, IsBadConn(ctx, xerrors.WithStackTrace(context.DeadlineExceeded)))
-}
-
-func TestBanOnSessionCreate(t *testing.T) {
-	ctx := BanOnSessionCreate(xtest.Context(t))
-
-	require.True(t, IsBadConn(ctx, xerrors.WithStackTrace(
-		xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_OVERLOADED))),
-	))
-	require.True(t, IsBadConn(ctx, xerrors.WithStackTrace(
-		xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_UNAVAILABLE))),
-	))
-	require.False(t, IsBadConn(ctx, xerrors.WithStackTrace(
-		xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_NOT_FOUND))),
-	))
-	require.True(t, IsBadConn(ctx, context.DeadlineExceeded))
-	require.False(t, IsBadConn(ctx, context.Canceled))
+func TestSessionPenalties(t *testing.T) {
+	ctx := t.Context()
+	create := PenalizeOnSessionCreate(ctx)
+	implicit := PenalizeOnImplicitQuery(ctx)
+	for _, tt := range []struct {
+		code    Ydb.StatusIds_StatusCode
+		penalty penaltyKind
+	}{
+		{Ydb.StatusIds_OVERLOADED, overloadPenalty},
+		{Ydb.StatusIds_UNAVAILABLE, failurePenalty},
+	} {
+		err := xerrors.WithStackTrace(xerrors.Operation(xerrors.WithStatusCode(tt.code)))
+		require.Equal(t, noPenalty, penaltyForError(ctx, err))
+		require.Equal(t, tt.penalty, penaltyForError(create, err))
+		require.Equal(t, tt.penalty, penaltyForError(implicit, err))
+	}
+	for _, ctx := range []context.Context{ctx, create, implicit} {
+		require.Equal(t, noPenalty, penaltyForError(ctx, context.Canceled))
+		require.Equal(t, noPenalty, penaltyForError(ctx, xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_NOT_FOUND))))
+	}
+	deadline := xerrors.WithStackTrace(context.DeadlineExceeded)
+	require.Equal(t, noPenalty, penaltyForError(ctx, deadline))
+	require.Equal(t, noPenalty, penaltyForError(implicit, deadline))
+	require.Equal(t, failurePenalty, penaltyForError(create, deadline))
 }
