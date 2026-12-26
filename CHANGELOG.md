@@ -1,3 +1,9 @@
+## v3.161.1
+
+### Bug fixes
+
+* Fixed a transaction leak by rejecting standalone Query Service requests with `BeginTx` but no `CommitTx`, including read-only modes and `Session.QueryArrow`
+
 ## v3.161.0
 
 ### Features
