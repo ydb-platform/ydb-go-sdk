@@ -286,18 +286,11 @@ func (c TxControl) Commit() bool {
 }
 
 func (c TxControl) IsBeginTxWithoutCommit() bool {
-	if c.snapshot == nil {
-		return c.control.IsBeginTxWithoutCommit()
+	if c.snapshot != nil {
+		return c.snapshot.GetBeginTx() != nil && !c.snapshot.GetCommitTx()
 	}
-	switch c.snapshot.GetBeginTx().GetTxMode().(type) {
-	case *Ydb_Query.TransactionSettings_SerializableReadWrite,
-		*Ydb_Query.TransactionSettings_StrictSerializableReadWrite,
-		*Ydb_Query.TransactionSettings_SnapshotReadWrite,
-		*Ydb_Query.TransactionSettings_ReadCommittedReadWrite:
-		return !c.Commit()
-	default:
-		return false
-	}
+
+	return c.control != nil && !c.control.Commit() && tx.IsBeginTx(c.control.Selector())
 }
 
 func (c TxControl) ToYdbQueryTransactionControl() *Ydb_Query.TransactionControl {

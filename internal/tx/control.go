@@ -67,9 +67,15 @@ func (ctrl *Control) Equal(other *Control) bool {
 	return proto.Equal(left, other.ToYdbQueryTransactionControl())
 }
 
-// IsBeginTxWithoutCommit checks if the control has BeginTx selector but no CommitTx flag set
-// This only returns true for READ-WRITE transactions without commit.
-// Read-only transactions don't need CommitTx.
+func IsBeginTx(selector Selector) bool {
+	_, ok := selector.(beginTxOptions)
+
+	return ok
+}
+
+// IsBeginTxWithoutCommit reports whether a built-in read-write mode was passed
+// to BeginTx without CommitTx. Standalone Query Service calls require a commit
+// for every BeginTx, including read-only modes.
 func (ctrl *Control) IsBeginTxWithoutCommit() bool {
 	if ctrl == nil {
 		return false
@@ -79,13 +85,10 @@ func (ctrl *Control) IsBeginTxWithoutCommit() bool {
 		return false
 	}
 
-	// Check if this is a read-write transaction mode
-	// Read-only modes don't require CommitTx
 	for _, opt := range opts {
 		if opt == nil {
 			continue
 		}
-		// Check if it's a read-write mode
 		switch opt.(type) {
 		case serializableReadWriteTxSettingsOption, strictSerializableReadWriteTxSettingsOption,
 			snapshotReadWriteTxSettingsOption:
