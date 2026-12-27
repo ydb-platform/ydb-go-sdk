@@ -239,17 +239,21 @@ func TestClientExecAndQueryRejectConflictingTxControls(t *testing.T) {
 	require.Equal(t, 2, applications)
 }
 
-func TestQueryArrowForwardsBeginTxWithoutCommit(t *testing.T) {
+func TestQueryArrowRequiresCommitForBeginTx(t *testing.T) {
 	rpc := NewMockQueryServiceClient(gomock.NewController(t))
 	s := newTestSessionWithClient("s", rpc, false)
+	begin := query.WithTxControl(query.SerializableReadWriteTxControl())
+	_, err := s.QueryArrow(t.Context(), "SELECT 1", begin)
+	require.ErrorIs(t, err, query.ErrTxControlWithoutCommit)
+
 	stop := errors.New("query reached RPC")
 	rpc.EXPECT().ExecuteQuery(gomock.Any(), gomock.Cond(func(v any) bool {
 		control := v.(*Ydb_Query.ExecuteQueryRequest).GetTxControl()
 
-		return control.GetBeginTx().GetSerializableReadWrite() != nil && !control.GetCommitTx()
+		return control.GetBeginTx().GetSerializableReadWrite() != nil && control.GetCommitTx()
 	})).Return(nil, stop)
 
-	_, err := s.QueryArrow(t.Context(), "SELECT 1", query.WithTxControl(query.SerializableReadWriteTxControl()))
+	_, err = s.QueryArrow(t.Context(), "SELECT 1", begin, query.WithCommit())
 	require.ErrorIs(t, err, stop)
 }
 
@@ -531,7 +535,7 @@ func TestLazyTransactionUsesCheckedCommitFlag(t *testing.T) {
 	}
 }
 
-func TestRepeatedTxControlValidatesEffectiveMode(t *testing.T) {
+func TestBeginTxRequiresCommitRegardlessOfMode(t *testing.T) {
 	type wrapped struct{ query.TransactionOption }
 	begin := func(opts ...query.TransactionOption) query.ExecuteOption {
 		return query.WithTxControl(query.TxControl(query.BeginTx(opts...)))
@@ -539,22 +543,24 @@ func TestRepeatedTxControlValidatesEffectiveMode(t *testing.T) {
 
 	ro := query.WithSnapshotReadOnly()
 	a, b := begin(ro), begin(query.WithSerializableReadWrite(), ro)
-	require.ErrorIs(t, validateTxControl(options.ExecuteSettings(b)), query.ErrTxControlWithoutCommit)
-	for _, opts := range [][]query.ExecuteOption{{a, b}, {b, a}} {
-		settings := options.ExecuteSettings(opts...)
+	require.ErrorIs(t, validateTxControl(options.ExecuteSettings(begin())), query.ErrTxControlWithoutCommit)
+	for _, opts := range [][]query.ExecuteOption{{b}, {a, b}, {b, a}} {
+		require.ErrorIs(t, validateTxControl(options.ExecuteSettings(opts...)), query.ErrTxControlWithoutCommit)
+		settings := options.ExecuteSettings(append(opts, query.WithCommit())...)
 		require.NoError(t, validateTxControl(settings))
 		req, _, err := executeQueryRequest("s", "SELECT 1", settings, options.ResultSetsTypeOrdered)
 		require.NoError(t, err)
 		require.NotNil(t, req.GetTxControl().GetBeginTx().GetSnapshotReadOnly())
-		require.False(t, req.GetTxControl().GetCommitTx())
+		require.True(t, req.GetTxControl().GetCommitTx())
 	}
 
-	for _, rw := range []query.TransactionOption{
+	for _, mode := range []query.TransactionOption{
+		ro, query.WithStaleReadOnly(), query.WithOnlineReadOnly(),
 		query.WithSerializableReadWrite(), query.WithStrictSerializableReadWrite(), query.WithSnapshotReadWrite(),
 		testReadCommittedReadWrite{},
 	} {
-		a, b := begin(rw), begin(wrapped{rw})
-		for _, opts := range [][]query.ExecuteOption{{a, b}, {b, a}} {
+		a, b := begin(mode), begin(wrapped{mode})
+		for _, opts := range [][]query.ExecuteOption{{a}, {b}, {a, b}, {b, a}} {
 			require.ErrorIs(t, validateTxControl(options.ExecuteSettings(opts...)), query.ErrTxControlWithoutCommit)
 			settings := options.ExecuteSettings(append(opts, query.WithCommit())...)
 			require.NoError(t, validateTxControl(settings))

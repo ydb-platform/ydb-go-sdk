@@ -277,6 +277,13 @@ func TestControlEqual(t *testing.T) {
 	})
 }
 
+func TestIsBeginTx(t *testing.T) {
+	require.False(t, IsBeginTx(nil))
+	require.False(t, IsBeginTx(WithTxID("")))
+	require.True(t, IsBeginTx(BeginTx()))
+	require.True(t, IsBeginTx(BeginTx(WithSnapshotReadOnly())))
+}
+
 func TestIsBeginTxWithoutCommit(t *testing.T) {
 	t.Run("BeginTxWithoutCommit", func(t *testing.T) {
 		ctrl := NewControl(BeginTx(WithSerializableReadWrite()))
@@ -299,19 +306,16 @@ func TestIsBeginTxWithoutCommit(t *testing.T) {
 	})
 
 	t.Run("ReadOnlyTransactionWithoutCommit", func(t *testing.T) {
-		// Read-only transactions don't need CommitTx
 		ctrl := NewControl(BeginTx(WithSnapshotReadOnly()))
 		require.False(t, ctrl.IsBeginTxWithoutCommit())
 	})
 
 	t.Run("StaleReadOnlyWithoutCommit", func(t *testing.T) {
-		// Read-only transactions don't need CommitTx
 		ctrl := NewControl(BeginTx(WithStaleReadOnly()))
 		require.False(t, ctrl.IsBeginTxWithoutCommit())
 	})
 
 	t.Run("OnlineReadOnlyWithoutCommit", func(t *testing.T) {
-		// Read-only transactions don't need CommitTx
 		ctrl := NewControl(BeginTx(WithOnlineReadOnly()))
 		require.False(t, ctrl.IsBeginTxWithoutCommit())
 	})
