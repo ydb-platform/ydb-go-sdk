@@ -19,17 +19,25 @@ func TestPartitionSessionStorageReportsEndWhenStreamIsCanceled(t *testing.T) {
 			deltas <- info.Delta
 		},
 	}, trace.TopicReaderInfo{})
-	session := NewPartitionSession(stream, "/orders", 1, 1, "", 1, 1, 0)
-	require.NoError(t, storage.Add(session))
-	require.Equal(t, 1, xtest.Receive(t, deltas, "partition session started"))
+	first := NewPartitionSession(stream, "/orders", 1, 1, "", 1, 1, 0)
+	require.NoError(t, storage.Add(first))
+	require.Equal(t, 1, xtest.Receive(t, deltas, "first partition started"))
 
-	require.Error(t, storage.Add(session))
+	require.Error(t, storage.Add(first))
 	require.Empty(t, deltas, "a duplicate must not report another start")
 
-	cancel()
-	require.Equal(t, -1, xtest.Receive(t, deltas, "partition session ended"))
+	second := NewPartitionSession(stream, "/orders", 2, 1, "", 2, 2, 0)
+	require.NoError(t, storage.Add(second))
+	require.Equal(t, 1, xtest.Receive(t, deltas, "second partition of the same topic started"))
 
-	late := NewPartitionSession(stream, "/late", 2, 1, "", 2, 2, 0)
+	first.Close()
+	require.Equal(t, -1, xtest.Receive(t, deltas, "first partition stopped"))
+	require.NoError(t, second.Context().Err())
+
+	cancel()
+	require.Equal(t, -1, xtest.Receive(t, deltas, "stream cancellation ended the remaining session"))
+
+	late := NewPartitionSession(stream, "/late", 3, 1, "", 3, 3, 0)
 	require.NoError(t, storage.Add(late))
 	require.Empty(t, deltas, "an already canceled session must not report a start")
 }

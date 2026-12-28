@@ -414,7 +414,7 @@ func TestTopicCounterRegistryContract(t *testing.T) {
 			require.Equal(t, map[string]*topicTestGaugeVector{tc.partitionSessions: {
 				registrations: 1, unit: tc.sessionUnit, names: messageLabelNames,
 				gauges: []*topicTestGauge{
-					{labels: pullMessages, adds: []float64{1, 1, -2}},
+					{labels: pullMessages, adds: []float64{1, 1, -1, -1}},
 					{labels: listenerMessages, adds: []float64{1}},
 				},
 			}}, cfg.gauges)
@@ -463,7 +463,8 @@ func emitTopicContractEvents(tr trace.Topic) {
 	gtrace.TopicOnReaderSessionError(&tr, listener, false, disconnected)
 	gtrace.TopicOnReaderPartitionSessionsChanged(&tr, pull, "/orders", 1)
 	gtrace.TopicOnReaderPartitionSessionsChanged(&tr, pull, "/orders", 1)
-	gtrace.TopicOnReaderPartitionSessionsChanged(&tr, pull, "/orders", -2)
+	gtrace.TopicOnReaderPartitionSessionsChanged(&tr, pull, "/orders", -1)
+	gtrace.TopicOnReaderPartitionSessionsChanged(&tr, pull, "/orders", -1)
 	gtrace.TopicOnReaderPartitionSessionsChanged(&tr, listener, "/payments", 1)
 }
 
