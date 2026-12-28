@@ -3,6 +3,7 @@ package query
 import (
 	"context"
 
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/query/options"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/tx"
 )
 
@@ -23,6 +24,54 @@ type (
 	TransactionOption   = tx.SettingsOption
 )
 
+// Isolation selects a transaction mode for Query Service.
+// Pass it to Exec, Query, QueryRow, QueryResultSet or Session.QueryArrow to begin
+// and commit in one ExecuteQuery request, or to [Client.DoTx] for the entire transaction.
+// Use [Begin] for manual transaction management. Queries in an open
+// transaction inherit its isolation level and reject an Isolation option.
+//
+// [OnlineRO], [OnlineROWithInconsistentReads] and [StaleRO] do not support
+// a separate BeginTransaction RPC. Use them for standalone queries.
+// By default DoTx begins before the callback. [WithLazyTx] defers the start
+// until the first operation that needs the transaction. If a SQL query comes
+// first, the SDK starts the transaction as part of that query. A topic
+// operation can trigger a separate BeginTransaction request.
+//
+// Each level has its own type. To switch levels at runtime, declare the
+// variable as query.Isolation.
+//
+// Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
+// The experimental designation will be removed in June 2027.
+type Isolation = options.Isolation
+
+// Isolation levels for Query Service.
+//
+// Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
+// The experimental designation will be removed in June 2027.
+var (
+	SerializableRW                = options.SerializableRW
+	StrictSerializableRW          = options.StrictSerializableRW
+	SnapshotRO                    = options.SnapshotRO
+	SnapshotRW                    = options.SnapshotRW
+	OnlineRO                      = options.OnlineRO
+	OnlineROWithInconsistentReads = options.OnlineROWithInconsistentReads
+	StaleRO                       = options.StaleRO
+)
+
+// Begin starts a transaction on session with the given isolation level.
+// Begin treats nil, the zero value of [Isolation], as [SerializableRW].
+// The caller must commit or roll back the transaction.
+//
+// Experimental: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#experimental
+// The experimental designation will be removed in June 2027.
+func Begin(ctx context.Context, session Session, isolation Isolation) (Transaction, error) {
+	if isolation == nil {
+		isolation = SerializableRW
+	}
+
+	return session.Begin(ctx, options.IsolationSettings(isolation))
+}
+
 // BeginTx returns selector transaction control option
 func BeginTx(opts ...TransactionOption) tx.ControlOption {
 	return tx.BeginTx(opts...)
@@ -41,7 +90,8 @@ func CommitTx() tx.ControlOption {
 	return tx.CommitTx()
 }
 
-// TxControl makes transaction control from given options
+// TxControl makes transaction control from given options.
+// To select an [Isolation] for a standalone query, pass it directly to the query.
 func TxControl(opts ...tx.ControlOption) *TransactionControl {
 	return tx.NewControl(opts...)
 }
@@ -114,7 +164,8 @@ func SnapshotReadWriteTxControl(opts ...tx.ControlOption) *TransactionControl {
 	return tx.SnapshotReadWriteTxControl(opts...)
 }
 
-// TxSettings returns transaction settings
+// TxSettings returns transaction settings.
+// Pass an [Isolation] directly to [Client.DoTx] or use [Begin] for manual transactions.
 func TxSettings(opts ...tx.SettingsOption) TransactionSettings {
 	return opts
 }

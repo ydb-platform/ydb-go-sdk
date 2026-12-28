@@ -384,7 +384,7 @@ func TestBasicExampleQuery(t *testing.T) { //nolint:gocyclo
 			WHERE
 				series_id = $seriesID;`,
 			query.WithParameters(ydb.ParamsBuilder().Param("$seriesID").Uint64(1).Build()),
-			query.WithTxControl(query.SnapshotReadOnlyTxControl()),
+			query.SnapshotRO,
 		)
 		if ctx.Err() == nil {
 			require.NoError(t, err)

@@ -40,7 +40,7 @@ func TestQueryStrictSerializableCommitTimestamp(t *testing.T) {
 
 	var explicitTx query.Transaction
 	err := db.Query().Do(ctx, func(ctx context.Context, session query.Session) error {
-		tx, err := session.Begin(ctx, query.TxSettings(query.WithStrictSerializableReadWrite()))
+		tx, err := query.Begin(ctx, session, query.StrictSerializableRW)
 		if err != nil {
 			return err
 		}
@@ -66,7 +66,7 @@ func TestQueryStrictSerializableCommitTimestamp(t *testing.T) {
 	var executeTimestamp *query.VirtualTimestamp
 	err = db.Query().Exec(ctx,
 		fmt.Sprintf("UPSERT INTO `%s` (id, val) VALUES (2, \"execute\")", tablePath),
-		query.WithTxControl(query.StrictSerializableReadWriteTxControl(query.CommitTx())),
+		query.StrictSerializableRW,
 		query.WithCommitTimestamp(func(timestamp *query.VirtualTimestamp) {
 			executeTimestamp = timestamp
 		}),
@@ -83,7 +83,7 @@ func TestQueryStrictSerializableCommitTimestamp(t *testing.T) {
 	err = db.Query().Do(ctx, func(ctx context.Context, session query.Session) error {
 		result, err := session.Query(ctx,
 			fmt.Sprintf("UPSERT INTO `%s` (id, val) VALUES (3, \"stream\")", tablePath),
-			query.WithTxControl(query.StrictSerializableReadWriteTxControl(query.CommitTx())),
+			query.StrictSerializableRW,
 			query.WithResponsePartPrefetch(2),
 		)
 		if err != nil {
@@ -107,7 +107,7 @@ func TestQueryStrictSerializableCommitTimestamp(t *testing.T) {
 
 	materialized, err := db.Query().Query(ctx,
 		fmt.Sprintf("UPSERT INTO `%s` (id, val) VALUES (4, \"materialized\")", tablePath),
-		query.WithTxControl(query.StrictSerializableReadWriteTxControl(query.CommitTx())),
+		query.StrictSerializableRW,
 	)
 	require.NoError(t, err)
 	defer func() { _ = materialized.Close(ctx) }()
@@ -120,7 +120,7 @@ func TestQueryStrictSerializableCommitTimestamp(t *testing.T) {
 	var defaultModeTimestamp *query.VirtualTimestamp
 	err = db.Query().Exec(ctx,
 		fmt.Sprintf("UPSERT INTO `%s` (id, val) VALUES (5, \"serializable\")", tablePath),
-		query.WithTxControl(query.SerializableReadWriteTxControl(query.CommitTx())),
+		query.SerializableRW,
 		query.WithCommitTimestamp(func(timestamp *query.VirtualTimestamp) {
 			defaultModeTimestamp = timestamp
 		}),
@@ -153,7 +153,7 @@ func TestQueryStrictSerializableReadOnlyHasNoCommitTimestamp(t *testing.T) {
 
 	var executeTimestamp *query.VirtualTimestamp
 	err := db.Query().Exec(ctx, "SELECT 1",
-		query.WithTxControl(query.StrictSerializableReadWriteTxControl(query.CommitTx())),
+		query.StrictSerializableRW,
 		query.WithCommitTimestamp(func(timestamp *query.VirtualTimestamp) {
 			executeTimestamp = timestamp
 		}),
@@ -163,7 +163,7 @@ func TestQueryStrictSerializableReadOnlyHasNoCommitTimestamp(t *testing.T) {
 
 	var explicitTx query.Transaction
 	err = db.Query().Do(ctx, func(ctx context.Context, session query.Session) error {
-		tx, err := session.Begin(ctx, query.TxSettings(query.WithStrictSerializableReadWrite()))
+		tx, err := query.Begin(ctx, session, query.StrictSerializableRW)
 		if err != nil {
 			return err
 		}

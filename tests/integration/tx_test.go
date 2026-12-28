@@ -211,33 +211,33 @@ func TestInteractiveTx(t *testing.T) {
 	t.Run("query", func(t *testing.T) {
 		for _, tt := range []struct {
 			name      string
-			txControl query.TransactionSettings
+			isolation query.Isolation
 			valid     bool
 		}{
 			{
 				name:      "SerializableRW",
-				txControl: query.TxSettings(query.WithSerializableReadWrite()),
+				isolation: query.SerializableRW,
 				valid:     true,
 			},
 			{
 				name:      "SnapshotRO",
-				txControl: query.TxSettings(query.WithSnapshotReadOnly()),
+				isolation: query.SnapshotRO,
 				valid:     true,
 			},
 			{
 				name:      "OnlineRO",
-				txControl: query.TxSettings(query.WithOnlineReadOnly()),
+				isolation: query.OnlineRO,
 				valid:     false,
 			},
 			{
 				name:      "StaleRO",
-				txControl: query.TxSettings(query.WithStaleReadOnly()),
+				isolation: query.StaleRO,
 				valid:     false,
 			},
 		} {
 			t.Run(tt.name, func(t *testing.T) {
 				err := db.Query().Do(ctx, func(ctx context.Context, s query.Session) error {
-					tx, err := s.Begin(ctx, tt.txControl)
+					tx, err := query.Begin(ctx, s, tt.isolation)
 					if err != nil {
 						return err
 					}

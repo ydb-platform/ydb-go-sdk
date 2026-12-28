@@ -229,6 +229,33 @@ func TestOpWithRecover_WithPanic(t *testing.T) {
 	require.Equal(t, "test panic", mockCallback.received)
 }
 
+func TestRetryBackoffStep(t *testing.T) {
+	custom := errors.New("retry")
+	errs := []error{
+		xerrors.Transport(grpcStatus.Error(grpcCodes.Unavailable, "down")),
+		xerrors.Transport(grpcStatus.Error(grpcCodes.Internal, "broken")),
+		xerrors.Transport(grpcStatus.Error(grpcCodes.Unavailable, "down")),
+		xerrors.Operation(xerrors.WithStatusCode(Ydb.StatusIds_OVERLOADED)),
+		RetryableError(custom, WithBackoff(TypeSlowBackoff)),
+		RetryableError(custom, WithBackoff(TypeFastBackoff)),
+		RetryableError(custom, WithBackoff(TypeInstant)),
+		RetryableError(custom, WithBackoff(TypeFastBackoff)),
+	}
+	var fast, slow recordingBackoff
+	err := Retry(t.Context(), func(context.Context) error {
+		if len(errs) == 0 {
+			return nil
+		}
+		err := errs[0]
+		errs = errs[1:]
+
+		return err
+	}, WithIdempotent(true), WithFastBackoff(&fast), WithSlowBackoff(&slow))
+	require.NoError(t, err)
+	require.Equal(t, recordingBackoff{0, 1, 2, 0, 0}, fast)
+	require.Equal(t, recordingBackoff{0, 1}, slow)
+}
+
 func TestRetryWithResult(t *testing.T) {
 	ctx := xtest.Context(t)
 	t.Run("HappyWay", func(t *testing.T) {
@@ -279,4 +306,12 @@ func TestRetryWithResult(t *testing.T) {
 			require.Nil(t, v)
 		})
 	})
+}
+
+type recordingBackoff []int
+
+func (steps *recordingBackoff) Delay(i int) time.Duration {
+	*steps = append(*steps, i)
+
+	return 0
 }

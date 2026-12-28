@@ -167,8 +167,8 @@ func (opt lazyTxOption) ApplyDoTxOption(o *doTxOptions) {
 }
 
 // WithLazyTx enables or disables lazy transactions for DoTx call.
-// When enabled, the Begin call will be a no-op and the first execute will create
-// an interactive transaction.
+// When enabled, Begin captures the transaction settings locally and the first
+// query creates the interactive transaction on the server.
 //
 // Note: This option works only with query service (ydb.WithQueryService(true) connector option).
 //

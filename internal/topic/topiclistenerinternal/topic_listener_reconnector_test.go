@@ -267,7 +267,7 @@ func TestTopicListenerReconnectorSkipsLocalDeadlineStop(t *testing.T) {
 	require.Empty(t, events)
 }
 
-func TestTopicListenerReconnectorResetsBackoffAfterStatusCodeChange(t *testing.T) {
+func TestTopicListenerReconnectorContinuesFastBackoffAfterStatusCodeChange(t *testing.T) {
 	ctx := xtest.Context(t)
 	backoffCalls := make(chan int, 2)
 	cfg := NewStreamListenerConfig()
@@ -283,7 +283,7 @@ func TestTopicListenerReconnectorResetsBackoffAfterStatusCodeChange(t *testing.T
 	require.NoError(t, err)
 	require.NotNil(t, stream)
 	require.NoError(t, stream.Close(ctx, ErrUserCloseTopic))
-	require.Equal(t, []int{0, 0}, []int{
+	require.Equal(t, []int{0, 1}, []int{
 		xtest.Receive(t, backoffCalls, "the initial stream error backoff"),
 		xtest.Receive(t, backoffCalls, "the changed status code backoff"),
 	})

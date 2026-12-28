@@ -82,7 +82,7 @@ func TestImplicitExecuteQueryRoutesAroundOperationErrors(t *testing.T) {
 }
 
 func TestSQLExecuteQueryRoutesToSessionNode(t *testing.T) {
-	const entryID, ownerID = 1, 42
+	const entryID, spareID, ownerID = 1, 2, 42
 
 	for _, wire := range []bool{false, true} {
 		for _, discovered := range []bool{true, false} {
@@ -99,6 +99,11 @@ func TestSQLExecuteQueryRoutesToSessionNode(t *testing.T) {
 						_ context.Context, _ *Ydb_Discovery.ListEndpointsRequest, res *Ydb_Discovery.ListEndpointsResult,
 					) error {
 						res.Endpoints[0].NodeId = entryID
+						res.Endpoints = append(res.Endpoints, &Ydb_Discovery.EndpointInfo{
+							Address: res.GetEndpoints()[0].GetAddress(),
+							Port:    res.GetEndpoints()[0].GetPort(),
+							NodeId:  spareID,
+						})
 						if discovered {
 							res.Endpoints = append(res.Endpoints, &Ydb_Discovery.EndpointInfo{
 								Address: addr.Hostname(),
@@ -114,12 +119,12 @@ func TestSQLExecuteQueryRoutesToSessionNode(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 				defer cancel()
 				preferEntry := balancers.PreferWithFallback(balancers.RandomChoice(), func(e balancers.Endpoint) bool {
-					return e.NodeID() == entryID
+					return e.NodeID() == entryID || e.NodeID() == spareID
 				})
 				driver, err := ydb.Open(ctx, entry.ConnString(),
 					ydb.WithAnonymousCredentials(),
 					ydb.WithQueryProtoWireDecoding(wire),
-					ydb.WithBalancer(balancers.WithMaxConnections(preferEntry, 1)),
+					ydb.WithBalancer(balancers.WithMaxConnections(preferEntry, 2)),
 				)
 				require.NoError(t, err)
 				defer func() { require.NoError(t, driver.Close(ctx)) }()

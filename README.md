@@ -47,7 +47,7 @@ if err != nil {
 err := db.Query().Do( // Do retry operation on errors with best effort
 	ctx, // context manage exiting from Do
 	func(ctx context.Context, s query.Session) (err error) { // retry operation
-		streamResult, err := s.Query(ctx, `SELECT 42 as id, "myStr" as myStr;`)
+		streamResult, err := s.Query(ctx, `SELECT 42 as id, "myStr" as myStr;`, query.SnapshotRO)
 		if err != nil {
 			return err // for auto-retry with driver
 		}
@@ -113,6 +113,9 @@ log.Printf("id = %d, myStr = \"%s\"", id, myStr)
 More examples of usage placed in [examples](./examples) directory.
 
 ## Query methods and result formats
+
+The example uses `query.SnapshotRO` to read a consistent snapshot. Without an explicit
+[isolation level](QUERY.md#transaction-isolation), the server chooses the transaction mode for a standalone query.
 
 Use `QueryRow` when exactly one row is expected, `QueryResultSet` for exactly one
 result set, and `Query` for multiple result sets. For large results, iterate

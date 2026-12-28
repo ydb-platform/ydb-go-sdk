@@ -265,7 +265,7 @@ func TestQueryExecute(t *testing.T) {
 	})
 	t.Run("Tx", func(t *testing.T) {
 		err = db.Query().Do(ctx, func(ctx context.Context, s query.Session) (err error) {
-			tx, err := s.Begin(ctx, query.TxSettings(query.WithSerializableReadWrite()))
+			tx, err := query.Begin(ctx, s, query.SerializableRW)
 			if err != nil {
 				return err
 			}
@@ -398,7 +398,7 @@ func TestIssue1456TooManyUnknownTransactions(t *testing.T) {
 						}
 					}
 					return res.Close(ctx)
-				}, query.WithTxSettings(query.TxSettings(query.WithSerializableReadWrite())))
+				}, query.SerializableRW)
 				require.NoError(t, err)
 			}()
 		}

@@ -166,6 +166,28 @@ func TestWithCertificatesCached(t *testing.T) {
 	}
 }
 
+func TestWithSharedBalancerIgnoresLocalConnectionLimit(t *testing.T) {
+	ctx := t.Context()
+	parent, err := Open(ctx, "grpc://localhost:2135/missing",
+		WithAnonymousCredentials(), WithBalancer(balancers.SingleConn()),
+	)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, parent.Close(ctx)) }()
+
+	local := WithBalancer(balancers.WithMaxConnections(balancers.RandomChoice(), 1))
+	shared := WithSharedBalancer(parent)
+	for _, opts := range [][]Option{{local, shared}, {shared, local}} {
+		child, err := parent.With(ctx, opts...)
+		require.NoError(t, err)
+		require.Same(t, parent.metaBalancer.balancer, child.metaBalancer.balancer)
+		require.NoError(t, child.Close(ctx))
+	}
+
+	child, err := parent.With(ctx, local)
+	require.ErrorContains(t, err, "WithMaxConnections")
+	require.Nil(t, child)
+}
+
 func TestFailedWithReleasesItsPoolReference(t *testing.T) {
 	for _, depth := range []int{0, 1, 2} {
 		for _, failOption := range []bool{false, true} {

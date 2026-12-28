@@ -318,11 +318,11 @@ func RetryWithResult[T any](ctx context.Context, //nolint:revive,funlen
 		}
 	}()
 	var (
-		i        int
-		attempts int
-		lastErr  error
+		i           int
+		attempts    int
+		lastErr     error
+		backoffType backoff.Type
 
-		code   = int64(0)
 		onDone = gtrace.RetryOnRetry(options.trace, &ctx,
 			options.call, options.label, options.idempotent, xcontext.IsNestedCall(ctx),
 		)
@@ -336,7 +336,6 @@ func RetryWithResult[T any](ctx context.Context, //nolint:revive,funlen
 		onDone(attempts, finalErr)
 	}()
 	for {
-		i++
 		attempts++
 		select {
 		case <-ctx.Done():
@@ -359,13 +358,6 @@ func RetryWithResult[T any](ctx context.Context, //nolint:revive,funlen
 			}
 
 			m := Check(err)
-
-			if m.StatusCode() != code {
-				i = 0
-			}
-
-			code = m.StatusCode()
-
 			if !m.MustRetry(options.idempotent) {
 				return zeroValue, xerrors.WithStackTrace(xerrors.Join(
 					fmt.Errorf("non-retryable error occurred on attempt No.%d (idempotent=%v): %w",
@@ -374,10 +366,15 @@ func RetryWithResult[T any](ctx context.Context, //nolint:revive,funlen
 				))
 			}
 
-			delay := backoff.Delay(m.BackoffType(), i,
+			if m.BackoffType() != backoffType {
+				backoffType = m.BackoffType()
+				i = 0
+			}
+			delay := backoff.Delay(backoffType, i,
 				backoff.WithFastBackoff(options.fastBackoff),
 				backoff.WithSlowBackoff(options.slowBackoff),
 			)
+			i++
 			t := time.NewTimer(delay)
 
 			select {

@@ -134,7 +134,7 @@ func TestQueryTxExecute(t *testing.T) {
 				return err
 			}
 			return nil
-		}, query.WithIdempotent(), query.WithTxSettings(query.TxSettings(query.WithSerializableReadWrite())))
+		}, query.WithIdempotent(), query.SerializableRW)
 		require.NoError(t, err)
 		require.Equal(t, []string{"col1"}, columnNames)
 		require.Equal(t, []string{"Int32"}, columnTypes)
@@ -168,57 +168,30 @@ func TestQueryTxExecute(t *testing.T) {
 				return err
 			}
 			return nil
-		}, query.WithIdempotent(), query.WithTxSettings(query.TxSettings(query.WithSnapshotReadOnly())))
+		}, query.WithIdempotent(), query.SnapshotRO)
 		require.NoError(t, err)
 		require.Equal(t, []string{"col1"}, columnNames)
 		require.Equal(t, []string{"Int32"}, columnTypes)
 	})
-	t.Run("OnlineReadOnly", func(t *testing.T) {
-		err := scope.DriverWithLogs().Query().DoTx(scope.Ctx, func(ctx context.Context, tx query.TxActor) (err error) {
-			res, err := tx.Query(ctx, "SELECT 1 AS col1")
-			if err != nil {
-				return err
-			}
-			rs, err := res.NextResultSet(ctx)
-			if err != nil {
-				return err
-			}
-			row, err := rs.NextRow(ctx)
-			if err != nil {
-				return err
-			}
-			var col1 int
-			err = row.ScanNamed(query.Named("col1", &col1))
-			if err != nil {
-				return err
-			}
-			return nil
-		}, query.WithIdempotent(), query.WithTxSettings(query.TxSettings(query.WithOnlineReadOnly())))
-		require.True(t, ydb.IsOperationError(err, Ydb.StatusIds_BAD_REQUEST))
-	})
-	t.Run("StaleReadOnly", func(t *testing.T) {
-		err := scope.DriverWithLogs().Query().DoTx(scope.Ctx, func(ctx context.Context, tx query.TxActor) (err error) {
-			res, err := tx.Query(ctx, "SELECT 1 AS col1")
-			if err != nil {
-				return err
-			}
-			rs, err := res.NextResultSet(ctx)
-			if err != nil {
-				return err
-			}
-			row, err := rs.NextRow(ctx)
-			if err != nil {
-				return err
-			}
-			var col1 int
-			err = row.ScanNamed(query.Named("col1", &col1))
-			if err != nil {
-				return err
-			}
-			return nil
-		}, query.WithIdempotent(), query.WithTxSettings(query.TxSettings(query.WithStaleReadOnly())))
-		require.True(t, ydb.IsOperationError(err, Ydb.StatusIds_BAD_REQUEST))
-	})
+	for _, test := range []struct {
+		name string
+		mode query.Isolation
+	}{
+		{name: "OnlineReadOnly", mode: query.OnlineRO},
+		{name: "OnlineReadOnlyWithInconsistentReads", mode: query.OnlineROWithInconsistentReads},
+		{name: "StaleReadOnly", mode: query.StaleRO},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			called := false
+			err := scope.DriverWithLogs().Query().DoTx(scope.Ctx, func(context.Context, query.TxActor) error {
+				called = true
+
+				return nil
+			}, query.WithIdempotent(), query.WithLazyTx(false), test.mode)
+			require.True(t, ydb.IsOperationError(err, Ydb.StatusIds_BAD_REQUEST))
+			require.False(t, called)
+		})
+	}
 	t.Run("ErrOptionNotForTxExecute", func(t *testing.T) {
 		err := scope.DriverWithLogs().Query().DoTx(scope.Ctx, func(ctx context.Context, tx query.TxActor) (err error) {
 			err = tx.Exec(ctx, "SELECT 1 AS col1",
@@ -236,15 +209,46 @@ func TestQueryTxExecute(t *testing.T) {
 	})
 }
 
+func TestQueryTxControlInTransaction(t *testing.T) {
+	scope := newScope(t)
+	compat := scope.NonCachingDriver(
+		ydb.WithQueryConfigOption(query.AllowMatchingTxControlInTx()), //nolint:staticcheck // Test legacy compatibility.
+	)
+	defer func() { _ = compat.Close(scope.Ctx) }()
+
+	match := query.WithTxControl(query.SerializableReadWriteTxControl())
+	for _, lazy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("lazy=%v", lazy), func(t *testing.T) {
+			err := scope.Driver().Query().DoTx(scope.Ctx, func(ctx context.Context, tx query.TxActor) error {
+				require.ErrorIs(t, tx.Exec(ctx, "SELECT 1", match), query.ErrOptionNotForTxExecute)
+				require.Equal(t, lazy, tx.ID() == baseTx.LazyTxID)
+
+				return tx.Exec(ctx, "SELECT 1", query.WithCommit())
+			}, query.WithLazyTx(lazy))
+			require.NoError(t, err)
+
+			err = compat.Query().DoTx(scope.Ctx, func(ctx context.Context, tx query.TxActor) error {
+				if err := tx.Exec(ctx, "SELECT 1", match); err != nil {
+					return err
+				}
+
+				return tx.Exec(ctx, "SELECT 1", match, query.WithCommit())
+			}, query.WithLazyTx(lazy))
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestQueryLazyTxExecute(t *testing.T) {
 	scope := newScope(t)
+	driver := scope.DriverWithLogs(ydb.WithLazyTx(true))
 
 	var (
 		columnNames []string
 		columnTypes []string
 	)
 	t.Run("Default", func(t *testing.T) {
-		err := scope.DriverWithLogs(ydb.WithLazyTx(true)).Query().DoTx(
+		err := driver.Query().DoTx(
 			scope.Ctx, func(ctx context.Context, tx query.TxActor) (err error) {
 				if tx.ID() != baseTx.LazyTxID {
 					return errors.New("transaction is not lazy")
@@ -287,7 +291,7 @@ func TestQueryLazyTxExecute(t *testing.T) {
 		require.Equal(t, []string{"Int32"}, columnTypes)
 	})
 	t.Run("SerializableReadWrite", func(t *testing.T) {
-		err := scope.DriverWithLogs().Query().DoTx(scope.Ctx, func(ctx context.Context, tx query.TxActor) (err error) {
+		err := driver.Query().DoTx(scope.Ctx, func(ctx context.Context, tx query.TxActor) (err error) {
 			if tx.ID() != baseTx.LazyTxID {
 				return errors.New("transaction is not lazy")
 			}
@@ -317,13 +321,13 @@ func TestQueryLazyTxExecute(t *testing.T) {
 				return err
 			}
 			return nil
-		}, query.WithIdempotent(), query.WithTxSettings(query.TxSettings(query.WithSerializableReadWrite())))
+		}, query.WithIdempotent(), query.SerializableRW)
 		require.NoError(t, err)
 		require.Equal(t, []string{"col1"}, columnNames)
 		require.Equal(t, []string{"Int32"}, columnTypes)
 	})
 	t.Run("SnapshotReadOnly", func(t *testing.T) {
-		err := scope.DriverWithLogs().Query().DoTx(scope.Ctx, func(ctx context.Context, tx query.TxActor) (err error) {
+		err := driver.Query().DoTx(scope.Ctx, func(ctx context.Context, tx query.TxActor) (err error) {
 			if tx.ID() != baseTx.LazyTxID {
 				return errors.New("transaction is not lazy")
 			}
@@ -353,13 +357,13 @@ func TestQueryLazyTxExecute(t *testing.T) {
 				return err
 			}
 			return nil
-		}, query.WithIdempotent(), query.WithTxSettings(query.TxSettings(query.WithSnapshotReadOnly())))
+		}, query.WithIdempotent(), query.SnapshotRO)
 		require.NoError(t, err)
 		require.Equal(t, []string{"col1"}, columnNames)
 		require.Equal(t, []string{"Int32"}, columnTypes)
 	})
 	t.Run("OnlineReadOnly", func(t *testing.T) {
-		err := scope.DriverWithLogs().Query().DoTx(scope.Ctx, func(ctx context.Context, tx query.TxActor) (err error) {
+		err := driver.Query().DoTx(scope.Ctx, func(ctx context.Context, tx query.TxActor) (err error) {
 			if tx.ID() != baseTx.LazyTxID {
 				return errors.New("transaction is not lazy")
 			}
@@ -389,11 +393,11 @@ func TestQueryLazyTxExecute(t *testing.T) {
 				return err
 			}
 			return nil
-		}, query.WithIdempotent(), query.WithTxSettings(query.TxSettings(query.WithOnlineReadOnly())))
+		}, query.WithIdempotent(), query.OnlineRO)
 		require.NoError(t, err)
 	})
 	t.Run("StaleReadOnly", func(t *testing.T) {
-		err := scope.DriverWithLogs().Query().DoTx(scope.Ctx, func(ctx context.Context, tx query.TxActor) (err error) {
+		err := driver.Query().DoTx(scope.Ctx, func(ctx context.Context, tx query.TxActor) (err error) {
 			if tx.ID() != baseTx.LazyTxID {
 				return errors.New("transaction is not lazy")
 			}
@@ -423,11 +427,11 @@ func TestQueryLazyTxExecute(t *testing.T) {
 				return err
 			}
 			return nil
-		}, query.WithIdempotent(), query.WithTxSettings(query.TxSettings(query.WithStaleReadOnly())))
+		}, query.WithIdempotent(), query.StaleRO)
 		require.NoError(t, err)
 	})
 	t.Run("ErrOptionNotForTxExecute", func(t *testing.T) {
-		err := scope.DriverWithLogs().Query().DoTx(scope.Ctx, func(ctx context.Context, tx query.TxActor) (err error) {
+		err := driver.Query().DoTx(scope.Ctx, func(ctx context.Context, tx query.TxActor) (err error) {
 			if tx.ID() != baseTx.LazyTxID {
 				return errors.New("transaction is not lazy")
 			}

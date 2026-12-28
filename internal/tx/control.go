@@ -32,7 +32,9 @@ func (ctrl *Control) ToYdbQueryTransactionControl() *Ydb_Query.TransactionContro
 	txControl := &Ydb_Query.TransactionControl{
 		CommitTx: ctrl.commit,
 	}
-	ctrl.selector.applyQueryTxSelector(txControl)
+	if ctrl.selector != nil {
+		ctrl.selector.applyQueryTxSelector(txControl)
+	}
 
 	return txControl
 }
@@ -56,22 +58,24 @@ func (ctrl *Control) Selector() Selector {
 
 // Equal compares two Control objects by comparing their protobuf representations
 func (ctrl *Control) Equal(other *Control) bool {
-	if ctrl == nil && other == nil {
-		return true
-	}
 	if ctrl == nil || other == nil {
-		return false
+		return ctrl == other
 	}
 
-	return proto.Equal(
-		ctrl.ToYdbQueryTransactionControl(),
-		other.ToYdbQueryTransactionControl(),
-	)
+	left := proto.CloneOf(ctrl.ToYdbQueryTransactionControl())
+
+	return proto.Equal(left, other.ToYdbQueryTransactionControl())
 }
 
-// IsBeginTxWithoutCommit checks if the control has BeginTx selector but no CommitTx flag set
-// This only returns true for READ-WRITE transactions without commit.
-// Read-only transactions don't need CommitTx.
+func IsBeginTx(selector Selector) bool {
+	_, ok := selector.(beginTxOptions)
+
+	return ok
+}
+
+// IsBeginTxWithoutCommit reports whether a built-in read-write mode was passed
+// to BeginTx without CommitTx. Standalone Query Service calls require a commit
+// for every BeginTx, including read-only modes.
 func (ctrl *Control) IsBeginTxWithoutCommit() bool {
 	if ctrl == nil {
 		return false
@@ -81,13 +85,10 @@ func (ctrl *Control) IsBeginTxWithoutCommit() bool {
 		return false
 	}
 
-	// Check if this is a read-write transaction mode
-	// Read-only modes don't require CommitTx
 	for _, opt := range opts {
 		if opt == nil {
 			continue
 		}
-		// Check if it's a read-write mode
 		switch opt.(type) {
 		case serializableReadWriteTxSettingsOption, strictSerializableReadWriteTxSettingsOption,
 			snapshotReadWriteTxSettingsOption:
@@ -110,15 +111,7 @@ func (opts beginTxOptions) applyTxControlOption(txControl *Control) {
 }
 
 func (opts beginTxOptions) applyQueryTxSelector(txControl *Ydb_Query.TransactionControl) {
-	selector := &Ydb_Query.TransactionControl_BeginTx{
-		BeginTx: &Ydb_Query.TransactionSettings{},
-	}
-	for _, opt := range opts {
-		if opt != nil {
-			opt.ApplyQueryTxSettingsOption(selector.BeginTx)
-		}
-	}
-	txControl.TxSelector = selector
+	Settings(opts).applyQueryTxSelector(txControl)
 }
 
 func (opts beginTxOptions) applyTableTxSelector(txControl *Ydb_Table.TransactionControl) {
@@ -196,9 +189,10 @@ func NewControl(opts ...ControlOption) *Control {
 }
 
 func WithCommit(ctrl *Control) *Control {
-	ctrl.commit = true
+	control := *ctrl
+	control.commit = true
 
-	return ctrl
+	return &control
 }
 
 func NoTx() *Control {
