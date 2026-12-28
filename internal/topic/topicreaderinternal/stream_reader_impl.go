@@ -54,7 +54,7 @@ type topicStreamReaderImpl struct {
 	batcher   *batcher
 	committer *topicreadercommon.Committer
 
-	stream           topicreadercommon.RawTopicReaderStream
+	stream           *topicreadercommon.SyncedStream
 	readConnectionID string
 	readerID         int64
 
@@ -862,6 +862,11 @@ func (r *topicStreamReaderImpl) CloseWithError(ctx context.Context, reason error
 		return nil
 	}
 
+	if drain {
+		// A blocked Send also holds the lock needed by CloseSend.
+		stop := context.AfterFunc(ctx, r.cancel)
+		defer stop()
+	}
 	closeErr = r.committer.Close(ctx, reason)
 	if drain && closeErr == nil {
 		closeErr = r.committer.WaitForSentCommits(ctx)
@@ -869,15 +874,16 @@ func (r *topicStreamReaderImpl) CloseWithError(ctx context.Context, reason error
 			closeErr = r.ctx.Err()
 		}
 	}
-	r.cancel()
 
 	batcherErr := r.batcher.Close(reason)
 	if closeErr == nil {
 		closeErr = batcherErr
 	}
 
-	// close stream strong after committer close - for flush commits buffer
-	streamCloseErr := r.stream.CloseSend()
+	streamCloseErr := r.stream.CloseWithCancel(r.cancel)
+	if drain && ctx.Err() != nil {
+		closeErr = ctx.Err()
+	}
 	if closeErr == nil {
 		closeErr = streamCloseErr
 	}

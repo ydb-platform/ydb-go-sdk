@@ -79,15 +79,31 @@ func TestWaitForSentCommitsRespectsCancellation(t *testing.T) {
 	require.NoError(t, committer.WaitForSentCommits(waitCtx))
 }
 
-func TestWaitForSentCommitsKeepsSendErrorAfterSessionClose(t *testing.T) {
+func TestWaitForSentCommitsReturnsSendError(t *testing.T) {
 	ctx := xtest.Context(t)
 	session := newTestPartitionSession(ctx, 1)
 	sendErr := errors.New("commit send failed")
+	sending, release := make(chan struct{}), make(chan struct{})
 	committer := NewCommitterStopped(&trace.Topic{}, ctx, CommitModeAsync,
-		func(rawtopicreader.ClientMessage) error { return sendErr })
+		func(rawtopicreader.ClientMessage) error {
+			close(sending)
+			<-release
+
+			return sendErr
+		})
 	committer.TrackSentCommits = true
 	require.NoError(t, committer.Commit(ctx, CommitRange{PartitionSession: session, CommitOffsetEnd: 1}))
-	require.ErrorIs(t, committer.Flush(), sendErr)
+
+	// A graceful partition stop can flush independently of the commit loop.
+	waitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		defer cancel()
+		_ = committer.Flush()
+	}()
+	<-sending
+	close(release)
+	require.ErrorIs(t, committer.WaitForSentCommits(waitCtx), sendErr)
 
 	session.Close()
 	require.ErrorIs(t, committer.WaitForSentCommits(ctx), sendErr)

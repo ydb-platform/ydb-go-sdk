@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -52,7 +51,7 @@ type Committer struct {
 	backgroundWorker background.Worker
 	tracer           *trace.Topic
 
-	flushM   sync.Mutex
+	flushM   xsync.Mutex
 	m        xsync.Mutex
 	waiters  []commitWaiter
 	commits  CommitRanges
@@ -94,9 +93,15 @@ func (c *Committer) Close(ctx context.Context, err error) error {
 // WaitForSentCommits waits for the contiguous prefix sent by Close and earlier flushes.
 func (c *Committer) WaitForSentCommits(ctx context.Context) error {
 	var sent []CommitRange
-	c.m.WithLock(func() {
+	var sendErr error
+	// A partition stop may still be flushing after the commit loop has stopped.
+	c.flushM.WithLock(func() {
 		sent = slices.Clone(c.sent.Ranges)
+		sendErr = c.sendErr
 	})
+	if sendErr != nil {
+		return sendErr
+	}
 
 	for _, commit := range sent {
 		session := commit.PartitionSession
@@ -114,12 +119,7 @@ func (c *Committer) WaitForSentCommits(ctx context.Context) error {
 		}
 	}
 
-	var sendErr error
-	c.m.WithLock(func() {
-		sendErr = c.sendErr
-	})
-
-	return sendErr
+	return nil
 }
 
 func (c *Committer) Commit(ctx context.Context, commitRange CommitRange) error {
@@ -259,15 +259,6 @@ func (c *Committer) Flush() error {
 		c.commits = NewCommitRangesWithCapacity(commits.Len() * 2) //nolint:mnd
 		requests = c.requests
 		c.requests = nil
-		if c.TrackSentCommits && commits.Len() > 0 {
-			c.sent.AppendCommitRanges(commits.Ranges)
-			c.sent.Ranges = slices.DeleteFunc(c.sent.Ranges, func(commit CommitRange) bool {
-				session := commit.PartitionSession
-
-				return session.Context().Err() != nil || commit.CommitOffsetEnd <= session.CommittedOffset()
-			})
-			c.sent.Optimize()
-		}
 	})
 
 	if commits.Len() == 0 {
@@ -284,9 +275,17 @@ func (c *Committer) Flush() error {
 	)
 	err := c.send(commits.ToRawMessage())
 	if c.TrackSentCommits {
-		c.m.WithLock(func() {
+		if err != nil {
 			c.sendErr = err
-		})
+		} else {
+			c.sent.AppendCommitRanges(commits.Ranges)
+			c.sent.Ranges = slices.DeleteFunc(c.sent.Ranges, func(commit CommitRange) bool {
+				session := commit.PartitionSession
+
+				return session.Context().Err() != nil || commit.CommitOffsetEnd <= session.CommittedOffset()
+			})
+			c.sent.Optimize()
+		}
 	}
 	onDone(err)
 	for _, request := range requests {
