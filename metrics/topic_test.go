@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/rekby/fixenv"
 	"github.com/stretchr/testify/require"
@@ -721,10 +722,21 @@ type topicTestConfig struct {
 	scope   string
 	mask    *trace.Details
 	vectors map[string]*topicTestVector
+	timers  map[string]*topicTestTimerVec
 }
 
 func newTopicTestConfig(mask *trace.Details) topicTestConfig {
-	return topicTestConfig{scope: "custom_ydb", mask: mask, vectors: make(map[string]*topicTestVector)}
+	return topicTestConfig{
+		scope: "custom_ydb", mask: mask,
+		vectors: make(map[string]*topicTestVector), timers: make(map[string]*topicTestTimerVec),
+	}
+}
+
+func (c topicTestConfig) TimerVec(name string, names ...string) TimerVec {
+	v := &topicTestTimerVec{names: names}
+	c.timers[c.scope+"_"+name] = v
+
+	return v
 }
 
 func (c topicTestConfig) Details() trace.Details { return *c.mask }
@@ -823,6 +835,25 @@ type topicTestCounter struct {
 
 func (c *topicTestCounter) Add(n int64) { c.adds = append(c.adds, n) }
 func (c *topicTestCounter) Inc()        { c.incs++ }
+
+type topicTestTimerVec struct {
+	names  []string
+	timers []*topicTestTimer
+}
+
+func (v *topicTestTimerVec) With(labels map[string]string) Timer {
+	timer := &topicTestTimer{labels: labels}
+	v.timers = append(v.timers, timer)
+
+	return timer
+}
+
+type topicTestTimer struct {
+	labels  map[string]string
+	samples []time.Duration
+}
+
+func (t *topicTestTimer) Record(d time.Duration) { t.samples = append(t.samples, d) }
 
 type topicTestCounterVec func(map[string]string) Counter
 

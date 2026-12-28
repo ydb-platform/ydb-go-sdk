@@ -136,6 +136,14 @@ func topic(config Config, rootDescriptors RegistryWithDescriptors) *topicCounter
 	vectors.sessionErrors = reader.counter("session", "errors", "{error}", endpointLabel, databaseLabel, consumerLabel,
 		reader.nameLabel, "retry_decision", "status_code", reader.errorTypeLabel)
 
+	readerTimerLabels := []string{
+		endpointLabel, databaseLabel, topicPathLabel, consumerLabel, readerDurationNameLabel,
+		"codec", "outcome", readerDurationErrorTypeLabel,
+	}
+	readerMessage := reader.config.WithSystem("message").WithSystem("processing")
+	vectors.readerProcessing = readerMessage.TimerVec("duration", readerTimerLabels...)
+	vectors.readerCompression = reader.config.WithSystem("compression").TimerVec("duration", readerTimerLabels...)
+
 	writerLabels := []string{endpointLabel, databaseLabel, topicPathLabel, writer.nameLabel}
 	vectors.sending = writer.counter("sending", "messages", "{message}", writerLabels...)
 	vectors.sendingBytes = writer.counter("sending", "bytes", "By", writerLabels...)
@@ -148,9 +156,11 @@ type topicCounterVectors struct {
 	reader, writer                            topicMetricScope
 	received, delivered, bytes, sessionErrors CounterVec
 	sending, sendingBytes, written            CounterVec
+	readerProcessing, readerCompression       TimerVec
 }
 
 func (v *topicCounterVectors) bind(driver topicDriver) (t trace.Topic) {
+	v.bindReaderDurations(driver, &t)
 	cached := func(vec CounterVec, topicLabel bool) func(trace.TopicReaderInfo, string, int) {
 		var counters topicCounterCache
 

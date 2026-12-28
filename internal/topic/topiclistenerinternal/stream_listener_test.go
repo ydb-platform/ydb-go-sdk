@@ -1,8 +1,11 @@
 package topiclistenerinternal
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
+	"io"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -106,6 +109,20 @@ func TestStreamListener_RoutingToExistingWorker(t *testing.T) {
 	e := fixenv.New(t)
 	ctx := sf.Context(e)
 	listener := StreamListener(e)
+	cfg := NewStreamListenerConfig()
+	cfg.Consumer = "consumer"
+	cfg.ReaderName = "listener"
+	listener.cfg = &cfg
+	listener.tracer = cfg.Tracer
+	var samples []trace.TopicReaderMessageProcessedInfo
+	listener.tracer.OnReaderMessageProcessed = func(sample trace.TopicReaderMessageProcessedInfo) {
+		samples = append(samples, sample)
+	}
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	_, err := writer.Write([]byte("test"))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
 
 	// Set up mock expectations for StartPartition
 	EventHandlerMock(e).EXPECT().OnStartPartitionSessionRequest(
@@ -123,14 +140,14 @@ func TestStreamListener_RoutingToExistingWorker(t *testing.T) {
 		gomock.Any(),
 		gomock.Any(),
 	).DoAndReturn(func(ctx context.Context, event *PublicReadMessages) error {
+		_, err := io.ReadAll(event.Batch.Messages[0])
 		close(calledHandlerOnReadMessages)
 
-		// Just return nil to acknowledge receipt
-		return nil
+		return err
 	})
 
 	// Create a worker first
-	err := listener.routeMessage(ctx, &rawtopicreader.StartPartitionSessionRequest{
+	err = listener.routeMessage(ctx, &rawtopicreader.StartPartitionSessionRequest{
 		ServerMessageMetadata: rawtopiccommon.ServerMessageMetadata{
 			Status: rawydb.StatusSuccess,
 		},
@@ -149,7 +166,6 @@ func TestStreamListener_RoutingToExistingWorker(t *testing.T) {
 	require.Len(t, listener.workers, 1)
 
 	// Now send a ReadResponse - should route to the existing worker without error
-	// We test routing logic, not async processing (since background workers aren't started in test)
 	err = listener.routeMessage(ctx, &rawtopicreader.ReadResponse{
 		ServerMessageMetadata: rawtopiccommon.ServerMessageMetadata{
 			Status: rawydb.StatusSuccess,
@@ -160,7 +176,7 @@ func TestStreamListener_RoutingToExistingWorker(t *testing.T) {
 				PartitionSessionID: 100, // Same as the worker's partition
 				Batches: []rawtopicreader.Batch{
 					{
-						Codec:            rawtopiccommon.CodecRaw,
+						Codec:            rawtopiccommon.CodecGzip,
 						ProducerID:       "test-producer",
 						WriteSessionMeta: nil,
 						MessageData: []rawtopicreader.MessageData{
@@ -168,7 +184,7 @@ func TestStreamListener_RoutingToExistingWorker(t *testing.T) {
 								Offset:           10,
 								SeqNo:            1,
 								CreatedAt:        testTime(0),
-								Data:             []byte("test"),
+								Data:             compressed.Bytes(),
 								UncompressedSize: 4,
 							},
 						},
@@ -193,10 +209,12 @@ func TestStreamListener_RoutingToExistingWorker(t *testing.T) {
 	})
 	require.NotNil(t, worker)
 
-	// The worker should have received the batch message in its queue
-	// We can't easily check queue state, but the routing completed without error
-	// which means the batch was successfully created and sent to the worker
 	xtest.WaitChannelClosed(t, calledHandlerOnReadMessages)
+	require.Len(t, samples, 1)
+	require.Equal(t, cfg.TopicReaderInfo, samples[0].Reader)
+	require.Equal(t, "test-topic", samples[0].Topic)
+	require.Equal(t, int32(rawtopiccommon.CodecGzip), samples[0].Codec)
+	require.NoError(t, samples[0].Error)
 }
 
 func TestStreamListener_CloseWorkers(t *testing.T) {

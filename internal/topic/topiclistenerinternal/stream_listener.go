@@ -473,7 +473,9 @@ func (l *streamListener) handleStartPartition(
 
 // splitAndRouteReadResponse splits ReadResponse into batches and routes to workers
 func (l *streamListener) splitAndRouteReadResponse(m *rawtopicreader.ReadResponse) error {
-	batches, err := topicreadercommon.ReadRawBatchesToPublicBatches(m, l.sessions, l.cfg.Decoders)
+	batches, err := topicreadercommon.ReadRawBatchesToPublicBatches(
+		m, l.sessions, l.cfg.Decoders, l.tracer, l.cfg.TopicReaderInfo,
+	)
 	if err != nil {
 		return xerrors.WithStackTrace(xerrors.Wrap(fmt.Errorf(
 			"ydb: failed to convert raw batches to public batches: %w", err)))
