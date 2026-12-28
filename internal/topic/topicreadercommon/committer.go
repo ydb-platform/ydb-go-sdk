@@ -114,8 +114,13 @@ func (c *Committer) WaitForSentCommits(ctx context.Context) error {
 		c.m.WithLock(func() {
 			c.addWaiterNeedLock(waiter)
 		})
-		if err := c.waitCommitAck(ctx, waiter); err != nil && !errors.Is(err, ErrPublicCommitSessionToExpiredSession) {
-			return err
+		if err := c.waitCommitAck(ctx, waiter); err != nil {
+			// The acknowledgement and cancellation can both be ready when the waiter wakes up.
+			if session.CommittedOffset() >= commit.CommitOffsetEnd || session.Context().Err() != nil {
+				continue
+			}
+
+			return xerrors.WithStackTrace(context.Cause(ctx))
 		}
 	}
 

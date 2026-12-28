@@ -106,7 +106,7 @@ func NewReader(
 			return nil, err
 		}
 		// CloseSend does not unblock Recv if the server keeps its side open.
-		context.AfterFunc(reader.ctx, cancel)
+		context.AfterFunc(reader.recvCtx, cancel)
 
 		return reader, nil
 	}

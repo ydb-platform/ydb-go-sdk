@@ -119,6 +119,94 @@ func TestCloseWaitsForBufferedCommit(t *testing.T) {
 	})
 }
 
+func TestReaderCloseWithCommitStreamFailure(t *testing.T) {
+	recvErr := errors.New("read stream failed")
+	for _, tt := range []struct {
+		name              string
+		acknowledged      bool
+		waitForDisconnect bool
+		wantOffset        rawtopiccommon.Offset
+		wantErr           error
+	}{
+		{name: "acknowledged during send", acknowledged: true, waitForDisconnect: true, wantOffset: 1},
+		{name: "unacknowledged during send", waitForDisconnect: true, wantErr: recvErr},
+		{name: "acknowledged after send", acknowledged: true, wantOffset: 1},
+		{name: "unacknowledged after send", wantErr: recvErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sent := make(chan struct{})
+				readRequested := make(chan struct{})
+				responses := make(chan testStreamResult, 2)
+				connect := func(
+					ctx context.Context, _ int64, _ *trace.Topic,
+				) (topicreadercommon.RawTopicReaderStream, error) {
+					stream := NewMockRawTopicReaderStream(gomock.NewController(t))
+					stream.EXPECT().Send(gomock.AssignableToTypeOf(&rawtopicreader.InitRequest{}))
+					stream.EXPECT().Recv().Return(&rawtopicreader.InitResponse{}, nil)
+					stream.EXPECT().Send(gomock.AssignableToTypeOf(&rawtopicreader.ReadRequest{})).
+						DoAndReturn(func(rawtopicreader.ClientMessage) error {
+							close(readRequested)
+
+							return nil
+						})
+					stream.EXPECT().Recv().DoAndReturn(func() (rawtopicreader.ServerMessage, error) {
+						select {
+						case res := <-responses:
+							return res.msg, res.err
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						}
+					}).MinTimes(1)
+					stream.EXPECT().Send(gomock.AssignableToTypeOf(&rawtopicreader.CommitOffsetRequest{})).
+						DoAndReturn(func(rawtopicreader.ClientMessage) error {
+							close(sent)
+							if tt.waitForDisconnect {
+								<-ctx.Done()
+							}
+
+							return nil
+						})
+					stream.EXPECT().CloseSend()
+
+					return stream, nil
+				}
+				reader, err := NewReader(nil, connect, "consumer", []topicreadercommon.PublicReadSelector{{Path: "orders"}},
+					func(cfg *ReaderConfig) { cfg.CommitterBatchTimeLag = time.Hour },
+				)
+				require.NoError(t, err)
+				require.NoError(t, reader.WaitInit(t.Context()))
+				<-readRequested
+				stream := reader.reader.(*readerReconnector).streamVal.(*topicStreamReaderImpl)
+				session := newTestPartitionSessionReaderID(reader.ID(), 1)
+				session.SetContext(stream.ctx)
+				require.NoError(t, stream.sessionController.Add(session))
+				require.NoError(t, reader.Commit(t.Context(), &topicreadercommon.CommitRange{
+					PartitionSession: session, CommitOffsetEnd: 1,
+				}))
+
+				closed := make(chan error, 1)
+				go func() { closed <- reader.Close(t.Context()) }()
+				<-sent
+				if !tt.waitForDisconnect {
+					synctest.Wait()
+				}
+				if tt.acknowledged {
+					responses <- testStreamResult{msg: &rawtopicreader.CommitOffsetResponse{
+						PartitionsCommittedOffsets: []rawtopicreader.PartitionCommittedOffset{
+							{PartitionSessionID: session.StreamPartitionSessionID, CommittedOffset: 1},
+						},
+					}}
+				}
+				responses <- testStreamResult{err: recvErr}
+
+				require.ErrorIs(t, <-closed, tt.wantErr)
+				require.Equal(t, tt.wantOffset, session.CommittedOffset())
+			})
+		})
+	}
+}
+
 func newReaderWithBlockedStream(t *testing.T, blockSend bool, opts ...PublicReaderOption) *Reader {
 	t.Helper()
 	stream := NewMockRawTopicReaderStream(gomock.NewController(t))

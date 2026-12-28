@@ -79,6 +79,25 @@ func TestWaitForSentCommitsRespectsCancellation(t *testing.T) {
 	require.NoError(t, committer.WaitForSentCommits(waitCtx))
 }
 
+func TestWaitForSentCommitsReturnsCancellationCause(t *testing.T) {
+	ctx := xtest.Context(t)
+	session := newTestPartitionSession(ctx, 1)
+	committer := NewCommitterStopped(&trace.Topic{}, ctx, CommitModeAsync,
+		func(rawtopicreader.ClientMessage) error { return nil })
+	committer.TrackSentCommits = true
+	require.NoError(t, committer.Commit(ctx, CommitRange{PartitionSession: session, CommitOffsetEnd: 1}))
+	require.NoError(t, committer.Flush())
+
+	waitCtx, cancel := context.WithCancelCause(ctx)
+	recvErr := errors.New("read stream failed")
+	cancel(recvErr)
+
+	require.ErrorIs(t, committer.WaitForSentCommits(waitCtx), recvErr)
+
+	session.Close()
+	require.NoError(t, committer.WaitForSentCommits(waitCtx))
+}
+
 func TestWaitForSentCommitsReturnsSendError(t *testing.T) {
 	ctx := xtest.Context(t)
 	session := newTestPartitionSession(ctx, 1)

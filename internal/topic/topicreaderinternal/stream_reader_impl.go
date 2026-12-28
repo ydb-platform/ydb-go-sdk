@@ -43,6 +43,9 @@ type topicStreamReaderImpl struct {
 	ctx    context.Context //nolint:containedctx
 	cancel context.CancelFunc
 
+	recvCtx    context.Context //nolint:containedctx
+	cancelRecv context.CancelCauseFunc
+
 	topicClient         TopicClient
 	freeBytes           chan int
 	restBufferSizeBytes atomic.Int64
@@ -152,6 +155,8 @@ func newTopicStreamReaderStopped(
 ) *topicStreamReaderImpl {
 	labeledContext := pprof.WithLabels(cfg.BaseContext, pprof.Labels("base-context", "topic-stream-reader"))
 	stopPump, cancel := xcontext.WithCancel(labeledContext)
+	// Recv can stop while Close is still checking partition acknowledgements.
+	recvCtx, cancelRecv := context.WithCancelCause(stopPump)
 
 	readerConnectionID, err := rand.Int(rand.Reader, big.NewInt(math.MaxInt64))
 	if err != nil {
@@ -165,6 +170,8 @@ func newTopicStreamReaderStopped(
 		freeBytes:             make(chan int, 1),
 		stream:                topicreadercommon.NewSyncedStream(stream, cfg.Trace, cfg.TopicReaderInfo),
 		cancel:                cancel,
+		recvCtx:               recvCtx,
+		cancelRecv:            cancelRecv,
 		batcher:               newBatcher(),
 		readConnectionID:      "preinitID-" + readerConnectionID.String(),
 		readerID:              readerID,
@@ -675,12 +682,14 @@ func (r *topicStreamReaderImpl) getRestBufferBytes() int {
 
 //nolint:funlen
 func (r *topicStreamReaderImpl) readMessagesLoop(ctx context.Context) {
-	defer r.cancel()
+	var err error
+	defer func() { r.cancelRecv(err) }()
 	ctx, cancel := xcontext.WithCancel(ctx)
 	defer cancel()
 
 	for {
-		serverMessage, err := r.stream.Recv()
+		var serverMessage rawtopicreader.ServerMessage
+		serverMessage, err = r.stream.Recv()
 		if err != nil {
 			logCtx := r.cfg.BaseContext
 			gtrace.TopicOnReaderError(r.cfg.Trace, &logCtx, r.readConnectionID, err)
@@ -869,7 +878,11 @@ func (r *topicStreamReaderImpl) CloseWithError(ctx context.Context, reason error
 	}
 	closeErr = r.committer.Close(ctx, reason)
 	if drain && closeErr == nil {
-		closeErr = r.committer.WaitForSentCommits(ctx)
+		waitCtx, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+		stop := context.AfterFunc(r.recvCtx, func() { cancel(context.Cause(r.recvCtx)) })
+		defer stop()
+		closeErr = r.committer.WaitForSentCommits(waitCtx)
 		if closeErr == nil {
 			closeErr = r.ctx.Err()
 		}
