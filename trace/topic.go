@@ -117,7 +117,7 @@ type (
 		OnReaderDeliveredMessages func(TopicReaderMessagesInfo)
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnReaderReceivedBytes func(TopicReaderReceivedBytesInfo)
-		// OnReaderSessionError reports a listener session failure that leads to a retry or stop.
+		// OnReaderSessionError reports a listener retry or stop, or an exhausted pull reader retry budget.
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnReaderSessionError func(TopicReaderSessionErrorInfo)
 

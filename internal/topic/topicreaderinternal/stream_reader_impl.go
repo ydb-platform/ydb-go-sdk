@@ -58,10 +58,10 @@ type topicStreamReaderImpl struct {
 	readConnectionID string
 	readerID         int64
 
-	m       xsync.RWMutex
-	err     error
-	started bool
-	closed  bool
+	m        xsync.RWMutex
+	err      error
+	started  bool
+	closedAt time.Time
 
 	batchTxStorage *batchTxStorage
 }
@@ -835,6 +835,16 @@ func (r *topicStreamReaderImpl) onReadResponse(msg *rawtopicreader.ReadResponse)
 	return nil
 }
 
+func (r *topicStreamReaderImpl) healthyUntil(now time.Time) time.Time {
+	r.m.RLock()
+	defer r.m.RUnlock()
+	if !r.closedAt.IsZero() && r.closedAt.Before(now) {
+		return r.closedAt
+	}
+
+	return now
+}
+
 func (r *topicStreamReaderImpl) CloseWithError(ctx context.Context, reason error) (closeErr error) {
 	logCtx := r.cfg.BaseContext
 	onDone := gtrace.TopicOnReaderClose(r.cfg.Trace, &logCtx, r.readConnectionID, reason)
@@ -844,11 +854,11 @@ func (r *topicStreamReaderImpl) CloseWithError(ctx context.Context, reason error
 
 	isFirstClose := false
 	r.m.WithLock(func() {
-		if r.closed {
+		if !r.closedAt.IsZero() {
 			return
 		}
 		isFirstClose = true
-		r.closed = true
+		r.closedAt = time.Now()
 
 		r.err = reason
 		r.cancel()

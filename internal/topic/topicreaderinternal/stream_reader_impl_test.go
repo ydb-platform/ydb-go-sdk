@@ -1158,7 +1158,7 @@ func TestTopicStreamReadImpl_CommitWithBadSession(t *testing.T) {
 
 		sleep()
 
-		require.False(t, e.reader.closed)
+		require.True(t, e.reader.closedAt.IsZero())
 
 		return commitErr
 	}
@@ -1432,7 +1432,7 @@ func TestUpdateCommitInTransaction(t *testing.T) {
 		require.ErrorIs(t, err, testError)
 		txMock.onCompleted[0](err)
 
-		require.True(t, e.reader.closed)
+		require.False(t, e.reader.closedAt.IsZero())
 		require.ErrorIs(t, e.reader.err, testError)
 		require.Error(t, xerrors.RetryableError(e.reader.err))
 		require.False(t, txMock.RolledBack, "Rollback is an responsibility of tx itself")
