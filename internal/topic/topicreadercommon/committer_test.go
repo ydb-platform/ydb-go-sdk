@@ -61,6 +61,38 @@ func TestCommitterCommit(t *testing.T) {
 	})
 }
 
+func TestWaitForSentCommitsRespectsCancellation(t *testing.T) {
+	ctx := xtest.Context(t)
+	session := newTestPartitionSession(ctx, 1)
+	committer := NewCommitterStopped(&trace.Topic{}, ctx, CommitModeAsync,
+		func(rawtopicreader.ClientMessage) error { return nil })
+	committer.TrackSentCommits = true
+	require.NoError(t, committer.Commit(ctx, CommitRange{PartitionSession: session, CommitOffsetEnd: 1}))
+	require.NoError(t, committer.Flush())
+
+	waitCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	require.ErrorIs(t, committer.WaitForSentCommits(waitCtx), context.Canceled)
+	require.Empty(t, committer.waiters)
+
+	session.SetCommittedOffsetForward(1)
+	require.NoError(t, committer.WaitForSentCommits(waitCtx))
+}
+
+func TestWaitForSentCommitsKeepsSendErrorAfterSessionClose(t *testing.T) {
+	ctx := xtest.Context(t)
+	session := newTestPartitionSession(ctx, 1)
+	sendErr := errors.New("commit send failed")
+	committer := NewCommitterStopped(&trace.Topic{}, ctx, CommitModeAsync,
+		func(rawtopicreader.ClientMessage) error { return sendErr })
+	committer.TrackSentCommits = true
+	require.NoError(t, committer.Commit(ctx, CommitRange{PartitionSession: session, CommitOffsetEnd: 1}))
+	require.ErrorIs(t, committer.Flush(), sendErr)
+
+	session.Close()
+	require.ErrorIs(t, committer.WaitForSentCommits(ctx), sendErr)
+}
+
 func TestCommitterFlushWaitsForConcurrentFlush(t *testing.T) {
 	ctx := xtest.Context(t)
 	sendStarted := make(chan struct{})
