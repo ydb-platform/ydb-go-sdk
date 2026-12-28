@@ -43,6 +43,7 @@ func (b *Balancer) selectActive(s *connectionsState, now time.Time) {
 	}
 
 	s.candidates = nil
+	s.canRotate = false
 	if best == noPenalty || limit == 0 {
 		s.active = s.healthyNodes(now, limit)
 		for i, cc := range s.active {
@@ -55,18 +56,22 @@ func (b *Balancer) selectActive(s *connectionsState, now time.Time) {
 		return
 	}
 
-	s.active = make([]*balancerConn, 0, limit)
-	for _, cc := range s.eligible {
-		if cc.penaltyAt(now) == best {
-			s.active = append(s.active, cc)
+	s.active = make([]*balancerConn, 0, min(len(s.eligible), 2*limit))
+	for batch := range slices.Chunk(s.eligible, limit) {
+		for _, cc := range batch {
+			if cc.penaltyAt(now) == best {
+				s.active = append(s.active, cc)
+			}
 		}
-	}
-	if len(s.active) > limit {
+		if len(s.active) <= limit {
+			continue
+		}
 		// Several penalties can have the same expiry within one clock tick.
 		slices.SortFunc(s.active, func(a, b *balancerConn) int {
 			return cmp.Compare(a.penalty.Load().seq, b.penalty.Load().seq)
 		})
 		s.active = s.active[:limit]
+		s.canRotate = true
 	}
 	s.candidates = s.active
 }

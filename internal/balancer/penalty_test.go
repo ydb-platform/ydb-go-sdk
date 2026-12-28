@@ -39,9 +39,8 @@ func TestPenaltyTTL(t *testing.T) {
 	require.Equal(t, noPenalty, cc.penaltyAt(clock.Now()))
 
 	b.penalize(cc, shutdownPenalty)
-	clock.Advance(10 * time.Second)
+	clock.Advance(59 * time.Second)
 	b.penalize(cc, failurePenalty)
-	clock.Advance(49 * time.Second)
 	require.Equal(t, shutdownPenalty, cc.penaltyAt(clock.Now()))
 	clock.Advance(time.Second)
 	require.Equal(t, noPenalty, cc.penaltyAt(clock.Now()))
@@ -174,7 +173,7 @@ func TestReplacePenalizedNodeWithinSameTier(t *testing.T) {
 		p := userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 2)
 		b, clock := newTestBalancerWithClock(t, config.New(config.WithBalancer(p)))
 		b.shuffle = noShuffle
-		endpoints := activeSetEndpoints(1, 2, 3, 4)
+		endpoints := activeSetEndpoints(1, 2, 3, 4, 5)
 		require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), endpoints, ""))
 		nodes := b.connections().All()
 		b.penalize(nodes[2], shutdownPenalty)
@@ -182,6 +181,7 @@ func TestReplacePenalizedNodeWithinSameTier(t *testing.T) {
 		clock.Advance(time.Second)
 		b.penalize(nodes[1], kind)
 		b.penalize(nodes[3], kind)
+		b.penalize(nodes[4], kind)
 		require.ElementsMatch(t, []uint32{1, 2}, activeNodeIDs(b))
 		firstExpiry := b.connections().expires
 		b.penalize(nodes[0], kind)
@@ -194,7 +194,12 @@ func TestReplacePenalizedNodeWithinSameTier(t *testing.T) {
 		require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), endpoints, ""))
 		require.ElementsMatch(t, []uint32{2, 4}, activeNodeIDs(b))
 		b.penalize(nodes[3], shutdownPenalty)
+		require.ElementsMatch(t, []uint32{2, 5}, activeNodeIDs(b))
+		b.penalize(nodes[4], shutdownPenalty)
 		require.ElementsMatch(t, []uint32{1, 2}, activeNodeIDs(b))
+		before := b.connections()
+		b.penalize(nodes[0], kind)
+		require.Same(t, before, b.connections(), "only worse penalties outside the active set")
 	}
 }
 
@@ -207,13 +212,13 @@ func TestRetryPrefersOverloadToFailure(t *testing.T) {
 				_ context.Context, _ string, _, _ any, cc *grpc.ClientConn,
 				_ grpc.UnaryInvoker, _ ...grpc.CallOption,
 			) error {
+				attempts++
 				if path.Base(cc.Target()) == "node1:2135" {
-					require.Zero(t, attempts, "a retry returned to the unavailable node")
+					require.Equal(t, 1, attempts, "a retry returned to the unavailable node")
 
 					return status.Error(codes.Unavailable, "down")
 				}
-				attempts++
-				if attempts <= overloads {
+				if attempts <= overloads+1 {
 					return status.Error(codes.ResourceExhausted, "busy")
 				}
 
@@ -224,7 +229,7 @@ func TestRetryPrefersOverloadToFailure(t *testing.T) {
 			backoff := retry.Backoff(time.Nanosecond, 1, 0)
 			require.NoError(t, retry.Retry(ctx, rpc, retry.WithIdempotent(true),
 				retry.WithSlowBackoff(backoff), retry.WithFastBackoff(backoff)))
-			require.Equal(t, overloads+1, attempts)
+			require.Equal(t, overloads+2, attempts)
 		})
 	}
 }
@@ -338,6 +343,38 @@ func TestRPCRecoversAfterConcurrentFailuresWithConnectionLimit(t *testing.T) {
 				require.True(t, xerrors.IsTransportError(rpc(ctx), codes.Unavailable))
 			}
 			require.NoError(t, rpc(ctx))
+		})
+	}
+}
+
+func BenchmarkRepeatedPenalty(b *testing.B) {
+	const limit = 2
+	ids := make([]uint32, 1000)
+	for i := range ids {
+		ids[i] = uint32(i + 1)
+	}
+	for _, tt := range []struct {
+		name string
+		kind penaltyKind
+	}{
+		{"AllFailed", failurePenalty},
+		{"OnlyTwoOverloaded", overloadPenalty},
+	} {
+		b.Run(tt.name, func(b *testing.B) {
+			p := userBalancers.WithMaxConnections(userBalancers.RandomChoice(), limit)
+			bal, _ := newTestBalancerWithClock(b, config.New(config.WithBalancer(p)))
+			require.NoError(b, bal.applyDiscoveredEndpoints(b.Context(), activeSetEndpoints(ids...), ""))
+			for i, cc := range bal.connections().All() {
+				if i < limit {
+					bal.penalize(cc, tt.kind)
+				} else {
+					bal.penalize(cc, failurePenalty)
+				}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				bal.penalize(bal.connections().Next(), tt.kind)
+			}
 		})
 	}
 }

@@ -2037,7 +2037,7 @@ func (b *Balancer) nextConn(ctx context.Context) (*balancerConn, error) {
 	return c, err
 }
 
-func newTestBalancer(t *testing.T, cfg *config.Config, opts ...discoveryConfig.Option) *Balancer {
+func newTestBalancer(t testing.TB, cfg *config.Config, opts ...discoveryConfig.Option) *Balancer {
 	t.Helper()
 
 	b := newBalancer(cfg, conn.NewPool(t.Context(), cfg), opts...)
@@ -2050,7 +2050,7 @@ func newTestBalancer(t *testing.T, cfg *config.Config, opts ...discoveryConfig.O
 	return b
 }
 
-func newTestBalancerWithClock(t *testing.T, cfg *config.Config) (*Balancer, *clockwork.FakeClock) {
+func newTestBalancerWithClock(t testing.TB, cfg *config.Config) (*Balancer, *clockwork.FakeClock) {
 	t.Helper()
 
 	clock := clockwork.NewFakeClockAt(time.Unix(0, 0))

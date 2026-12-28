@@ -582,8 +582,7 @@ func (b *Balancer) penalize(cc *balancerConn, kind penaltyKind) {
 	now := b.discoveryConfig.Clock().Now()
 	b.penaltySeq++
 	previous := current.penalize(kind, now, b.penaltySeq)
-	limit := b.policy.MaxConnections()
-	rotate := kind == previous && len(s.active) == limit && limit < len(s.eligible)
+	rotate := kind == previous && s.canRotate
 	if (kind > previous || rotate) && slices.Contains(s.active, current) {
 		b.refresh(s, now)
 	}

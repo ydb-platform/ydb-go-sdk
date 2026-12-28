@@ -86,6 +86,7 @@ type connectionsState struct {
 	active       []*balancerConn
 	candidates   []*balancerConn
 	expires      time.Time
+	canRotate    bool
 }
 
 func (b *Balancer) makeConnectionsState(
