@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/rekby/fixenv"
 	"github.com/stretchr/testify/require"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/ydb-platform/ydb-go-sdk/v3"
 	"github.com/ydb-platform/ydb-go-sdk/v3/config"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopiccommon"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicmock"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicwritetest"
@@ -396,17 +398,17 @@ func checkWriterCounters(t *testing.T, cfg topicTestConfig, tr *trace.Topic, des
 	explicitDefault := trace.TopicWriterInfo{Topic: "/db/orders", WriterName: "default"}
 	payments := trace.TopicWriterInfo{Topic: "payments"}
 	for _, n := range []int{0, -1} {
-		gtrace.TopicOnWriterAcceptedMessages(tr, named, n, int64(n))
+		gtrace.TopicOnWriterAcceptedMessages(tr, named, n, int64(n), 0)
 		gtrace.TopicOnWriterWrittenMessages(tr, named, n)
 	}
-	gtrace.TopicOnWriterAcceptedMessages(tr, named, 5, 500)
+	gtrace.TopicOnWriterAcceptedMessages(tr, named, 5, 500, 0)
 	gtrace.TopicOnWriterWrittenMessages(tr, named, 4)
-	gtrace.TopicOnWriterAcceptedMessages(tr, unnamed, 1, 0)
-	gtrace.TopicOnWriterAcceptedMessages(tr, unnamed, 2, 20)
-	gtrace.TopicOnWriterAcceptedMessages(tr, explicitDefault, 3, 30)
+	gtrace.TopicOnWriterAcceptedMessages(tr, unnamed, 1, 0, 0)
+	gtrace.TopicOnWriterAcceptedMessages(tr, unnamed, 2, 20, 0)
+	gtrace.TopicOnWriterAcceptedMessages(tr, explicitDefault, 3, 30, 0)
 	gtrace.TopicOnWriterWrittenMessages(tr, unnamed, 1)
 	gtrace.TopicOnWriterWrittenMessages(tr, explicitDefault, 2)
-	gtrace.TopicOnWriterAcceptedMessages(tr, payments, 7, 70)
+	gtrace.TopicOnWriterAcceptedMessages(tr, payments, 7, 70, 0)
 	gtrace.TopicOnWriterWrittenMessages(tr, payments, 6)
 
 	writerLabelNames := []string{"endpoint", "database", "topic", nameLabel}
@@ -447,11 +449,12 @@ func TestWriterAcceptedBatchUsesOneDetailMask(t *testing.T) {
 			return &messages
 		}),
 		sendingBytes: topicTestCounterVec(func(map[string]string) Counter { return &bytes }),
+		bufferWait:   noopTimerVec{},
 	}
 	tr := vectors.bind(topicTestDriver("/db"))
 	writer := trace.TopicWriterInfo{Topic: "orders"}
-	gtrace.TopicOnWriterAcceptedMessages(&tr, writer, 1, 42)
-	gtrace.TopicOnWriterAcceptedMessages(&tr, writer, 2, 84)
+	gtrace.TopicOnWriterAcceptedMessages(&tr, writer, 1, 42, 0)
+	gtrace.TopicOnWriterAcceptedMessages(&tr, writer, 2, 84, 0)
 	require.Equal(t, []int64{1}, messages.adds)
 	require.Equal(t, []int64{42}, bytes.adds)
 }
@@ -503,7 +506,7 @@ func TestTopicCounterDetails(t *testing.T) {
 			}
 			before := cfg.calls()
 			writer := trace.TopicWriterInfo{Topic: "/orders"}
-			gtrace.TopicOnWriterAcceptedMessages(&tr, writer, 1, 1)
+			gtrace.TopicOnWriterAcceptedMessages(&tr, writer, 1, 1, 0)
 			gtrace.TopicOnWriterWrittenMessages(&tr, writer, 1)
 			after := cfg.calls()
 			for _, name := range []string{
@@ -512,6 +515,74 @@ func TestTopicCounterDetails(t *testing.T) {
 				require.Equal(t, tc.writerMessages, after[name] > before[name], name)
 			}
 		})
+	}
+}
+
+func TestTopicWriterDurations(t *testing.T) {
+	for _, descriptors := range []bool{false, true} {
+		details := trace.TopicWriterStreamEvents
+		cfg := newTopicTestConfig(&details)
+		var registry Config = cfg
+		if descriptors {
+			registry = topicTestDescriptors{cfg}
+		}
+		tr := topic(registry, nil).bind(topicTestDriver("/db"))
+		writer := trace.TopicWriterInfo{Topic: "orders", WriterName: "billing"}
+		failure := errors.New("failure")
+		gtrace.TopicOnWriterAcceptedMessages(&tr, writer, 1, 1, 0)
+		gtrace.TopicOnWriterAcceptedMessages(&tr, writer, 1, 1, time.Second)
+		gzip, lzop := rawtopiccommon.CodecGzip.ToInt32(), rawtopiccommon.CodecLzop.ToInt32()
+		gtrace.TopicOnWriterMessageProcessed(&tr, writer, gzip, 2*time.Second, nil)
+		gtrace.TopicOnWriterMessageProcessed(&tr, writer, gzip, 3*time.Second, nil)
+		gtrace.TopicOnWriterMessageProcessed(&tr, writer, rawtopiccommon.CodecUNSPECIFIED.ToInt32(), 4*time.Second, failure)
+		compress := func(codec int32, err error) {
+			gtrace.TopicOnWriterCompressMessages(&tr, nil, writer, "", "", codec, 0, 1,
+				trace.TopicWriterCompressMessagesReasonCompressData)(err, 0, 0)
+		}
+		compress(rawtopiccommon.CodecUNSPECIFIED.ToInt32(), nil)
+		compress(rawtopiccommon.CodecRaw.ToInt32(), nil)
+		compress(gzip, nil)
+		compress(gzip, nil)
+		compress(lzop, failure)
+		gtrace.TopicOnWriterCompressMessages(&tr, nil, trace.TopicWriterInfo{}, "", "", gzip, 0, 1,
+			trace.TopicWriterCompressMessagesReasonCompressData)(nil, 0, 0)
+		gtrace.TopicOnWriterMessageAcknowledged(&tr, writer, 5*time.Second)
+
+		labels := map[string]string{
+			"endpoint": "node:2135", "database": "/db", "topic": "/db/orders", "writer_name": "billing",
+		}
+		names := []string{"endpoint", "database", "topic", "writer_name"}
+		codecNames := append(names, "codec", "outcome", "error_type")
+		ok := topicLabels(labels, "codec", "gzip", "outcome", "ok", "error_type", "")
+		require.Equal(t, &topicTestTimerVec{names: names, timers: []*topicTestTimer{
+			{labels: labels, samples: []time.Duration{time.Second}},
+		}}, cfg.timers["custom_ydb_topic_writer_buffer_wait_duration"])
+		require.Equal(t, &topicTestTimerVec{names: codecNames, timers: []*topicTestTimer{
+			{labels: ok, samples: []time.Duration{2 * time.Second, 3 * time.Second}},
+			{
+				labels:  topicLabels(ok, "codec", "unknown", "outcome", "error", "error_type", "preparation_error"),
+				samples: []time.Duration{4 * time.Second},
+			},
+		}}, cfg.timers["custom_ydb_topic_writer_message_processing_duration"])
+		require.Equal(t, &topicTestTimerVec{names: names, timers: []*topicTestTimer{
+			{labels: labels, samples: []time.Duration{5 * time.Second}},
+		}}, cfg.timers["custom_ydb_topic_writer_message_ack_duration"])
+		compression := cfg.timers["custom_ydb_topic_writer_compression_duration"]
+		require.Equal(t, codecNames, compression.names)
+		require.Len(t, compression.timers, 2)
+		require.Equal(t, ok, compression.timers[0].labels)
+		require.Len(t, compression.timers[0].samples, 2)
+		require.Equal(t, topicLabels(ok, "codec", "lzop", "outcome", "error", "error_type", "encode_error"),
+			compression.timers[1].labels)
+		require.Len(t, compression.timers[1].samples, 1)
+
+		details = 0
+		before := cfg.calls()
+		gtrace.TopicOnWriterAcceptedMessages(&tr, writer, 1, 1, time.Second)
+		gtrace.TopicOnWriterMessageProcessed(&tr, writer, gzip, time.Second, nil)
+		compress(gzip, nil)
+		gtrace.TopicOnWriterMessageAcknowledged(&tr, writer, time.Second)
+		require.Equal(t, before, cfg.calls())
 	}
 }
 
@@ -537,8 +608,8 @@ func TestTopicDriversShareVectorsAndBindSeparateLabels(t *testing.T) {
 	}, v.counters)
 
 	writer := trace.TopicWriterInfo{Topic: "orders"}
-	gtrace.TopicOnWriterAcceptedMessages(&first, writer, 2, 20)
-	gtrace.TopicOnWriterAcceptedMessages(&second, writer, 3, 30)
+	gtrace.TopicOnWriterAcceptedMessages(&first, writer, 2, 20, 0)
+	gtrace.TopicOnWriterAcceptedMessages(&second, writer, 3, 30, 0)
 	gtrace.TopicOnWriterWrittenMessages(&first, writer, 1)
 	gtrace.TopicOnWriterWrittenMessages(&second, writer, 2)
 
@@ -600,7 +671,7 @@ func TestWriterCountersShareBindingsForEquivalentTopicPaths(t *testing.T) {
 			for _, topic := range tc.topics {
 				for _, name := range []string{"", "default"} {
 					writer := trace.TopicWriterInfo{Topic: topic, WriterName: name}
-					gtrace.TopicOnWriterAcceptedMessages(&tr, writer, 1, 3)
+					gtrace.TopicOnWriterAcceptedMessages(&tr, writer, 1, 3, 0)
 					gtrace.TopicOnWriterWrittenMessages(&tr, writer, 1)
 				}
 			}
@@ -721,10 +792,21 @@ type topicTestConfig struct {
 	scope   string
 	mask    *trace.Details
 	vectors map[string]*topicTestVector
+	timers  map[string]*topicTestTimerVec
 }
 
 func newTopicTestConfig(mask *trace.Details) topicTestConfig {
-	return topicTestConfig{scope: "custom_ydb", mask: mask, vectors: make(map[string]*topicTestVector)}
+	return topicTestConfig{
+		scope: "custom_ydb", mask: mask,
+		vectors: make(map[string]*topicTestVector), timers: make(map[string]*topicTestTimerVec),
+	}
+}
+
+func (c topicTestConfig) TimerVec(name string, names ...string) TimerVec {
+	v := &topicTestTimerVec{names: names}
+	c.timers[c.scope+"_"+name] = v
+
+	return v
 }
 
 func (c topicTestConfig) Details() trace.Details { return *c.mask }
@@ -740,6 +822,11 @@ func (c topicTestConfig) calls() map[string]int {
 	for name, v := range c.vectors {
 		for _, counter := range v.counters {
 			calls[name] += len(counter.adds) + counter.incs
+		}
+	}
+	for name, v := range c.timers {
+		for _, timer := range v.timers {
+			calls[name] += len(timer.samples)
 		}
 	}
 
@@ -823,6 +910,25 @@ type topicTestCounter struct {
 
 func (c *topicTestCounter) Add(n int64) { c.adds = append(c.adds, n) }
 func (c *topicTestCounter) Inc()        { c.incs++ }
+
+type topicTestTimerVec struct {
+	names  []string
+	timers []*topicTestTimer
+}
+
+func (v *topicTestTimerVec) With(labels map[string]string) Timer {
+	timer := &topicTestTimer{labels: labels}
+	v.timers = append(v.timers, timer)
+
+	return timer
+}
+
+type topicTestTimer struct {
+	labels  map[string]string
+	samples []time.Duration
+}
+
+func (t *topicTestTimer) Record(d time.Duration) { t.samples = append(t.samples, d) }
 
 type topicTestCounterVec func(map[string]string) Counter
 

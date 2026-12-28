@@ -62,6 +62,7 @@ func NewPartitioningWithPartitionID(id int64) PublicFuturePartitioning {
 type MessageWithDataContent struct {
 	PublicMessage
 
+	Timing              *MessageTiming
 	DataWasRead         bool
 	HasRawContent       bool
 	HasEncodedContent   bool

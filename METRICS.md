@@ -38,3 +38,20 @@ Each series carries the configured `endpoint`, normalized `database` and `topic`
 `trace.TopicWriterStreamEvents` enables all three counters. `metrics.WithTraces` checks the current detail mask for each event, including for active writers. The SDK looks for `metrics.RegistryWithDescriptors` on the scoped writer registry first, then on the registry passed to `metrics.WithTraces`. Legacy registries receive `writer_name`. The binding cache has the same limit as for readers. Counters must implement `Add(int64)` or `Add(float64)`.
 
 Writer trace hooks run synchronously. An acknowledgement can release a waiting `Write`, `Flush`, or `Close` before the corresponding `written.messages` update. Custom registry methods must return promptly without panicking or calling driver or writer lifecycle methods. To request shutdown from a hook, signal the goroutine that owns the writer and return.
+
+The same single writers also report four duration histograms through `Timer` vectors. Direct writers and multiwriters report none of them. Every registry builds their names through `WithSystem`, including registries with descriptors. They carry `endpoint`, `database`, `topic` and `writer_name`. Processing and compression samples add `codec`, `outcome` and `error_type`.
+
+| Histogram | Additional labels | What it measures |
+| --- | --- | --- |
+| `ydb.topic.writer.buffer.wait.duration` | | Time a write waited for queue capacity before the writer accepted it |
+| `ydb.topic.writer.message.processing.duration` | `codec`, `outcome`, `error_type` | Time to prepare one message for a compressing codec |
+| `ydb.topic.writer.compression.duration` | `codec`, `outcome`, `error_type` | Time of one compressor run |
+| `ydb.topic.writer.message.ack.duration` | | Time from the first send of one message until the writer handles its acknowledgement |
+
+`buffer.wait.duration` records one sample for each `Write` call that waited for capacity and was then accepted. A write that found room records nothing, and so do cancelled waits, writes rejected after the wait and writers configured to fail on a full queue.
+
+Processing starts when the message reserves queue capacity. With a fixed codec it finishes when the message is accepted. With automatic codec selection it finishes when the SDK builds the first request that contains the message. A write rejected after it reserved capacity records `outcome=error` with `error_type=preparation_error`. Compression covers one compressor run over the messages of a write or a request, including the trial runs of automatic codec selection; sending bytes that are already compressed records nothing. A failed run records `outcome=error` with `error_type=encode_error`. Successful samples have `outcome=ok` and an empty `error_type`. `codec` is `gzip`, `lzop`, `zstd`, or `unknown` for other codecs. Messages with the RAW codec record neither processing nor compression samples.
+
+Acknowledgement timing starts at the first send of the message and is not reset by resends after a reconnect. Messages acknowledged without having been sent by this writer record nothing.
+
+`trace.TopicWriterStreamEvents` enables the four histograms, and the binding cache limit applies to each of them.
