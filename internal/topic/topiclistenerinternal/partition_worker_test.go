@@ -199,11 +199,15 @@ func (r *mockCommitRequest) Wait(context.Context) error {
 }
 
 type orderedCommitSender struct {
-	pendingCommit bool
-	order         []string
+	pendingCommit    bool
+	order            []string
+	session          *topicreadercommon.PartitionSession
+	commitContextErr error
+	stopContextErr   error
 }
 
 func (s *orderedCommitSender) SendRaw(rawtopicreader.ClientMessage) {
+	s.stopContextErr = s.session.Context().Err()
 	s.order = append(s.order, "stop")
 }
 
@@ -215,6 +219,7 @@ func (s *orderedCommitSender) newCommitRequest(*topicreadercommon.PublicBatch) b
 
 func (s *orderedCommitSender) flushCommits() error {
 	if s.pendingCommit {
+		s.commitContextErr = s.session.Context().Err()
 		s.order = append(s.order, "commit")
 		s.pendingCommit = false
 	}
@@ -296,29 +301,30 @@ func createTestBatchWithBufferBytes(t *testing.T, size int) *topicreadercommon.P
 	require.NoError(t, sessions.Add(createTestPartitionSession()))
 
 	batches, err := topicreadercommon.ReadRawBatchesToPublicBatches(
-		&rawtopicreader.ReadResponse{
-			BytesSize: size,
-			PartitionData: []rawtopicreader.PartitionData{
-				{
-					PartitionSessionID: 456,
-					Batches: []rawtopicreader.Batch{
-						{
-							Codec: rawtopiccommon.CodecRaw,
-							MessageData: []rawtopicreader.MessageData{
-								{Offset: 101},
-							},
-						},
-					},
-				},
-			},
-		},
-		sessions,
-		topicreadercommon.NewMultiDecoder(),
+		createTestReadResponse(456, size), sessions, topicreadercommon.NewMultiDecoder(),
 	)
 	require.NoError(t, err)
 	require.Len(t, batches, 1)
 
 	return batches[0]
+}
+
+func createTestReadResponse(sessionID rawtopicreader.PartitionSessionID, size int) *rawtopicreader.ReadResponse {
+	return &rawtopicreader.ReadResponse{
+		ServerMessageMetadata: rawtopiccommon.ServerMessageMetadata{Status: rawydb.StatusSuccess},
+		BytesSize:             size,
+		PartitionData: []rawtopicreader.PartitionData{
+			{
+				PartitionSessionID: sessionID,
+				Batches: []rawtopicreader.Batch{
+					{
+						Codec:       rawtopiccommon.CodecRaw,
+						MessageData: []rawtopicreader.MessageData{{Offset: 101}},
+					},
+				},
+			},
+		},
+	}
 }
 
 // =============================================================================
@@ -577,7 +583,7 @@ func TestPartitionWorkerInterface_StopPartitionSessionFlow(t *testing.T) {
 func TestPartitionWorkerFlushesConfirmedBatchBeforeGracefulStop(t *testing.T) {
 	ctx := xtest.Context(t)
 	session := createTestPartitionSession()
-	sender := &orderedCommitSender{}
+	sender := &orderedCommitSender{session: session}
 	handler := NewMockEventHandler(gomock.NewController(t))
 	handler.EXPECT().OnReadMessages(gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ context.Context, event *PublicReadMessages) error {
@@ -612,6 +618,8 @@ func TestPartitionWorkerFlushesConfirmedBatchBeforeGracefulStop(t *testing.T) {
 		PartitionSession: worker.partitionSession, RawServerMessage: &stopRequest,
 	}))
 	require.Equal(t, []string{"commit", "stop"}, sender.order)
+	require.NoError(t, sender.commitContextErr, "flush the commits while the session is active")
+	require.ErrorIs(t, sender.stopContextErr, context.Canceled, "cancel the session before acknowledging the stop")
 }
 
 func TestPartitionWorkerInterface_BatchMessageFlow(t *testing.T) {

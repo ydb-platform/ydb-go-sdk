@@ -1,12 +1,16 @@
 package topicreadercommon
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"time"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicreader"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/gtrace"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xerrors"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/xsync"
+	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
 const (
@@ -18,6 +22,7 @@ type PartitionSessionStorage struct {
 	m sync.RWMutex
 
 	sessions map[rawtopicreader.PartitionSessionID]*sessionInfo
+	report   func(topic string, delta int)
 
 	removeIndex              int
 	lastCompactedTime        time.Time
@@ -31,16 +36,39 @@ func (c *PartitionSessionStorage) initNeedLock() {
 	}
 }
 
-func (c *PartitionSessionStorage) Add(session *PartitionSession) error {
-	c.m.Lock()
-	defer c.m.Unlock()
-
-	c.initNeedLock()
-
-	if _, ok := c.sessions[session.StreamPartitionSessionID]; ok {
-		return xerrors.WithStackTrace(fmt.Errorf("session id already existed: %v", session.StreamPartitionSessionID))
+// NewPartitionSessionStorage creates session storage with tracking when the tracer has a session hook.
+func NewPartitionSessionStorage(tracer *trace.Topic, reader trace.TopicReaderInfo) PartitionSessionStorage {
+	if tracer == nil || tracer.OnReaderPartitionSessionsChanged == nil {
+		return PartitionSessionStorage{}
 	}
-	c.sessions[session.StreamPartitionSessionID] = &sessionInfo{Session: session}
+
+	return PartitionSessionStorage{
+		report: func(topic string, delta int) {
+			gtrace.TopicOnReaderPartitionSessionsChanged(tracer, reader, topic, delta)
+		},
+	}
+}
+
+func (c *PartitionSessionStorage) Add(session *PartitionSession) error {
+	err := xsync.WithLock(&c.m, func() error {
+		c.initNeedLock()
+		if _, ok := c.sessions[session.StreamPartitionSessionID]; ok {
+			return xerrors.WithStackTrace(fmt.Errorf("session id already existed: %v", session.StreamPartitionSessionID))
+		}
+		c.sessions[session.StreamPartitionSessionID] = &sessionInfo{Session: session}
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	if report := c.report; report != nil && session.Context().Err() == nil {
+		topic := session.Topic
+		report(topic, 1)
+		// If cancellation raced with publication, AfterFunc still runs the end after the start.
+		context.AfterFunc(session.Context(), func() { report(topic, -1) })
+	}
 
 	return nil
 }

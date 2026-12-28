@@ -17,10 +17,11 @@ import (
 )
 
 const (
-	consumerLabel      = "consumer"
-	databaseLabel      = "database"
-	topicPathLabel     = "topic"
-	transportErrorType = "transport_error"
+	consumerLabel         = "consumer"
+	databaseLabel         = "database"
+	topicPathLabel        = "topic"
+	legacyReaderNameLabel = "reader_name"
+	transportErrorType    = "transport_error"
 )
 
 type topicDriver interface {
@@ -80,8 +81,13 @@ func (c *topicCounterCache) bind(key topicCounterKey, counter Counter) func(int6
 	return add
 }
 
-func withTopicMetrics(config Config, rootDescriptors RegistryWithDescriptors) ydb.Option {
-	vectors := topic(config, rootDescriptors)
+type topicDescriptors struct {
+	counters RegistryWithDescriptors
+	gauges   RegistryWithGaugeDescriptors
+}
+
+func withTopicMetrics(config Config, root topicDescriptors) ydb.Option {
+	vectors := topic(config, root)
 
 	return func(ctx context.Context, d *ydb.Driver) error {
 		return ydb.WithTraceTopic(vectors.bind(d))(ctx, d)
@@ -121,11 +127,38 @@ func (s *topicMetricScope) counter(scope, name, unit string, labels ...string) C
 	return s.config.WithSystem(scope).CounterVec(name, labels...)
 }
 
+type topicSessionGauge struct {
+	vector    GaugeVec
+	nameLabel string
+}
+
+func (s *topicMetricScope) partitionSessionGauge(root RegistryWithGaugeDescriptors) topicSessionGauge {
+	gauges := root
+	if scoped, ok := s.config.(RegistryWithGaugeDescriptors); ok {
+		gauges = scoped
+	}
+	if gauges == nil {
+		return topicSessionGauge{
+			vector: s.config.WithSystem("partition_session").GaugeVec("count",
+				endpointLabel, databaseLabel, topicPathLabel, consumerLabel, legacyReaderNameLabel),
+			nameLabel: legacyReaderNameLabel,
+		}
+	}
+
+	const nameLabel = "reader.name"
+
+	return topicSessionGauge{
+		vector: gauges.GaugeVecWithDescriptor("ydb.topic.reader.partition_session.count", "{session}",
+			endpointLabel, databaseLabel, topicPathLabel, consumerLabel, nameLabel),
+		nameLabel: nameLabel,
+	}
+}
+
 // topic captures the registry configuration and binds a separate trace to each driver.
-func topic(config Config, rootDescriptors RegistryWithDescriptors) *topicCounterVectors {
+func topic(config Config, root topicDescriptors) *topicCounterVectors {
 	topicConfig := config.WithSystem("topic")
-	reader := newTopicMetricScope(topicConfig, "reader", rootDescriptors)
-	writer := newTopicMetricScope(topicConfig, "writer", rootDescriptors)
+	reader := newTopicMetricScope(topicConfig, "reader", root.counters)
+	writer := newTopicMetricScope(topicConfig, "writer", root.counters)
 	vectors := topicCounterVectors{reader: reader, writer: writer}
 
 	names := []string{endpointLabel, databaseLabel, topicPathLabel, consumerLabel, reader.nameLabel}
@@ -135,6 +168,8 @@ func topic(config Config, rootDescriptors RegistryWithDescriptors) *topicCounter
 		endpointLabel, databaseLabel, consumerLabel, reader.nameLabel)
 	vectors.sessionErrors = reader.counter("session", "errors", "{error}", endpointLabel, databaseLabel, consumerLabel,
 		reader.nameLabel, "retry_decision", "status_code", reader.errorTypeLabel)
+
+	vectors.partitionSessions = reader.partitionSessionGauge(root.gauges)
 
 	writerLabels := []string{endpointLabel, databaseLabel, topicPathLabel, writer.nameLabel}
 	vectors.sending = writer.counter("sending", "messages", "{message}", writerLabels...)
@@ -148,6 +183,7 @@ type topicCounterVectors struct {
 	reader, writer                            topicMetricScope
 	received, delivered, bytes, sessionErrors CounterVec
 	sending, sendingBytes, written            CounterVec
+	partitionSessions                         topicSessionGauge
 }
 
 func (v *topicCounterVectors) bind(driver topicDriver) (t trace.Topic) {
@@ -164,7 +200,7 @@ func (v *topicCounterVectors) bind(driver topicDriver) (t trace.Topic) {
 			}
 			key := topicCounterKey{consumer: info.Consumer, name: normalizeTopicClientName(info.ReaderName), topic: topic}
 			counters.add(key, int64(count), func() Counter {
-				values := v.labels(driver, info)
+				values := topicReaderLabels(driver, info, v.reader.nameLabel)
 				if topicLabel {
 					values[topicPathLabel] = topic
 				}
@@ -192,7 +228,7 @@ func (v *topicCounterVectors) bind(driver topicDriver) (t trace.Topic) {
 			if !info.Reader.Listener || info.Error == nil || v.reader.config.Details()&trace.TopicListenerStreamEvents == 0 {
 				return
 			}
-			values := v.labels(driver, info.Reader)
+			values := topicReaderLabels(driver, info.Reader, v.reader.nameLabel)
 			values["retry_decision"] = "stop"
 			if info.Retry {
 				values["retry_decision"] = "retry"
@@ -201,15 +237,30 @@ func (v *topicCounterVectors) bind(driver topicDriver) (t trace.Topic) {
 			v.sessionErrors.With(values).Inc()
 		}
 	}
+	if v.partitionSessions.vector != nil {
+		t.OnReaderPartitionSessionsChanged = v.partitionSessionsChanged(driver)
+	}
 	v.bindWriter(driver, &t)
 
 	return t
 }
 
-func (v *topicCounterVectors) labels(driver topicDriver, info trace.TopicReaderInfo) map[string]string {
+// partitionSessionsChanged applies every delta regardless of the detail mask:
+// a mask switched while sessions are open would otherwise leave the gauge unbalanced.
+func (v *topicCounterVectors) partitionSessionsChanged(
+	driver topicDriver,
+) func(trace.TopicReaderPartitionSessionsInfo) {
+	return func(info trace.TopicReaderPartitionSessionsInfo) {
+		values := topicReaderLabels(driver, info.Reader, v.partitionSessions.nameLabel)
+		values[topicPathLabel] = info.Topic
+		v.partitionSessions.vector.With(values).Add(float64(info.Delta))
+	}
+}
+
+func topicReaderLabels(driver topicDriver, info trace.TopicReaderInfo, nameLabel string) map[string]string {
 	values := driverLabels(driver)
-	values[v.reader.nameLabel] = normalizeTopicClientName(info.ReaderName)
-	if info.Consumer != "" || v.reader.descriptors == nil {
+	values[nameLabel] = normalizeTopicClientName(info.ReaderName)
+	if info.Consumer != "" || nameLabel == legacyReaderNameLabel {
 		values[consumerLabel] = info.Consumer
 	}
 

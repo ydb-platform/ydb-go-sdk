@@ -508,6 +508,59 @@ func TestTopicReaderReconnectorFireReconnectOnRetryableError(t *testing.T) {
 	})
 }
 
+func TestTopicReaderReconnectorCloseDuringRetryDecision(t *testing.T) {
+	denied := errors.New("connection denied")
+	deciding := make(chan struct{})
+	reconnector := &readerReconnector{
+		connectTimeout: value.InfiniteDuration,
+		readerConnect:  func(context.Context) (batchedStreamReader, error) { return nil, denied },
+		streamErr:      errUnconnected,
+		tracer:         &trace.Topic{},
+	}
+	reconnector.retrySettings.CheckError = func(arg topic.PublicCheckErrorRetryArgs) topic.PublicCheckRetryResult {
+		if !errors.Is(arg.Error, denied) {
+			return topic.PublicRetryDecisionDefault
+		}
+		close(deciding)
+		<-reconnector.background.Done()
+
+		return topic.PublicRetryDecisionStop
+	}
+	reconnector.initChannelsAndClock()
+	reconnector.start()
+	xtest.WaitChannelClosed(t, deciding)
+
+	reader := &Reader{reader: reconnector}
+	require.NoError(t, reader.Close(xtest.ContextWithCommonTimeout(t.Context(), t)))
+	require.ErrorIs(t, reconnector.WaitInit(t.Context()), errReaderClosed)
+}
+
+func TestTopicReaderReconnectorStopWithBlockedReceive(t *testing.T) {
+	streamCtx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	stream := NewMockbatchedStreamReader(gomock.NewController(t))
+	stream.EXPECT().CloseWithError(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, _ error) error {
+		// Recv can stay blocked after CloseSend until the stream itself is canceled.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-streamCtx.Done():
+			return streamCtx.Err()
+		}
+	})
+	reconnector := &readerReconnector{
+		streamVal:           stream,
+		streamContextCancel: cancel,
+		tracer:              &trace.Topic{},
+	}
+	reconnector.initChannelsAndClock()
+	reconnector.background.Start("reconnector-loop", reconnector.reconnectionLoop)
+	reconnector.reconnectFromBadStream <- newReconnectRequest(stream, errors.New("stop retrying"))
+
+	xtest.WaitChannelClosed(t, streamCtx.Done())
+	require.ErrorIs(t, context.Cause(streamCtx), errReaderClosed)
+}
+
 func TestTopicReaderReconnectorReconnectWithError(t *testing.T) {
 	ctx := context.Background()
 	testErr := errors.New("test")

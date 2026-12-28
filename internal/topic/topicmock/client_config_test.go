@@ -19,6 +19,7 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/config"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicmock"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/topic/topicwritetest"
+	"github.com/ydb-platform/ydb-go-sdk/v3/pkg/xtest"
 	"github.com/ydb-platform/ydb-go-sdk/v3/retry/budget"
 	"github.com/ydb-platform/ydb-go-sdk/v3/topic/topicoptions"
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
@@ -104,6 +105,24 @@ func TestTopicReaderTraceUsesDriverPanicCallback(t *testing.T) {
 	require.Equal(t, panicValue, recovered)
 }
 
+func TestReaderCloseCancelsPendingInit(t *testing.T) {
+	pendingInit := make(chan context.Context, 1)
+	server := &topicServerWithReadSession{blockInit: pendingInit}
+	db, err := ydb.Open(t.Context(), topicmock.GrpcMockTopicConnString(fixenv.New(t), server))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close(context.Background()) })
+
+	reader, err := db.Topic().StartReader("test-consumer", topicoptions.ReadTopic("test-topic"))
+	require.NoError(t, err)
+	rpc := xtest.Receive(t, pendingInit, "server received InitRequest")
+
+	closed := make(chan error, 1)
+	go func() { closed <- reader.Close(t.Context()) }()
+	require.NoError(t, xtest.Receive(t, closed, "reader closed without InitResponse"))
+	xtest.WaitChannelClosed(t, rpc.Done())
+	require.ErrorIs(t, rpc.Err(), context.Canceled)
+}
+
 type topicServerWithTransientDescribeFailure struct {
 	Ydb_Topic_V1.UnimplementedTopicServiceServer
 
@@ -125,11 +144,23 @@ func (s *topicServerWithTransientDescribeFailure) DescribeTopic(
 
 type topicServerWithReadSession struct {
 	Ydb_Topic_V1.UnimplementedTopicServiceServer
+
+	blockInit chan<- context.Context
 }
 
-func (*topicServerWithReadSession) StreamRead(stream Ydb_Topic_V1.TopicService_StreamReadServer) error {
-	if _, err := stream.Recv(); err != nil {
+func (s *topicServerWithReadSession) StreamRead(stream Ydb_Topic_V1.TopicService_StreamReadServer) error {
+	req, err := stream.Recv()
+	if err != nil {
 		return err
+	}
+	if req.GetInitRequest() == nil {
+		return errors.New("expected InitRequest")
+	}
+	if s.blockInit != nil {
+		s.blockInit <- stream.Context()
+		<-stream.Context().Done()
+
+		return stream.Context().Err()
 	}
 	if err := stream.Send(&Ydb_Topic.StreamReadMessage_FromServer{
 		Status: Ydb.StatusIds_SUCCESS,

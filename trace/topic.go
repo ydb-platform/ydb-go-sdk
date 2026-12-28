@@ -120,6 +120,8 @@ type (
 		// OnReaderSessionError reports a listener session failure that leads to a retry or stop.
 		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 		OnReaderSessionError func(TopicReaderSessionErrorInfo)
+		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		OnReaderPartitionSessionsChanged func(TopicReaderPartitionSessionsInfo)
 
 		// TopicWriterStreamLifeCycleEvents
 
@@ -364,6 +366,17 @@ type (
 		Reader TopicReaderInfo
 		Retry  bool
 		Error  error
+	}
+
+	// TopicReaderPartitionSessionsInfo reports a change in the number of active partition sessions of a topic.
+	// Delta is +1 when a session starts and -1 after its context is canceled.
+	// An end is reported asynchronously, including when a stream closes.
+	//
+	// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+	TopicReaderPartitionSessionsInfo struct {
+		Reader TopicReaderInfo
+		Topic  string
+		Delta  int
 	}
 
 	// TopicWriterInfo identifies a single writer using the topic proxy, including transactional writers.

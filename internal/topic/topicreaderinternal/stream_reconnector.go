@@ -228,6 +228,13 @@ func (r *readerReconnector) Commit(
 	return err
 }
 
+// CloseWithError may be waiting for this loop. Wait only for cancellation
+// and let the same cancellation interrupt blocked stream I/O during shutdown.
+func (r *readerReconnector) stopFromLoop(reason error) {
+	go func() { _ = r.CloseWithError(r.background.Context(), reason) }()
+	<-r.background.Done()
+}
+
 func (r *readerReconnector) CloseWithError(ctx context.Context, reason error) error {
 	var closeErr error
 	r.closeOnce.Do(func() {
@@ -328,7 +335,7 @@ func (r *readerReconnector) reconnectionLoop(ctx context.Context) {
 					return
 				}
 			} else {
-				_ = r.CloseWithError(ctx, stopRetryReason)
+				r.stopFromLoop(stopRetryReason)
 				logCtx := r.logContext
 				gtrace.TopicOnReaderReconnect(r.tracer, &logCtx, request.reason)(stopRetryReason)
 
@@ -379,8 +386,8 @@ func (r *readerReconnector) reconnect(ctx context.Context, reason error, oldRead
 	newStream, newStreamClose, err := r.connectWithTimeout()
 
 	switch {
-	case err == nil:
-		// pass
+	case err == nil || ctx.Err() != nil:
+		// An external Close may already be waiting for this reconnect attempt to exit.
 	case r.isRetriableError(err):
 		sendReason := err
 		r.background.Start("ydb topic reader send reconnect message", func(ctx context.Context) {
@@ -388,21 +395,26 @@ func (r *readerReconnector) reconnect(ctx context.Context, reason error, oldRead
 			case r.reconnectFromBadStream <- newReconnectRequest(oldReader, sendReason):
 				{
 					logCtx := r.logContext
-					gtrace.TopicOnReaderReconnectRequest(r.tracer, &logCtx, err, true)
+					gtrace.TopicOnReaderReconnectRequest(r.tracer, &logCtx, sendReason, true)
 				}
 			case <-ctx.Done():
 				{
 					logCtx := r.logContext
-					gtrace.TopicOnReaderReconnectRequest(r.tracer, &logCtx, err, false)
+					gtrace.TopicOnReaderReconnectRequest(r.tracer, &logCtx, sendReason, false)
 				}
 			}
 		})
 	default:
 		// unretriable error
-		_ = r.CloseWithError(ctx, err)
+		r.stopFromLoop(err)
 	}
 
 	r.m.WithLock(func() {
+		if ctxErr := ctx.Err(); err == nil && ctxErr != nil {
+			err = ctxErr
+
+			return
+		}
 		r.streamErr = err
 		if err == nil {
 			r.streamVal = newStream
@@ -413,6 +425,11 @@ func (r *readerReconnector) reconnect(ctx context.Context, reason error, oldRead
 			}
 		}
 	})
+
+	if err != nil && newStream != nil {
+		_ = newStream.CloseWithError(ctx, err)
+		newStreamClose(err)
+	}
 
 	return err
 }
@@ -455,6 +472,9 @@ func (r *readerReconnector) connectWithTimeout() (_ batchedStreamReader, _ conte
 
 	var res connectResult
 	select {
+	case <-bgContext.Done():
+		cancel(bgContext.Err())
+		res = <-result
 	case <-connectionTimoutTimer.Chan():
 		// cancel connection context only if timeout exceed while connection
 		// because if cancel context after connect - it will break
@@ -543,7 +563,7 @@ func (r *readerReconnector) stream(ctx context.Context) (batchedStreamReader, er
 
 func (r *readerReconnector) handlePanic() {
 	if p := recover(); p != nil {
-		_ = r.CloseWithError(context.Background(), xerrors.WithStackTrace(fmt.Errorf("handled panic: %v", p)))
+		r.stopFromLoop(xerrors.WithStackTrace(fmt.Errorf("handled panic: %v", p)))
 	}
 }
 
