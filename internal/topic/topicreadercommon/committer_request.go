@@ -29,9 +29,12 @@ func (c *Committer) NewCommitRequest(commitRange CommitRange) *commitRequest {
 }
 
 func (r *commitRequest) start() {
+	var count int64
+	trackAcknowledged := r.commitRange.shouldTrackAcknowledged()
 	r.startOnce.Do(func() {
-		r.committer.pushRequest(r)
+		count = r.committer.pushRequest(r, trackAcknowledged)
 	})
+	r.commitRange.reportQueued(count)
 }
 
 // Confirm queues the commit if needed and returns without waiting for its send

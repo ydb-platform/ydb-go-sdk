@@ -1206,7 +1206,7 @@ type testStreamResult struct {
 	waitOnly            bool
 }
 
-func newTopicReaderTestEnv(t testing.TB) streamEnv {
+func newTopicReaderTestEnv(t testing.TB, options ...func(*topicStreamReaderConfig)) streamEnv {
 	ctx := xtest.Context(t)
 
 	mc := gomock.NewController(t)
@@ -1219,6 +1219,9 @@ func newTopicReaderTestEnv(t testing.TB) streamEnv {
 	cfg.BaseContext = ctx
 	cfg.BufferSizeProtoBytes = initialBufferSizeBytes
 	cfg.CommitterBatchTimeLag = 0
+	for _, opt := range options {
+		opt(&cfg)
+	}
 
 	topicClientMock := NewMockTopicClient(mc)
 	reader := newTopicStreamReaderStopped(topicClientMock, topicreadercommon.NextReaderID(), stream, cfg)

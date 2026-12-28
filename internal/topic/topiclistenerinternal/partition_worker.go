@@ -81,9 +81,10 @@ type PartitionWorker struct {
 	onStopped          WorkerStoppedCallback
 
 	// Tracing and logging fields
-	tracer     *trace.Topic
-	listenerID string
-	reader     trace.TopicReaderInfo
+	tracer         *trace.Topic
+	listenerID     string
+	reader         trace.TopicReaderInfo
+	bufferMessages *topicreadercommon.StreamGauge
 
 	messageQueue *xsync.UnboundedChan[unifiedMessage]
 	bgWorker     *background.Worker
@@ -147,9 +148,14 @@ func (w *PartitionWorker) Start(ctx context.Context) {
 func (w *PartitionWorker) AddUnifiedMessage(msg unifiedMessage) {
 	var topic string
 	var count int
+	var buffered int64
 	if msg.BatchMessage != nil {
 		// Snapshot before the queue can merge or hand the batch to the handler.
 		topic, count = topicreadercommon.BatchMetricSnapshot(msg.BatchMessage.Batch, w.tracer.OnReaderReceivedMessages != nil)
+		if w.bufferMessages != nil && msg.BatchMessage.Batch != nil {
+			buffered = int64(len(msg.BatchMessage.Batch.Messages))
+			w.bufferMessages.Add(buffered)
+		}
 	}
 	// Merge adjacent batches from the same server message without reordering control messages.
 	accepted := w.messageQueue.SendWithMerge(msg, func(last, next unifiedMessage) (unifiedMessage, bool) {
@@ -169,6 +175,7 @@ func (w *PartitionWorker) AddUnifiedMessage(msg unifiedMessage) {
 		}}, true
 	})
 	if !accepted {
+		w.bufferMessages.Add(-buffered)
 		w.freeBatchCredit(msg)
 	} else if count > 0 {
 		gtrace.TopicOnReaderReceivedMessages(w.tracer, w.reader, topic, count)
@@ -275,6 +282,7 @@ func (w *PartitionWorker) receiveMessagesLoop(ctx context.Context) {
 
 // processUnifiedMessage handles a single unified message by routing to appropriate processor
 func (w *PartitionWorker) processUnifiedMessage(ctx context.Context, msg unifiedMessage) error {
+	w.changeBufferedMessages(msg, -1)
 	if err := ctx.Err(); err != nil {
 		w.freeBatchCredit(msg)
 
@@ -432,7 +440,14 @@ func (w *PartitionWorker) processBatchMessage(ctx context.Context, msg *batchMes
 // partition queue. In-flight batch is freed by processBatchMessage defer, not here.
 func (w *PartitionWorker) freeBufferedBatchCredits() {
 	for _, msg := range w.messageQueue.DrainBuffered() {
+		w.changeBufferedMessages(msg, -1)
 		w.freeBatchCredit(msg)
+	}
+}
+
+func (w *PartitionWorker) changeBufferedMessages(msg unifiedMessage, sign int64) {
+	if w.bufferMessages != nil && msg.BatchMessage != nil && msg.BatchMessage.Batch != nil {
+		w.bufferMessages.Add(sign * int64(len(msg.BatchMessage.Batch.Messages)))
 	}
 }
 

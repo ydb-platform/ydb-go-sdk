@@ -53,7 +53,9 @@ type streamListener struct {
 	hasNewMessagesToSend empty.Chan
 	syncCommitter        *topicreadercommon.Committer
 
-	freeBytes chan int
+	freeBytes      chan int
+	bufferMessages *topicreadercommon.StreamGauge
+	creditBalance  *topicreadercommon.StreamGauge
 
 	closing      atomic.Bool
 	tracer       *trace.Topic
@@ -119,6 +121,7 @@ func newStreamListener(
 			return err
 		},
 	)
+	res.syncCommitter.SetCommitMetrics(res.sessions)
 
 	res.startBackground()
 	select {
@@ -158,9 +161,14 @@ func (l *streamListener) finishClose(cleanupCtx context.Context, reason error, d
 	if l.streamClose != nil {
 		l.streamClose(reason)
 	}
+	l.creditBalance.Close()
+	l.bufferMessages.Close()
 	if err := l.background.Close(cleanupCtx, reason); err != nil &&
 		!errors.Is(err, background.ErrAlreadyClosed) {
 		resErrors = append(resErrors, err)
+	}
+	if l.syncCommitter != nil {
+		l.syncCommitter.ReleasePendingCommits()
 	}
 
 	// Canceling the listener also stops each partition worker. Its callback
@@ -197,6 +205,8 @@ func (l *streamListener) finishClose(cleanupCtx context.Context, reason error, d
 func (l *streamListener) goClose(ctx context.Context, reason error) empty.Chan {
 	return xsync.WithLock(&l.m, func() empty.Chan {
 		if l.closing.CompareAndSwap(false, true) {
+			l.creditBalance.Retire()
+			l.bufferMessages.Retire()
 			l.shutdownDone = make(empty.Chan)
 			cleanupCtx := xcontext.ValueOnly(ctx)
 			go l.finishClose(cleanupCtx, reason, l.shutdownDone, len(l.workers))
@@ -222,6 +232,12 @@ func (l *streamListener) initVars(sessionIDCounter *atomic.Int64) {
 	if l.cfg == nil {
 		l.cfg = &StreamListenerConfig{}
 	}
+	l.bufferMessages = topicreadercommon.NewReaderStreamGauge(
+		l.tracer, l.cfg.TopicReaderInfo, trace.TopicReaderLocalBufferMessages,
+	)
+	l.creditBalance = topicreadercommon.NewReaderStreamGauge(
+		l.tracer, l.cfg.TopicReaderInfo, trace.TopicReaderCreditBalanceBytes,
+	)
 }
 
 func (l *streamListener) initStream(ctx context.Context, client TopicClient) error {
@@ -249,7 +265,7 @@ func (l *streamListener) initStream(ctx context.Context, client TopicClient) err
 			err,
 		)))
 	}
-	l.stream = topicreadercommon.NewSyncedStream(stream, l.tracer, l.cfg.TopicReaderInfo)
+	l.stream = topicreadercommon.NewSyncedStream(stream, l.tracer, l.cfg.TopicReaderInfo, l.creditBalance)
 
 	initMessage := topicreadercommon.CreateInitMessage(l.cfg.Consumer, false, l.cfg.Selectors)
 	err = stream.Send(initMessage)
@@ -419,7 +435,7 @@ func (l *streamListener) routeMessage(ctx context.Context, mess rawtopicreader.S
 		if session, err := l.sessions.Get(m.PartitionSessionID); err == nil {
 			session.SetNoMoreMessages()
 			if !m.Graceful {
-				session.Close()
+				l.syncCommitter.ForceStop(session, m.CommittedOffset)
 			}
 			l.routeToWorker(session, func(worker *PartitionWorker) {
 				worker.AddRawServerMessage(session, m)
@@ -452,6 +468,7 @@ func (l *streamListener) handleStartPartition(
 		l.sessionIDCounter.Add(1),
 		m.CommittedOffset,
 	)
+	session.BindCommitMetrics(l.tracer, l.cfg.TopicReaderInfo)
 	if err := l.sessions.Add(session); err != nil {
 		return xerrors.WithStackTrace(xerrors.Wrap(fmt.Errorf("ydb: failed to add partition session: %w", err)))
 	}
@@ -508,7 +525,7 @@ func (l *streamListener) onCommitResponse(msg *rawtopicreader.CommitOffsetRespon
 		}
 
 		// Update committed offset in the session
-		session.SetCommittedOffsetForward(commit.CommittedOffset)
+		l.syncCommitter.Acknowledge(session, commit.CommittedOffset)
 
 		// Notify the syncCommitter about the commit
 		l.syncCommitter.OnCommitNotify(session, commit.CommittedOffset)
@@ -681,6 +698,7 @@ func (l *streamListener) createWorkerForPartition(session *topicreadercommon.Par
 			l.listenerID,
 			l.cfg.TopicReaderInfo,
 		)
+		worker.bufferMessages = l.bufferMessages
 		l.workers[key] = worker
 		l.workerCloseWG.Add(1)
 		worker.Start(l.background.Context())

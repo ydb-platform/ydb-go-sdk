@@ -272,6 +272,39 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 		}
 	}
+	if h1, h2 := lhs.OnReaderCommitMetrics, rhs.OnReaderCommitMetrics; h1 != nil || h2 != nil {
+		ret.OnReaderCommitMetrics = func(t trace.TopicReaderCommitMetricsStartInfo) func(trace.TopicReaderCommitMetricsUpdateInfo) {
+			if options.panicCallback != nil {
+				defer func() {
+					if e := recover(); e != nil {
+						options.panicCallback(e)
+					}
+				}()
+			}
+			var r, r1 func(trace.TopicReaderCommitMetricsUpdateInfo)
+			if h1 != nil {
+				r = h1(t)
+			}
+			if h2 != nil {
+				r1 = h2(t)
+			}
+			return func(t trace.TopicReaderCommitMetricsUpdateInfo) {
+				if options.panicCallback != nil {
+					defer func() {
+						if e := recover(); e != nil {
+							options.panicCallback(e)
+						}
+					}()
+				}
+				if r != nil {
+					r(t)
+				}
+				if r1 != nil {
+					r1(t)
+				}
+			}
+		}
+	}
 	if h1, h2 := lhs.OnReaderClose, rhs.OnReaderClose; h1 != nil || h2 != nil {
 		ret.OnReaderClose = func(t trace.TopicReaderCloseStartInfo) func(trace.TopicReaderCloseDoneInfo) {
 			if options.panicCallback != nil {
@@ -751,6 +784,39 @@ func Compose(lhs *trace.Topic, rhs *trace.Topic, opts ...TopicComposeOption) *tr
 			}
 			if h2 != nil {
 				h2(t)
+			}
+		}
+	}
+	if h1, h2 := lhs.OnReaderStreamGauge, rhs.OnReaderStreamGauge; h1 != nil || h2 != nil {
+		ret.OnReaderStreamGauge = func(t trace.TopicReaderStreamGaugeStartInfo) func(trace.TopicReaderStreamGaugeUpdateInfo) {
+			if options.panicCallback != nil {
+				defer func() {
+					if e := recover(); e != nil {
+						options.panicCallback(e)
+					}
+				}()
+			}
+			var r, r1 func(trace.TopicReaderStreamGaugeUpdateInfo)
+			if h1 != nil {
+				r = h1(t)
+			}
+			if h2 != nil {
+				r1 = h2(t)
+			}
+			return func(t trace.TopicReaderStreamGaugeUpdateInfo) {
+				if options.panicCallback != nil {
+					defer func() {
+						if e := recover(); e != nil {
+							options.panicCallback(e)
+						}
+					}()
+				}
+				if r != nil {
+					r(t)
+				}
+				if r1 != nil {
+					r1(t)
+				}
 			}
 		}
 	}
@@ -1526,6 +1592,21 @@ func onReaderCommittedNotify(t *trace.Topic, t1 trace.TopicReaderCommittedNotify
 	}
 	fn(t1)
 }
+func onReaderCommitMetrics(t *trace.Topic, t1 trace.TopicReaderCommitMetricsStartInfo) func(trace.TopicReaderCommitMetricsUpdateInfo) {
+	fn := t.OnReaderCommitMetrics
+	if fn == nil {
+		return func(trace.TopicReaderCommitMetricsUpdateInfo) {
+			return
+		}
+	}
+	res := fn(t1)
+	if res == nil {
+		return func(trace.TopicReaderCommitMetricsUpdateInfo) {
+			return
+		}
+	}
+	return res
+}
 func onReaderClose(t *trace.Topic, t1 trace.TopicReaderCloseStartInfo) func(trace.TopicReaderCloseDoneInfo) {
 	fn := t.OnReaderClose
 	if fn == nil {
@@ -1743,6 +1824,21 @@ func onReaderReceivedBytes(t *trace.Topic, t1 trace.TopicReaderReceivedBytesInfo
 		return
 	}
 	fn(t1)
+}
+func onReaderStreamGauge(t *trace.Topic, t1 trace.TopicReaderStreamGaugeStartInfo) func(trace.TopicReaderStreamGaugeUpdateInfo) {
+	fn := t.OnReaderStreamGauge
+	if fn == nil {
+		return func(trace.TopicReaderStreamGaugeUpdateInfo) {
+			return
+		}
+	}
+	res := fn(t1)
+	if res == nil {
+		return func(trace.TopicReaderStreamGaugeUpdateInfo) {
+			return
+		}
+	}
+	return res
 }
 func onReaderSessionError(t *trace.Topic, t1 trace.TopicReaderSessionErrorInfo) {
 	fn := t.OnReaderSessionError
@@ -2156,6 +2252,21 @@ func TopicOnReaderCommittedNotify(t *trace.Topic, c *context.Context, readerConn
 	onReaderCommittedNotify(t, p)
 }
 // Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+func TopicOnReaderCommitMetrics(t *trace.Topic, reader trace.TopicReaderInfo, topic string, trackAcknowledged *bool) func(queued int64, acknowledged int64, trackAcknowledged *bool) {
+	var p trace.TopicReaderCommitMetricsStartInfo
+	p.Reader = reader
+	p.Topic = topic
+	p.TrackAcknowledged = trackAcknowledged
+	res := onReaderCommitMetrics(t, p)
+	return func(queued int64, acknowledged int64, trackAcknowledged *bool) {
+		var p trace.TopicReaderCommitMetricsUpdateInfo
+		p.Queued = queued
+		p.Acknowledged = acknowledged
+		p.TrackAcknowledged = trackAcknowledged
+		res(p)
+	}
+}
+// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 func TopicOnReaderClose(t *trace.Topic, c *context.Context, readerConnectionID string, closeReason error) func(closeError error) {
 	var p trace.TopicReaderCloseStartInfo
 	p.Context = c
@@ -2380,6 +2491,19 @@ func TopicOnReaderReceivedBytes(t *trace.Topic, reader trace.TopicReaderInfo, by
 	p.Reader = reader
 	p.BytesSize = bytesSize
 	onReaderReceivedBytes(t, p)
+}
+// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+func TopicOnReaderStreamGauge(t *trace.Topic, reader trace.TopicReaderInfo, kind trace.TopicReaderStreamGaugeKind, enabled *bool) func(value int64) {
+	var p trace.TopicReaderStreamGaugeStartInfo
+	p.Reader = reader
+	p.Kind = kind
+	p.Enabled = enabled
+	res := onReaderStreamGauge(t, p)
+	return func(value int64) {
+		var p trace.TopicReaderStreamGaugeUpdateInfo
+		p.Value = value
+		res(p)
+	}
 }
 // Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
 func TopicOnReaderSessionError(t *trace.Topic, reader trace.TopicReaderInfo, retry bool, e error) {
