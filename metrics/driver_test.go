@@ -1,7 +1,6 @@
 package metrics
 
 import (
-	"context"
 	"strings"
 	"sync"
 	"testing"
@@ -38,35 +37,15 @@ func TestDriverConnectionMetrics(t *testing.T) {
 
 	require.Equal(t, "gauge", registry.kinds["driver.conns"])
 	require.Equal(t, []string{"endpoint", "node_id", "state"}, registry.labelNames["driver.conns"])
-	require.Equal(t, "counter", registry.kinds["driver.conn.banned"])
 
 	transition(state.Created, state.Online)
 	transition(state.Created, state.Online)
 	require.Equal(t, float64(2), registry.value("driver.conns", connLabels(state.Online)))
 
-	transition(state.Online, state.Banned)
-	require.Equal(t, float64(1), registry.value("driver.conns", connLabels(state.Online)))
-	require.Equal(t, float64(1), registry.value("driver.conns", connLabels(state.Banned)))
-
-	transition(state.Banned, state.Offline)
+	transition(state.Online, state.Offline)
 	transition(state.Online, state.Destroyed)
 	require.Zero(t, registry.value("driver.conns", connLabels(state.Online)))
-	require.Zero(t, registry.value("driver.conns", connLabels(state.Banned)))
 	require.Equal(t, float64(1), registry.value("driver.conns", connLabels(state.Offline)))
-
-	tracer.OnConnBan(trace.DriverConnBanStartInfo{
-		Endpoint: ep,
-		Cause:    context.Canceled,
-	})
-	tracer.OnConnBan(trace.DriverConnBanStartInfo{
-		Endpoint: ep,
-		Cause:    context.Canceled,
-	})
-	require.Equal(t, float64(2), registry.value("driver.conn.banned", map[string]string{
-		"endpoint": "localhost:2135",
-		"node_id":  "42",
-		"cause":    "context/Canceled",
-	}))
 }
 
 func TestDriverConnectionMetricsDisabled(t *testing.T) {
@@ -76,7 +55,6 @@ func TestDriverConnectionMetricsDisabled(t *testing.T) {
 	})
 
 	require.Nil(t, tracer.OnConnStateChange(trace.DriverConnStateChangeStartInfo{}))
-	require.Nil(t, tracer.OnConnBan(trace.DriverConnBanStartInfo{}))
 }
 
 func TestDriverBalancerEndpointMetrics(t *testing.T) {

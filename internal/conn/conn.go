@@ -2,6 +2,7 @@ package conn
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
 
@@ -23,7 +24,10 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/trace"
 )
 
-var errOperationNotReady = xerrors.Wrap(fmt.Errorf("operation is not ready yet"))
+var (
+	ErrNodeShutdown      = xerrors.Wrap(errors.New("received node shutdown hint"))
+	errOperationNotReady = xerrors.Wrap(fmt.Errorf("operation is not ready yet"))
+)
 
 // Conn adapts a pooled gRPC channel for an endpoint's RPCs.
 type Conn struct {
@@ -83,7 +87,7 @@ func (c *Conn) acquireRPCChannel(
 		return cc, nil
 	}
 	if !xerrors.Is(err, errPoolEntryReleased) {
-		Ban(ctx, err)
+		Penalize(ctx, err)
 
 		return nil, finishBeforeRPC(ctx, opts, err)
 	}

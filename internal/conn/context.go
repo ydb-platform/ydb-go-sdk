@@ -4,8 +4,8 @@ import "context"
 
 type (
 	ctxNoWrappingKey struct{}
-	ctxBan           struct{}
-	onBan            func(cause error)
+	ctxPenalty       struct{}
+	onPenalty        func(cause error)
 )
 
 func WithoutWrapping(ctx context.Context) context.Context {
@@ -18,16 +18,16 @@ func UseWrapping(ctx context.Context) bool {
 	return !ok || !b
 }
 
-func WithBanCallback(ctx context.Context, callback func(cause error)) context.Context {
+func WithPenaltyCallback(ctx context.Context, callback func(cause error)) context.Context {
 	if callback == nil {
 		return ctx
 	}
 
-	return context.WithValue(ctx, ctxBan{}, onBan(callback))
+	return context.WithValue(ctx, ctxPenalty{}, onPenalty(callback))
 }
 
-func Ban(ctx context.Context, cause error) {
-	if onBan, ok := ctx.Value(ctxBan{}).(onBan); ok {
-		onBan(cause)
+func Penalize(ctx context.Context, cause error) {
+	if onPenalty, ok := ctx.Value(ctxPenalty{}).(onPenalty); ok {
+		onPenalty(cause)
 	}
 }

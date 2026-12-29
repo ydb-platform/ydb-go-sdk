@@ -60,8 +60,6 @@ func TestDriverSkipsDisabledEvents(t *testing.T) {
 	logger := new(recordingLogger)
 	driverTrace := Driver(logger, trace.DriverBalancerEvents)
 
-	require.Nil(t, driverTrace.OnConnBan(trace.DriverConnBanStartInfo{}))
-	require.Nil(t, driverTrace.OnConnAllow(trace.DriverConnAllowStartInfo{}))
 	require.Nil(t, driverTrace.OnConnStreamCloseSend(trace.DriverConnStreamCloseSendStartInfo{}))
 	require.Nil(t, driverTrace.OnRepeaterWakeUp(trace.DriverRepeaterWakeUpStartInfo{}))
 	require.Empty(t, logger.records)

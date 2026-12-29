@@ -311,6 +311,47 @@ func TestCreateSessionAttachWaitContextRace(t *testing.T) {
 	}, xtest.StopAfter(time.Second))
 }
 
+func TestSessionCoreShutdownOnAttach(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		msg     *Ydb_Query.SessionState
+		err     error
+		penalty error
+	}{
+		{
+			name: "NodeShutdown",
+			msg: &Ydb_Query.SessionState{SessionHint: &Ydb_Query.SessionState_NodeShutdown{
+				NodeShutdown: &Ydb_Query.NodeShutdownHint{},
+			}},
+			err:     conn.ErrNodeShutdown,
+			penalty: conn.ErrNodeShutdown,
+		},
+		{
+			name: "SessionShutdown",
+			msg: &Ydb_Query.SessionState{SessionHint: &Ydb_Query.SessionState_SessionShutdown{
+				SessionShutdown: &Ydb_Query.SessionShutdownHint{},
+			}},
+			err: errSessionShutdownHint,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			client := NewMockQueryServiceClient(ctrl)
+			stream := NewMockQueryService_AttachSessionClient(ctrl)
+			var penalty error
+			stubAttachStreamContextWith(conn.WithPenaltyCallback(t.Context(), func(err error) {
+				penalty = err
+			}), stream)
+			client.EXPECT().AttachSession(gomock.Any(), gomock.Any()).Return(stream, nil)
+			stream.EXPECT().Recv().Return(tt.msg, nil)
+
+			core := &sessionCore{Client: client, Trace: &trace.Query{}}
+			require.ErrorIs(t, core.attach(t.Context(), t.Context()), tt.err)
+			require.ErrorIs(t, penalty, tt.penalty)
+		})
+	}
+}
+
 func TestSessionCoreClosedReasons(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -364,13 +405,13 @@ func TestSessionCoreClosedReasons(t *testing.T) {
 						events = append(events, info)
 					},
 				},
-				id:             "123",
-				poolName:       "/local",
-				onNodeShutdown: func(error) {},
+				id:       "123",
+				poolName: "/local",
 			}
 			core.status.Store(uint32(StatusIdle))
 
 			attachStream := NewMockQueryService_AttachSessionClient(ctrl)
+			stubAttachStreamContext(attachStream)
 			attachStream.EXPECT().Recv().Return(test.msg, test.err)
 			core.listenAttachStream(attachStream)
 			require.NoError(t, core.Close(t.Context()))
@@ -415,6 +456,7 @@ func TestSessionCoreLocalCloseDoesNotReportClosedMetric(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			attachStream := NewMockQueryService_AttachSessionClient(ctrl)
+			stubAttachStreamContext(attachStream)
 			recvStarted := make(chan struct{})
 			unblockRecv := make(chan struct{})
 			attachStream.EXPECT().Recv().DoAndReturn(func() (*Ydb_Query.SessionState, error) {
@@ -431,8 +473,7 @@ func TestSessionCoreLocalCloseDoesNotReportClosedMetric(t *testing.T) {
 						events.Add(1)
 					},
 				},
-				poolName:       "/local",
-				onNodeShutdown: func(error) {},
+				poolName: "/local",
 			}
 			core.status.Store(uint32(StatusIdle))
 
@@ -564,7 +605,7 @@ func TestSessionCoreClose(t *testing.T) {
 	}, xtest.StopAfter(time.Second))
 }
 
-func TestSessionCoreNodeShutdownHintBansConnection(t *testing.T) {
+func TestSessionCoreNodeShutdownHintPenalizesConnection(t *testing.T) {
 	xtest.TestManyTimes(t, func(t testing.TB) {
 		ctx := t.Context()
 		ctrl := gomock.NewController(t)
@@ -585,10 +626,9 @@ func TestSessionCoreNodeShutdownHintBansConnection(t *testing.T) {
 		})
 
 		attachStream := NewMockQueryService_AttachSessionClient(ctrl)
-		var banned atomic.Bool
-		ctx = conn.WithBanCallback(ctx, func(cause error) {
-			banned.Store(true)
-			require.ErrorIs(t, cause, errNodeShutdownHint)
+		var penalized atomic.Bool
+		ctx = conn.WithPenaltyCallback(ctx, func(cause error) {
+			penalized.Store(errors.Is(cause, conn.ErrNodeShutdown))
 		})
 		stubAttachStreamContextWith(ctx, attachStream)
 		attachStream.EXPECT().Recv().DoAndReturn(func() (*Ydb_Query.SessionState, error) {
@@ -618,9 +658,9 @@ func TestSessionCoreNodeShutdownHintBansConnection(t *testing.T) {
 		closeGate.Do(func() { close(deliverHint) })
 
 		require.Eventually(t, func() bool {
-			return banned.Load() && !core.IsAlive()
+			return penalized.Load() && !core.IsAlive()
 		}, time.Second, time.Millisecond,
-			"NodeShutdown hint must ban the connection and release the session",
+			"NodeShutdown hint must penalize the connection and release the session",
 		)
 		require.Equal(t, StatusClosed.String(), core.Status())
 	}, xtest.StopAfter(time.Second))

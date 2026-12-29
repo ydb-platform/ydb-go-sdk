@@ -57,14 +57,6 @@ func safeStringer(s fmt.Stringer) string {
 	return s.String()
 }
 
-func safeError(err error) string {
-	if xiface.IsNil(err) {
-		return ""
-	}
-
-	return err.Error()
-}
-
 func safeErr(err interface{ Err() error }) error {
 	if xiface.IsNil(err) {
 		return nil

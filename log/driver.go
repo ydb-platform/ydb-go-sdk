@@ -299,48 +299,6 @@ func internalDriver(l Logger, d trace.Detailer) trace.Driver {
 				}
 			}
 		},
-		OnConnBan: func(info trace.DriverConnBanStartInfo) func(trace.DriverConnBanDoneInfo) {
-			if d.Details()&trace.DriverConnEvents == 0 {
-				return nil
-			}
-			ctx := withFromPtr(info.Context, TRACE, "ydb", "driver", "conn", "ban")
-			endpoint := safeEndpointString(info.Endpoint)
-			cause := info.Cause
-			l.Log(ctx, "driver connection ban starting...",
-				kv.String("endpoint", endpoint),
-				kv.NamedError("cause", cause),
-			)
-			start := time.Now()
-
-			return func(info trace.DriverConnBanDoneInfo) {
-				l.Log(WithLevel(ctx, WARN), "driver connection ban done",
-					kv.String("endpoint", endpoint),
-					kv.Latency(start),
-					kv.String("state", safeConnState(info.State)),
-					kv.NamedError("cause", cause),
-					kv.Version(),
-				)
-			}
-		},
-		OnConnAllow: func(info trace.DriverConnAllowStartInfo) func(trace.DriverConnAllowDoneInfo) {
-			if d.Details()&trace.DriverConnEvents == 0 {
-				return nil
-			}
-			ctx := withFromPtr(info.Context, TRACE, "ydb", "driver", "conn", "allow")
-			endpoint := safeEndpointString(info.Endpoint)
-			l.Log(ctx, "driver connection allow starting...",
-				kv.String("endpoint", endpoint),
-			)
-			start := time.Now()
-
-			return func(info trace.DriverConnAllowDoneInfo) {
-				l.Log(ctx, "driver connection allow done",
-					kv.String("endpoint", endpoint),
-					kv.Latency(start),
-					kv.String("state", safeConnState(info.State)),
-				)
-			}
-		},
 		OnRepeaterWakeUp: func(info trace.DriverRepeaterWakeUpStartInfo) func(trace.DriverRepeaterWakeUpDoneInfo) {
 			if d.Details()&trace.DriverRepeaterEvents == 0 {
 				return nil

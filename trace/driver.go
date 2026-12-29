@@ -49,9 +49,11 @@ type (
 		// Deprecated: will be removed after June 2027. The driver no longer emits this event.
 		// Read about versioning policy: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#deprecated
 		OnConnDial func(DriverConnDialStartInfo) func(DriverConnDialDoneInfo)
-		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		// Deprecated: will be removed after June 2027. The driver no longer emits this event.
+		// Read about versioning policy: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#deprecated
 		OnConnBan func(DriverConnBanStartInfo) func(DriverConnBanDoneInfo)
-		// Internals: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#internals
+		// Deprecated: will be removed after June 2027. The driver no longer emits this event.
+		// Read about versioning policy: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#deprecated
 		OnConnAllow func(DriverConnAllowStartInfo) func(DriverConnAllowDoneInfo)
 		// Deprecated: will be removed after June 2027. The driver no longer emits this event.
 		// Read about versioning policy: https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md#deprecated
