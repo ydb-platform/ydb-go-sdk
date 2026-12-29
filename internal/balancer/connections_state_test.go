@@ -240,7 +240,7 @@ func TestBalancersShareConnectionLoadAndKeepPenaltiesLocal(t *testing.T) {
 	require.Same(t, other, selected)
 
 	pinned := endpoint.WithNodeID(ctx, busy.NodeID(), endpoint.WithFallback(false))
-	old, err := first.acquireConn(pinned)
+	old, _, err := first.acquireConn(pinned)
 	require.NoError(t, err)
 	defer old.InFlight.Add(-1)
 	selected, err = second.nextConn(ctx)

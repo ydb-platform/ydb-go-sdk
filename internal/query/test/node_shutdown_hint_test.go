@@ -12,10 +12,13 @@ import (
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Discovery"
 	"github.com/ydb-platform/ydb-go-genproto/protos/Ydb_Query"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3"
 	"github.com/ydb-platform/ydb-go-sdk/v3/balancers"
 	"github.com/ydb-platform/ydb-go-sdk/v3/config"
+	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/mock"
 	"github.com/ydb-platform/ydb-go-sdk/v3/query"
@@ -59,6 +62,48 @@ func TestNodeShutdownHintPenalizesSessionNode(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 1, shuttingDown.ExecuteQueryCalls())
 	require.EqualValues(t, 1, healthy.ExecuteQueryCalls())
+}
+
+func TestNodeShutdownHintThroughProxy(t *testing.T) {
+	proxy := mock.Server(t, mock.WithClusterNodes(2))
+	owner := mock.Server(t, mock.WithClusterNodes(1), withSecondNode(t, proxy.ConnString()))
+	failBeforeAttach := func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn,
+		invoke grpc.UnaryInvoker, opts ...grpc.CallOption,
+	) error {
+		err := invoke(ctx, method, req, reply, cc, opts...)
+		if res, ok := reply.(*Ydb_Query.CreateSessionResponse); ok && res.GetNodeId() == 1 {
+			conn.Penalize(ctx, status.Error(codes.Unavailable, "owner unavailable"))
+		}
+
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	driver, err := ydb.Open(ctx, owner.ConnString(),
+		ydb.WithAnonymousCredentials(),
+		ydb.With(config.WithGrpcOptions(grpc.WithChainUnaryInterceptor(failBeforeAttach))),
+	)
+	require.NoError(t, err)
+	defer func() { _ = driver.Close(ctx) }()
+
+	err = driver.Query().Do(balancers.WithNodeID(ctx, 1), func(_ context.Context, s query.Session) error {
+		require.EqualValues(t, 1, s.NodeID())
+		proxy.TriggerNodeShutdown()
+		require.Eventually(t, func() bool {
+			return s.Status() == "Closed"
+		}, time.Second, time.Millisecond)
+
+		return nil
+	})
+	require.NoError(t, err)
+
+	err = driver.Query().Do(ctx, func(_ context.Context, s query.Session) error {
+		require.EqualValues(t, 2, s.NodeID())
+
+		return nil
+	})
+	require.NoError(t, err)
 }
 
 func TestQueryCreateSessionRetriesOnHealthyNode(t *testing.T) {

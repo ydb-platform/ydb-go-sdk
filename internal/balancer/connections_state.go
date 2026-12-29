@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jonboulle/clockwork"
+
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer/policy"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/conn"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
@@ -70,10 +72,10 @@ func (c *balancerConn) penaltyAt(now time.Time) penaltyKind {
 	return noPenalty
 }
 
-func (c *balancerConn) acceptsPin(ctx context.Context, now time.Time) bool {
-	kind := c.penaltyAt(now)
+func (c *balancerConn) acceptsPin(ctx context.Context, clock clockwork.Clock) bool {
+	p := c.penalty.Load()
 
-	return kind == noPenalty || (kind == overloadPenalty &&
+	return p == nil || !p.active(clock.Now()) || (p.kind == overloadPenalty &&
 		ctx.Value(ctxSessionCreate{}) == nil && ctx.Value(ctxImplicitQuery{}) == nil)
 }
 

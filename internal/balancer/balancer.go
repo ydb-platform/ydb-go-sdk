@@ -468,16 +468,16 @@ func (b *Balancer) pessimizeOnError(ctx context.Context, cc *balancerConn, err e
 }
 
 func (b *Balancer) wrapCall(ctx context.Context, f func(ctx context.Context, cc *balancerConn) error) error {
-	cc, err := b.acquireConn(ctx)
+	cc, pinned, err := b.acquireConn(ctx)
 	if err != nil {
 		return xerrors.WithStackTrace(err)
 	}
 
 	err = f(conn.WithPenaltyCallback(ctx, func(cause error) {
-		if errors.Is(cause, conn.ErrNodeShutdown) {
-			b.penalize(cc, shutdownPenalty)
-		} else {
+		if !errors.Is(cause, conn.ErrNodeShutdown) {
 			b.penalize(cc, failurePenalty)
+		} else if pinned != nil {
+			b.penalize(pinned, shutdownPenalty)
 		}
 	}), cc)
 	b.pessimizeOnError(ctx, cc, err)
@@ -499,7 +499,7 @@ func (b *Balancer) connections() *connectionsState {
 	return b.connectionsState.Load()
 }
 
-func (b *Balancer) acquireConn(ctx context.Context) (c *balancerConn, err error) {
+func (b *Balancer) acquireConn(ctx context.Context) (c, pinned *balancerConn, err error) {
 	onDone := gtrace.DriverOnBalancerChooseEndpoint(
 		b.driverConfig.Trace(), &ctx,
 		stack.FunctionID("github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer.(*Balancer).acquireConn"),
@@ -512,34 +512,34 @@ func (b *Balancer) acquireConn(ctx context.Context) (c *balancerConn, err error)
 		}
 	}()
 
-	c, err = b.selectConnection(ctx)
+	c, pinned, err = b.selectConnection(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	c.InFlight.Add(1)
 
-	return c, nil
+	return c, pinned, nil
 }
 
-func (b *Balancer) selectConnection(ctx context.Context) (*balancerConn, error) {
+func (b *Balancer) selectConnection(ctx context.Context) (c, pinned *balancerConn, err error) {
 	if err := ctx.Err(); err != nil {
-		return nil, xerrors.WithStackTrace(err)
+		return nil, nil, xerrors.WithStackTrace(err)
 	}
 
 	state := b.connections()
 
 	if state == nil {
-		return nil, xerrors.WithStackTrace(errBalancerClosed)
+		return nil, nil, xerrors.WithStackTrace(errBalancerClosed)
 	}
 
 	if nodeID, ok := endpoint.ContextNodeID(ctx); ok {
-		connection := state.connByNodeID[nodeID]
+		pinned = state.connByNodeID[nodeID]
 		fallback := endpoint.ContextFallback(ctx)
-		if connection != nil && (!fallback || connection.acceptsPin(ctx, b.discoveryConfig.Clock().Now())) {
-			return connection, nil
+		if pinned != nil && (!fallback || pinned.acceptsPin(ctx, b.discoveryConfig.Clock())) {
+			return pinned, pinned, nil
 		}
 		if !fallback {
-			return nil, xerrors.WithStackTrace(fmt.Errorf("%w: pinned node %d is not available", ErrNoEndpoints, nodeID))
+			return nil, nil, xerrors.WithStackTrace(fmt.Errorf("%w: pinned node %d is not available", ErrNoEndpoints, nodeID))
 		}
 	}
 	if !state.expires.IsZero() {
@@ -551,12 +551,12 @@ func (b *Balancer) selectConnection(ctx context.Context) (*balancerConn, error) 
 			b.mu.Unlock()
 		}
 	}
-	c := state.Next()
+	c = state.Next()
 	if c == nil {
-		return nil, xerrors.WithStackTrace(ErrNoEndpoints)
+		return nil, nil, xerrors.WithStackTrace(ErrNoEndpoints)
 	}
 
-	return c, nil
+	return c, pinned, nil
 }
 
 func (b *Balancer) refresh(current *connectionsState, now time.Time) *connectionsState {

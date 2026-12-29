@@ -146,7 +146,7 @@ func TestApplyDiscoveredEndpoints(t *testing.T) {
 	require.Equal(t, e2.NodeID(), all[1].Endpoint().NodeID())
 
 	pin := endpoint.WithNodeID(ctx, 1, endpoint.WithFallback(false))
-	old, err := b.acquireConn(pin)
+	old, _, err := b.acquireConn(pin)
 	require.NoError(t, err)
 	defer old.InFlight.Add(-1)
 
@@ -235,7 +235,7 @@ func TestPenaltyReplacesActiveNode(t *testing.T) {
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, endpoints[0].Location()))
 
 	require.Equal(t, []uint32{1, 2}, activeNodeIDs(b))
-	pinned, err := b.acquireConn(endpoint.WithNodeID(ctx, 3, endpoint.WithFallback(false)))
+	pinned, _, err := b.acquireConn(endpoint.WithNodeID(ctx, 3, endpoint.WithFallback(false)))
 	require.NoError(t, err)
 	defer pinned.InFlight.Add(-1)
 
@@ -265,7 +265,7 @@ func TestDiscoveryKeepsFallbackUntilPenaltyExpires(t *testing.T) {
 	require.Equal(t, endpoints[0].Key(), preferred.Endpoint().Key())
 	b.penalize(preferred, failurePenalty)
 
-	fallback, err := b.acquireConn(ctx)
+	fallback, _, err := b.acquireConn(ctx)
 	require.NoError(t, err)
 	defer fallback.InFlight.Add(-1)
 	require.Equal(t, endpoints[1].Key(), fallback.Endpoint().Key())
@@ -1226,6 +1226,44 @@ func TestPenaltyCallbackSurvivesSuccessfulRPC(t *testing.T) {
 	require.EqualValues(t, 1, selected.NodeID())
 }
 
+func TestPenaltyCallbackAfterFallback(t *testing.T) {
+	b, clock := newTestBalancerWithClock(t, config.New())
+	ctx := endpoint.WithNodeID(t.Context(), 1)
+	nodes := activeSetEndpoints(1, 2)
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, nodes, ""))
+	owner := b.connections().connByNodeID[1]
+	b.penalize(owner, failurePenalty)
+
+	attach := func() context.Context {
+		t.Helper()
+		var streamCtx context.Context
+		require.NoError(t, b.wrapCall(ctx, func(ctx context.Context, cc *balancerConn) error {
+			defer cc.InFlight.Add(-1)
+			require.EqualValues(t, 2, cc.NodeID())
+			streamCtx = ctx
+
+			return nil
+		}))
+
+		return streamCtx
+	}
+	conn.Penalize(attach(), conn.ErrNodeShutdown)
+	require.Equal(t, shutdownPenalty, owner.penaltyAt(clock.Now()))
+	require.Equal(t, noPenalty, b.connections().connByNodeID[2].penaltyAt(clock.Now()))
+
+	beforeRemoval := attach()
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, nodes[1:], ""))
+	withoutOwner := attach()
+	require.NoError(t, b.applyDiscoveredEndpoints(ctx, nodes, ""))
+	conn.Penalize(beforeRemoval, conn.ErrNodeShutdown)
+	conn.Penalize(withoutOwner, conn.ErrNodeShutdown)
+	require.Equal(t, noPenalty, b.connections().connByNodeID[1].penaltyAt(clock.Now()))
+	proxy := b.connections().connByNodeID[2]
+	require.Equal(t, noPenalty, proxy.penaltyAt(clock.Now()))
+	conn.Penalize(withoutOwner, status.Error(codes.Unavailable, "transport failure"))
+	require.Equal(t, failurePenalty, proxy.penaltyAt(clock.Now()))
+}
+
 func TestStreamErrorsPenalizeConnection(t *testing.T) {
 	for _, method := range []string{"SendMsg", "RecvMsg"} {
 		t.Run(method, func(t *testing.T) {
@@ -1709,6 +1747,18 @@ func userBalancerConnWithPileState(
 	return testBalancerConn(t, e, penalized)
 }
 
+func BenchmarkNextConnWithNodeID(b *testing.B) {
+	bal := newTestBalancer(b, config.New())
+	require.NoError(b, bal.applyDiscoveredEndpoints(b.Context(), activeSetEndpoints(1, 2), ""))
+	ctx := userBalancers.WithNodeID(b.Context(), 1)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := bal.nextConn(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func BenchmarkNextConn(b *testing.B) {
 	tests := []struct {
 		name           string
@@ -2029,7 +2079,7 @@ func dialWhoAmI(tb testing.TB, balancer *Balancer, nodeID uint32) {
 }
 
 func (b *Balancer) nextConn(ctx context.Context) (*balancerConn, error) {
-	c, err := b.acquireConn(ctx)
+	c, _, err := b.acquireConn(ctx)
 	if err == nil {
 		c.InFlight.Add(-1)
 	}
