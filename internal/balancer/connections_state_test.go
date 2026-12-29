@@ -184,6 +184,7 @@ func TestDiscoveryRetainsActivePinnedStream(t *testing.T) {
 
 	original := b.connections().connByNodeID[2]
 	require.EqualValues(t, 1, original.InFlight.Load())
+	require.EqualValues(t, 1, b.inFlight.Load())
 	require.NotContains(t, b.connections().active, original)
 
 	updatedAt := node2.LastUpdated().Add(time.Minute)
@@ -210,7 +211,7 @@ func TestDiscoveryRetainsActivePinnedStream(t *testing.T) {
 
 	stopStream()
 	require.Eventually(t, func() bool {
-		return next.InFlight.Load() == 0
+		return next.InFlight.Load() == 0 && b.inFlight.Load() == 0
 	}, time.Second, time.Millisecond)
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, refreshed, ""))
 	require.Same(t, original.InFlight, b.connections().connByNodeID[2].InFlight)
@@ -242,7 +243,8 @@ func TestBalancersShareConnectionLoadAndKeepPenaltiesLocal(t *testing.T) {
 	pinned := endpoint.WithNodeID(ctx, busy.NodeID(), endpoint.WithFallback(false))
 	old, _, err := first.acquireConn(pinned)
 	require.NoError(t, err)
-	defer old.InFlight.Add(-1)
+	defer first.releaseConn(old)
+	require.Zero(t, second.inFlight.Load())
 	selected, err = second.nextConn(ctx)
 	require.NoError(t, err)
 	require.Equal(t, idle.Key(), selected.Endpoint().Key())
@@ -606,7 +608,13 @@ func testBalancerConn(t testing.TB, e endpoint.Endpoint, penalized bool) *balanc
 }
 
 func makeConnectionsState(connections []*balancerConn) *connectionsState {
-	return (&Balancer{}).makeConnectionsState(nil, connections, time.Now())
+	b := &Balancer{shuffle: noShuffle}
+	now := time.Now()
+	s := b.makeConnectionsState(nil, connections, now)
+	s.target = len(connections)
+	b.selectActive(s, now)
+
+	return s
 }
 
 func (b *Balancer) newConnectionsStateWithPolicy(

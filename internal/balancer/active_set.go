@@ -6,15 +6,33 @@ import (
 	"time"
 )
 
-func (b *Balancer) orderEndpoints(s *connectionsState) {
+const (
+	initialActive = 2
+	growLoad      = 25
+	shrinkLoad    = 15
+)
+
+func (b *Balancer) orderEndpoints(s, previous *connectionsState) {
+	// Keep the order of spare nodes so repeated peaks reuse the same channels.
+	if previous != nil {
+		for _, old := range previous.eligible {
+			if cc := s.byKey(old.priority.Key); cc != nil && !cc.priority.Excluded {
+				s.eligible = append(s.eligible, cc)
+			}
+		}
+	}
+	retained := len(s.eligible)
 	for _, cc := range s.discovered {
-		if !cc.priority.Excluded && s.byKey(cc.priority.Key) == cc {
+		if cc.priority.Excluded || s.byKey(cc.priority.Key) != cc {
+			continue
+		}
+		if old := previous.byKey(cc.priority.Key); old == nil || old.priority.Excluded {
 			s.eligible = append(s.eligible, cc)
 		}
 	}
-	if b.policy.MaxConnections() > 0 {
-		b.shuffle(len(s.eligible), func(i, j int) {
-			s.eligible[i], s.eligible[j] = s.eligible[j], s.eligible[i]
+	if added := s.eligible[retained:]; len(added) > 1 && len(s.eligible) > initialActive {
+		b.shuffle(len(added), func(i, j int) {
+			added[i], added[j] = added[j], added[i]
 		})
 	}
 	slices.SortStableFunc(s.eligible, func(a, b *balancerConn) int {
@@ -22,11 +40,49 @@ func (b *Balancer) orderEndpoints(s *connectionsState) {
 	})
 }
 
-func (b *Balancer) selectActive(s *connectionsState, now time.Time) {
+func (b *Balancer) maxActive(s *connectionsState) int {
 	limit := b.policy.MaxConnections()
-	if limit <= 0 || limit > len(s.eligible) {
-		limit = len(s.eligible)
+	if limit > 0 {
+		return min(limit, len(s.eligible))
 	}
+
+	return len(s.eligible)
+}
+
+func (b *Balancer) adjustTarget(s *connectionsState, now time.Time) {
+	load := b.inFlight.Load()
+	limit := b.maxActive(s)
+	switch {
+	case load >= int64(s.target)*growLoad && s.target < limit:
+		s.target = min(limit, s.target+max(2, s.target/4))
+	case s.target > initialActive && load < int64(s.target)*shrinkLoad && !now.Before(b.shrinkAt):
+		s.target -= max(1, s.target/4)
+	default:
+		return
+	}
+	b.shrinkAt = now.Add(time.Minute)
+}
+
+func (b *Balancer) tryResize() {
+	if !b.mu.TryLock() {
+		return
+	}
+	defer b.mu.Unlock()
+	current := b.connections()
+	if current == nil {
+		return
+	}
+	now := b.discoveryConfig.Clock().Now()
+	next := *current
+	b.adjustTarget(&next, now)
+	if next.target != current.target {
+		b.selectActive(&next, now)
+		b.connectionsState.Store(&next)
+	}
+}
+
+func (b *Balancer) selectActive(s *connectionsState, now time.Time) {
+	limit := b.maxActive(s)
 	s.expires = time.Time{}
 	best := shutdownPenalty
 	for _, cc := range s.eligible {
@@ -45,7 +101,7 @@ func (b *Balancer) selectActive(s *connectionsState, now time.Time) {
 	s.candidates = nil
 	s.canRotate = false
 	if best == noPenalty || limit == 0 {
-		s.active = s.healthyNodes(now, limit)
+		s.active = s.healthyNodes(now, min(s.target, limit))
 		for i, cc := range s.active {
 			if cc.priority.Priority != s.active[0].priority.Priority {
 				break

@@ -148,7 +148,7 @@ func TestApplyDiscoveredEndpoints(t *testing.T) {
 	pin := endpoint.WithNodeID(ctx, 1, endpoint.WithFallback(false))
 	old, _, err := b.acquireConn(pin)
 	require.NoError(t, err)
-	defer old.InFlight.Add(-1)
+	defer b.releaseConn(old)
 
 	e3 := endpoint.New("e3.example:2135", endpoint.WithIPV6([]string{"2001:db8::3"}), endpoint.WithID(1))
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{e2, e3}, ""))
@@ -237,7 +237,7 @@ func TestPenaltyReplacesActiveNode(t *testing.T) {
 	require.Equal(t, []uint32{1, 2}, activeNodeIDs(b))
 	pinned, _, err := b.acquireConn(endpoint.WithNodeID(ctx, 3, endpoint.WithFallback(false)))
 	require.NoError(t, err)
-	defer pinned.InFlight.Add(-1)
+	defer b.releaseConn(pinned)
 
 	first := b.connections().byKey(endpoints[0].Key())
 	second := b.connections().byKey(endpoints[1].Key())
@@ -267,7 +267,7 @@ func TestDiscoveryKeepsFallbackUntilPenaltyExpires(t *testing.T) {
 
 	fallback, _, err := b.acquireConn(ctx)
 	require.NoError(t, err)
-	defer fallback.InFlight.Add(-1)
+	defer b.releaseConn(fallback)
 	require.Equal(t, endpoints[1].Key(), fallback.Endpoint().Key())
 
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, endpoints, ""))
@@ -579,6 +579,7 @@ func TestWithNodeIDCountsRPC(t *testing.T) {
 		t.Fatal("pinned RPC did not enter transport")
 	}
 	require.EqualValues(t, 1, target.InFlight.Load())
+	require.EqualValues(t, 1, b.inFlight.Load())
 	candidates := b.connections().candidates
 	require.Len(t, candidates, 2)
 	for _, candidate := range candidates {
@@ -588,6 +589,7 @@ func TestWithNodeIDCountsRPC(t *testing.T) {
 	close(release)
 	require.NoError(t, <-result)
 	require.Zero(t, target.InFlight.Load())
+	require.Zero(t, b.inFlight.Load())
 }
 
 func TestWithNodeIDUnavailable(t *testing.T) {
@@ -1238,7 +1240,7 @@ func TestPenaltyCallbackAfterFallback(t *testing.T) {
 		t.Helper()
 		var streamCtx context.Context
 		require.NoError(t, b.wrapCall(ctx, func(ctx context.Context, cc *balancerConn) error {
-			defer cc.InFlight.Add(-1)
+			defer b.releaseConn(cc)
 			require.EqualValues(t, 2, cc.NodeID())
 			streamCtx = ctx
 
@@ -1314,6 +1316,7 @@ func TestStreamCreationErrorReleasesLoadOnce(t *testing.T) {
 			_, err := b.NewStream(endpoint.WithNodeID(t.Context(), 1), &grpc.StreamDesc{}, "/test")
 			require.ErrorIs(t, err, context.Canceled)
 			require.Zero(t, b.connections().connByNodeID[1].InFlight.Load())
+			require.Zero(t, b.inFlight.Load())
 		})
 	}
 }
@@ -2081,7 +2084,7 @@ func dialWhoAmI(tb testing.TB, balancer *Balancer, nodeID uint32) {
 func (b *Balancer) nextConn(ctx context.Context) (*balancerConn, error) {
 	c, _, err := b.acquireConn(ctx)
 	if err == nil {
-		c.InFlight.Add(-1)
+		b.releaseConn(c)
 	}
 
 	return c, err

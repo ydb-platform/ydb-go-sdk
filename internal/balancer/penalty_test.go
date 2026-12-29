@@ -94,17 +94,16 @@ func TestPenalizedNodesShareLoad(t *testing.T) {
 				selected, _, err := b.acquireConn(t.Context())
 				require.NoError(t, err)
 				require.NotSame(t, busy, selected, "penalty %d", kind)
-				selected.InFlight.Add(-1)
+				b.releaseConn(selected)
 			}
 			busy.InFlight.Store(0)
 		}
-		for range 10 {
-			_, _, err := b.acquireConn(t.Context())
-			require.NoError(t, err)
-		}
+		setLoad := holdRPCs(t, b)
+		setLoad(10)
 		for _, cc := range nodes {
-			require.EqualValues(t, 5, cc.InFlight.Swap(0))
+			require.EqualValues(t, 5, cc.InFlight.Load())
 		}
+		setLoad(0)
 	}
 }
 
