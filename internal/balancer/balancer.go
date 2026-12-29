@@ -214,7 +214,7 @@ func (b *Balancer) clusterDiscoveryAttempt(
 	if err != nil {
 		if hash.SupportsLongPolling() && errors.Is(ctx.Err(), context.DeadlineExceeded) &&
 			(errors.Is(err, context.DeadlineExceeded) || xerrors.IsTransportError(err, codes.DeadlineExceeded)) {
-			b.tryResize()
+			b.resize(true)
 
 			return hash, nil
 		}
@@ -521,10 +521,9 @@ func (b *Balancer) acquireConn(ctx context.Context) (c, pinned *balancerConn, er
 		return nil, nil, err
 	}
 	c.InFlight.Add(1)
-	if load := b.inFlight.Add(1); load >= initialActive*growLoad {
-		if s := b.connections(); s != nil && load >= int64(s.target)*growLoad && s.target < b.maxActive(s) {
-			b.tryResize()
-		}
+	load := b.inFlight.Add(1)
+	if s := b.connections(); s != nil && b.growthTarget(s, load) > s.target {
+		b.resize(false)
 	}
 
 	return c, pinned, nil
@@ -532,17 +531,7 @@ func (b *Balancer) acquireConn(ctx context.Context) (c, pinned *balancerConn, er
 
 func (b *Balancer) releaseConn(c *balancerConn) {
 	c.InFlight.Add(-1)
-	load := b.inFlight.Add(-1)
-	if load < initialActive*shrinkLoad {
-		return
-	}
-	// A burst between two discovery responses also restarts the quiet minute.
-	if s := b.connections(); s != nil && load+1 == int64(s.target)*shrinkLoad {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-
-		b.shrinkAt = b.discoveryConfig.Clock().Now().Add(time.Minute)
-	}
+	b.inFlight.Add(-1)
 }
 
 func (b *Balancer) selectConnection(ctx context.Context) (c, pinned *balancerConn, err error) {

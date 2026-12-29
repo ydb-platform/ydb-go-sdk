@@ -121,7 +121,7 @@ func (b *Balancer) makeConnectionsState(
 		s.active = previous.active
 		s.target = max(s.target, previous.target)
 	}
-	b.adjustTarget(s, now)
+	b.sampleLoad(s, now)
 	b.selectActive(s, now)
 
 	return s

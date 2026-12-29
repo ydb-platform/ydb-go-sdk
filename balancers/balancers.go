@@ -27,7 +27,8 @@ func SingleConn() policy.Policy {
 
 // WithMaxConnections caps the balancer's active set of discovered endpoints.
 // The set starts with up to two healthy endpoints and grows with concurrent RPCs.
-// Discovery gradually shrinks it after at least a minute of low load.
+// The set shrinks gradually if discovery samples show low load over at least
+// a minute. Brief spikes between samples can go unnoticed.
 // Healthy active endpoints are retained when possible. If an active
 // endpoint is penalized, the balancer tries to replace it from the last discovery response.
 //

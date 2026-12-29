@@ -33,24 +33,42 @@ func TestAdaptiveActiveSet(t *testing.T) {
 
 	slices.Reverse(nodes)
 	setLoad(59)
-	clock.Advance(50 * time.Second)
-	setLoad(60)
-	setLoad(59)
-	clock.Advance(10 * time.Second)
-	update()
-	require.Equal(t, peak, activeNodeIDs(b), "a brief return to 15 RPCs per node restarts the quiet minute")
-	clock.Advance(50 * time.Second)
-	update()
-	require.Len(t, activeNodeIDs(b), 3)
 	clock.Advance(time.Minute)
 	update()
-	require.Len(t, activeNodeIDs(b), 3, "59 RPCs still need three nodes")
+	require.Equal(t, peak, activeNodeIDs(b), "the first low sample starts the quiet minute")
+	setLoad(60)
+	clock.Advance(time.Minute)
+	update()
+	require.Equal(t, peak, activeNodeIDs(b))
+	setLoad(59)
+	clock.Advance(time.Minute)
+	update()
+	clock.Advance(59 * time.Second)
+	update()
+	require.Equal(t, peak, activeNodeIDs(b), "a sample at 15 RPCs per node resets the quiet minute")
+	setLoad(60)
+	setLoad(59)
+	clock.Advance(time.Second)
+	update()
+	require.Len(t, activeNodeIDs(b), 3, "a spike between samples does not reset the quiet minute")
 	setLoad(0)
+	clock.Advance(time.Minute)
+	update()
+	require.Len(t, activeNodeIDs(b), 3, "59 RPCs were above the low threshold for three nodes")
 	clock.Advance(time.Minute)
 	update()
 	require.Equal(t, initial, activeNodeIDs(b))
 	setLoad(50)
 	require.Equal(t, peak, activeNodeIDs(b))
+	update()
+	setLoad(99)
+	require.Len(t, activeNodeIDs(b), 4)
+	setLoad(100)
+	require.Len(t, activeNodeIDs(b), 6)
+	setLoad(50)
+	clock.Advance(time.Minute)
+	update()
+	require.Len(t, activeNodeIDs(b), 5, "only discovery samples reset the quiet minute")
 }
 
 func TestAdaptiveActiveSetWithLimit(t *testing.T) {
@@ -80,8 +98,14 @@ func TestAdaptiveActiveSetDuringLongPoll(t *testing.T) {
 	require.Len(t, activeNodeIDs(d.balancer), 4)
 	setLoad(0)
 	d.expire(poll, deadlines, time.Minute)
-	d.next("A")
+	poll = d.next("A")
+	require.Len(t, activeNodeIDs(d.balancer), 4)
+	d.expire(poll, deadlines, time.Minute)
+	poll = d.next("A")
 	require.Len(t, activeNodeIDs(d.balancer), 3)
+	d.expire(poll, deadlines, time.Minute)
+	d.next("A")
+	require.Len(t, activeNodeIDs(d.balancer), 2)
 }
 
 func TestSelectActiveEndpointsUnlimited(t *testing.T) {
@@ -281,24 +305,23 @@ func TestActiveExcludedPinDoesNotConsumeSelectionSlot(t *testing.T) {
 }
 
 func TestSelectActiveEndpointsDoesNotTreatPinnedOverflowAsSticky(t *testing.T) {
+	p := userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 2)
+	b, clock := newTestBalancerWithClock(t, config.New(config.WithBalancer(p)))
+	b.shuffle = noShuffle
 	endpoints := activeSetEndpoints(1, 2, 3, 4)
-	overflow := testBalancerConn(t, endpoints[0], false)
-	first := testBalancerConn(t, endpoints[1], false)
-	second := testBalancerConn(t, endpoints[2], false)
-	overflow.InFlight.Add(1)
-	b := &Balancer{
-		policy:  policy.WithMaxConnections(policy.Policy{}, 2),
-		shuffle: reverseShuffle,
-	}
-	previous := b.makeConnectionsState(nil, []*balancerConn{overflow, first, second}, time.Now())
-	require.Equal(t, []*balancerConn{second, first}, previous.active)
+	require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), endpoints, ""))
+	b.penalize(b.connections().connByNodeID[1], failurePenalty)
+	require.Equal(t, []uint32{2, 3}, activeNodeIDs(b))
 
-	selected, _ := selectActiveEndpoints(
-		t, previous,
-		endpoints, activeSetPriorities(endpoints), 2, noShuffle,
-	)
+	pin := endpoint.WithNodeID(t.Context(), 1, endpoint.WithFallback(false))
+	overflow, _, err := b.acquireConn(pin)
+	require.NoError(t, err)
+	defer b.releaseConn(overflow)
 
-	require.Equal(t, []endpoint.Endpoint{endpoints[2], endpoints[1]}, selected)
+	clock.Advance(5 * time.Second)
+	require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), endpoints, ""))
+	require.EqualValues(t, 1, b.connections().connByNodeID[1].InFlight.Load())
+	require.Equal(t, []uint32{2, 3}, activeNodeIDs(b))
 }
 
 func holdRPCs(t *testing.T, b *Balancer) func(int) {

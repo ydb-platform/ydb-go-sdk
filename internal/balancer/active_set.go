@@ -49,22 +49,43 @@ func (b *Balancer) maxActive(s *connectionsState) int {
 	return len(s.eligible)
 }
 
-func (b *Balancer) adjustTarget(s *connectionsState, now time.Time) {
-	load := b.inFlight.Load()
+func (b *Balancer) growthTarget(s *connectionsState, load int64) int {
 	limit := b.maxActive(s)
-	switch {
-	case load >= int64(s.target)*growLoad && s.target < limit:
-		s.target = min(limit, s.target+max(2, s.target/4))
-	case s.target > initialActive && load < int64(s.target)*shrinkLoad && !now.Before(b.shrinkAt):
-		s.target -= max(1, s.target/4)
-	default:
-		return
+	if load < int64(s.target)*growLoad || s.target >= limit {
+		return s.target
 	}
-	b.shrinkAt = now.Add(time.Minute)
+
+	return min(limit, s.target+max(2, s.target/4))
 }
 
-func (b *Balancer) tryResize() {
-	if !b.mu.TryLock() {
+func (s *connectionsState) lowLoad(load int64) bool {
+	return s.target > initialActive && load < int64(s.target)*shrinkLoad
+}
+
+func (b *Balancer) sampleLoad(s *connectionsState, now time.Time) {
+	load := b.inFlight.Load()
+	if !s.lowLoad(load) {
+		b.shrinkAt = time.Time{}
+		s.target = b.growthTarget(s, load)
+
+		return
+	}
+	if !b.shrinkAt.IsZero() {
+		if now.Before(b.shrinkAt) {
+			return
+		}
+		s.target -= max(1, s.target/4)
+	}
+	b.shrinkAt = now.Add(time.Minute)
+	if !s.lowLoad(load) {
+		b.shrinkAt = time.Time{}
+	}
+}
+
+func (b *Balancer) resize(discovery bool) {
+	if discovery {
+		b.mu.Lock()
+	} else if !b.mu.TryLock() {
 		return
 	}
 	defer b.mu.Unlock()
@@ -74,7 +95,11 @@ func (b *Balancer) tryResize() {
 	}
 	now := b.discoveryConfig.Clock().Now()
 	next := *current
-	b.adjustTarget(&next, now)
+	if discovery {
+		b.sampleLoad(&next, now)
+	} else {
+		next.target = b.growthTarget(current, b.inFlight.Load())
+	}
 	if next.target != current.target {
 		b.selectActive(&next, now)
 		b.connectionsState.Store(&next)
