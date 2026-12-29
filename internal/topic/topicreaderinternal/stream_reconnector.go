@@ -231,6 +231,8 @@ func (r *readerReconnector) Commit(
 // CloseWithError may be waiting for this loop. Wait only for cancellation
 // and let the same cancellation interrupt blocked stream I/O during shutdown.
 func (r *readerReconnector) stopFromLoop(reason error) {
+	// Even if a concurrent Close wins closeOnce, it must not drain a failed stream.
+	r.m.WithLock(func() { r.streamErr = reason })
 	go func() { _ = r.CloseWithError(r.background.Context(), reason) }()
 	<-r.background.Done()
 }
@@ -320,8 +322,8 @@ func (r *readerReconnector) reconnectionLoop(ctx context.Context) {
 		}
 
 		if request.reason != nil {
-			retryBackoff, stopRetryReason := r.decideRetry(
-				request.reason,
+			retryBackoff, stopRetryReason := topic.RetryDecision(
+				request.reason, r.retrySettings,
 				r.clock.Since(retriesStarted),
 			)
 			if stopRetryReason == nil {
@@ -432,19 +434,6 @@ func (r *readerReconnector) isRetriableError(err error) bool {
 	_, stopReason := topic.RetryDecision(err, r.retrySettings, 0)
 
 	return stopReason == nil
-}
-
-func (r *readerReconnector) decideRetry(err error, retriesDuration time.Duration) (
-	backoffType backoff.Backoff,
-	stopRetryReason error,
-) {
-	backoffType, stopRetryReason = topic.RetryDecision(err, r.retrySettings, retriesDuration)
-	if stopRetryReason != nil {
-		// Even if a concurrent Close wins closeOnce, it must not drain a failed stream.
-		r.m.WithLock(func() { r.streamErr = stopRetryReason })
-	}
-
-	return backoffType, stopRetryReason
 }
 
 func (r *readerReconnector) connectWithTimeout() (_ batchedStreamReader, _ context.CancelCauseFunc, err error) {

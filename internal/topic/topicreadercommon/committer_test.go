@@ -66,7 +66,7 @@ func TestWaitForSentCommitsRespectsCancellation(t *testing.T) {
 	session := newTestPartitionSession(ctx, 1)
 	committer := NewCommitterStopped(&trace.Topic{}, ctx, CommitModeAsync,
 		func(rawtopicreader.ClientMessage) error { return nil })
-	committer.TrackSentCommits = true
+	t.Cleanup(func() { require.NoError(t, committer.Close(ctx, nil)) })
 	require.NoError(t, committer.Commit(ctx, CommitRange{PartitionSession: session, CommitOffsetEnd: 1}))
 	require.NoError(t, committer.Flush())
 
@@ -84,7 +84,7 @@ func TestWaitForSentCommitsReturnsCancellationCause(t *testing.T) {
 	session := newTestPartitionSession(ctx, 1)
 	committer := NewCommitterStopped(&trace.Topic{}, ctx, CommitModeAsync,
 		func(rawtopicreader.ClientMessage) error { return nil })
-	committer.TrackSentCommits = true
+	t.Cleanup(func() { require.NoError(t, committer.Close(ctx, nil)) })
 	require.NoError(t, committer.Commit(ctx, CommitRange{PartitionSession: session, CommitOffsetEnd: 1}))
 	require.NoError(t, committer.Flush())
 
@@ -110,7 +110,7 @@ func TestWaitForSentCommitsReturnsSendError(t *testing.T) {
 
 			return sendErr
 		})
-	committer.TrackSentCommits = true
+	t.Cleanup(func() { require.NoError(t, committer.Close(ctx, nil)) })
 	require.NoError(t, committer.Commit(ctx, CommitRange{PartitionSession: session, CommitOffsetEnd: 1}))
 
 	// A graceful partition stop can flush independently of the commit loop.

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/big"
 	"reflect"
@@ -61,10 +62,11 @@ type topicStreamReaderImpl struct {
 	readConnectionID string
 	readerID         int64
 
-	m       xsync.RWMutex
-	err     error
-	started bool
-	closed  bool
+	m                 xsync.RWMutex
+	err               error
+	started           bool
+	closed            bool
+	hadPendingCommits bool
 
 	batchTxStorage *batchTxStorage
 }
@@ -183,7 +185,6 @@ func newTopicStreamReaderStopped(
 	res.committer = topicreadercommon.NewCommitterStopped(cfg.Trace, labeledContext, cfg.CommitMode, res.send)
 	res.committer.BufferTimeLagTrigger = cfg.CommitterBatchTimeLag
 	res.committer.BufferCountTrigger = cfg.CommitterBatchCounterTrigger
-	res.committer.TrackSentCommits = cfg.CommitMode == topicreadercommon.CommitModeAsync
 	res.freeBytes <- cfg.BufferSizeProtoBytes
 
 	res.batchTxStorage = newBatchTxStorage(cfg.Consumer)
@@ -691,9 +692,14 @@ func (r *topicStreamReaderImpl) readMessagesLoop(ctx context.Context) {
 		var serverMessage rawtopicreader.ServerMessage
 		serverMessage, err = r.stream.Recv()
 		if err != nil {
+			unknown := errors.Is(err, rawtopicreader.ErrUnexpectedMessageType)
+			if !unknown {
+				// Publish the final status before callbacks can race with a failed Send.
+				r.cancelRecv(err)
+			}
 			logCtx := r.cfg.BaseContext
 			gtrace.TopicOnReaderError(r.cfg.Trace, &logCtx, r.readConnectionID, err)
-			if errors.Is(err, rawtopicreader.ErrUnexpectedMessageType) {
+			if unknown {
 				gtrace.TopicOnReaderUnknownGrpcMessage(r.cfg.Trace, &logCtx, r.readConnectionID, err)
 				// new messages can be added to protocol, it must be backward compatible to old programs
 				// and skip message is safe
@@ -846,6 +852,29 @@ func (r *topicStreamReaderImpl) onReadResponse(msg *rawtopicreader.ReadResponse)
 	return nil
 }
 
+func (r *topicStreamReaderImpl) waitForSentCommits(ctx context.Context) error {
+	waitCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	stop := context.AfterFunc(r.recvCtx, func() { cancel(context.Cause(r.recvCtx)) })
+	defer stop()
+
+	err := r.committer.WaitForSentCommits(waitCtx)
+	if err == nil {
+		return r.ctx.Err()
+	}
+
+	return r.preferRecvError(err)
+}
+
+// gRPC can return EOF or cancellation from Send after Recv got the server status.
+func (r *topicStreamReaderImpl) preferRecvError(err error) error {
+	if cause := context.Cause(r.recvCtx); cause != nil && (errors.Is(err, io.EOF) || errors.Is(err, context.Canceled)) {
+		return cause
+	}
+
+	return err
+}
+
 func (r *topicStreamReaderImpl) CloseWithError(ctx context.Context, reason error) (closeErr error) {
 	logCtx := r.cfg.BaseContext
 	onDone := gtrace.TopicOnReaderClose(r.cfg.Trace, &logCtx, r.readConnectionID, reason)
@@ -854,21 +883,27 @@ func (r *topicStreamReaderImpl) CloseWithError(ctx context.Context, reason error
 	}()
 
 	isFirstClose := false
-	drain := errors.Is(reason, errReaderClosed) && r.committer.TrackSentCommits
+	async := r.cfg.CommitMode == topicreadercommon.CommitModeAsync
+	drain := async && errors.Is(reason, errReaderClosed)
 	r.m.WithLock(func() {
 		if r.closed {
+			if drain && r.hadPendingCommits {
+				closeErr = r.err
+			}
+
 			return
 		}
 		isFirstClose = true
 		r.closed = true
 
-		r.err = reason
+		r.err = r.preferRecvError(reason)
 		if !drain {
+			r.hadPendingCommits = async && r.committer.HasPendingCommits()
 			r.cancel()
 		}
 	})
 	if !isFirstClose {
-		return nil
+		return closeErr
 	}
 
 	if drain {
@@ -878,14 +913,7 @@ func (r *topicStreamReaderImpl) CloseWithError(ctx context.Context, reason error
 	}
 	closeErr = r.committer.Close(ctx, reason)
 	if drain && closeErr == nil {
-		waitCtx, cancel := context.WithCancelCause(ctx)
-		defer cancel(nil)
-		stop := context.AfterFunc(r.recvCtx, func() { cancel(context.Cause(r.recvCtx)) })
-		defer stop()
-		closeErr = r.committer.WaitForSentCommits(waitCtx)
-		if closeErr == nil {
-			closeErr = r.ctx.Err()
-		}
+		closeErr = r.waitForSentCommits(ctx)
 	}
 
 	batcherErr := r.batcher.Close(reason)
@@ -894,7 +922,7 @@ func (r *topicStreamReaderImpl) CloseWithError(ctx context.Context, reason error
 	}
 
 	streamCloseErr := r.stream.CloseWithCancel(r.cancel)
-	if drain && ctx.Err() != nil {
+	if drain && ctx.Err() != nil && (closeErr == nil || errors.Is(closeErr, context.Canceled)) {
 		closeErr = ctx.Err()
 	}
 	if closeErr == nil {

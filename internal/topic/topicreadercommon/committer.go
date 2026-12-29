@@ -41,7 +41,6 @@ func (m PublicCommitMode) CommitsEnabled() bool {
 type Committer struct {
 	BufferTimeLagTrigger time.Duration // 0 mean no additional time lag
 	BufferCountTrigger   int
-	TrackSentCommits     bool
 
 	send SendMessageToServerFunc
 	mode PublicCommitMode
@@ -90,26 +89,42 @@ func (c *Committer) Close(ctx context.Context, err error) error {
 	return c.backgroundWorker.Close(ctx, err)
 }
 
+// HasPendingCommits reports whether a live session still needs an acknowledgement.
+// Check before canceling the stream, which also expires its partition sessions.
+func (c *Committer) HasPendingCommits() bool {
+	c.m.Lock()
+	defer c.m.Unlock()
+
+	return slices.ContainsFunc(c.sent.Ranges, needsCommitAck) || slices.ContainsFunc(c.commits.Ranges, needsCommitAck)
+}
+
+func needsCommitAck(commit CommitRange) bool {
+	session := commit.PartitionSession
+	offset := session.CommittedOffset()
+
+	return session.Context().Err() == nil && commit.CommitOffsetStart <= offset && offset < commit.CommitOffsetEnd
+}
+
 // WaitForSentCommits waits for the contiguous prefix sent by Close and earlier flushes.
 func (c *Committer) WaitForSentCommits(ctx context.Context) error {
-	var sent []CommitRange
+	var sent CommitRanges
 	var sendErr error
 	// A partition stop may still be flushing after the commit loop has stopped.
 	c.flushM.WithLock(func() {
-		sent = slices.Clone(c.sent.Ranges)
+		sent.Ranges = slices.Clone(c.sent.Ranges)
 		sendErr = c.sendErr
 	})
 	if sendErr != nil {
 		return sendErr
 	}
 
-	for _, commit := range sent {
-		session := commit.PartitionSession
-		offset := session.CommittedOffset()
-		if session.Context().Err() != nil || offset < commit.CommitOffsetStart || offset >= commit.CommitOffsetEnd {
+	sent.Optimize()
+	for _, commit := range sent.Ranges {
+		if !needsCommitAck(commit) {
 			continue
 		}
 
+		session := commit.PartitionSession
 		waiter := newCommitWaiter(session, commit.CommitOffsetEnd)
 		c.m.WithLock(func() {
 			c.addWaiterNeedLock(waiter)
@@ -246,6 +261,23 @@ func (c *Committer) pushCommitsLoop(ctx context.Context) {
 	}
 }
 
+// Record the ranges before Send, which can itself trigger stream shutdown.
+// Compact only when more space is needed so gaps do not make every flush
+// rescan the entire history. The final snapshot is always sorted and merged.
+func (c *Committer) trackCommits(commits CommitRanges) {
+	if c.sent.Len()+commits.Len() > cap(c.sent.Ranges) {
+		c.sent.Ranges = slices.DeleteFunc(c.sent.Ranges, func(commit CommitRange) bool {
+			session := commit.PartitionSession
+
+			return session.Context().Err() != nil || commit.CommitOffsetEnd <= session.CommittedOffset()
+		})
+		c.sent.Optimize()
+		// Leave room for another batch even if compaction only removed a few ranges.
+		c.sent.Ranges = slices.Grow(c.sent.Ranges, max(c.sent.Len(), commits.Len()))
+	}
+	c.sent.AppendCommitRanges(commits.Ranges)
+}
+
 // Flush processes all pending commit operations by clearing the internal buffer,
 // optimizing the commit ranges, and sending them to the server.
 //
@@ -261,6 +293,9 @@ func (c *Committer) Flush() error {
 
 	c.m.WithLock(func() {
 		commits = c.commits
+		if c.mode == CommitModeAsync && commits.Len() != 0 {
+			c.trackCommits(commits)
+		}
 		c.commits = NewCommitRangesWithCapacity(commits.Len() * 2) //nolint:mnd
 		requests = c.requests
 		c.requests = nil
@@ -279,18 +314,8 @@ func (c *Committer) Flush() error {
 		&commits,
 	)
 	err := c.send(commits.ToRawMessage())
-	if c.TrackSentCommits {
-		if err != nil {
-			c.sendErr = err
-		} else {
-			c.sent.AppendCommitRanges(commits.Ranges)
-			c.sent.Ranges = slices.DeleteFunc(c.sent.Ranges, func(commit CommitRange) bool {
-				session := commit.PartitionSession
-
-				return session.Context().Err() != nil || commit.CommitOffsetEnd <= session.CommittedOffset()
-			})
-			c.sent.Optimize()
-		}
+	if c.mode == CommitModeAsync && err != nil {
+		c.sendErr = err
 	}
 	onDone(err)
 	for _, request := range requests {
