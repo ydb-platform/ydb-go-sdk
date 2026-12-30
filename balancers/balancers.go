@@ -25,9 +25,11 @@ func SingleConn() policy.Policy {
 	return policy.SingleConn()
 }
 
-// WithMaxConnections limits the number of discovered endpoints kept in the
-// balancer's active connection set. The limit is sticky across discovery
-// updates: healthy active endpoints are retained when possible. If an active
+// WithMaxConnections caps the balancer's active set of discovered endpoints.
+// The set starts with up to two healthy endpoints and grows with concurrent RPCs.
+// The set shrinks gradually if discovery samples show low load over at least
+// a minute. Brief spikes between samples can go unnoticed.
+// Healthy active endpoints are retained when possible. If an active
 // endpoint is penalized, the balancer tries to replace it from the last discovery response.
 //
 // [WithNodeID] can select an endpoint outside the active set. The driver

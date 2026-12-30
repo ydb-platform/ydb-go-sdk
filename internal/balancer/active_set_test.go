@@ -1,6 +1,7 @@
 package balancer
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -11,6 +12,140 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/balancer/policy"
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/endpoint"
 )
+
+func TestAdaptiveActiveSet(t *testing.T) {
+	b, clock := newTestBalancerWithClock(t, config.New())
+	nodes := activeSetEndpoints(1, 2, 3, 4, 5, 6)
+	update := func() {
+		t.Helper()
+		require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), nodes, ""))
+	}
+	update()
+	initial := activeNodeIDs(b)
+	require.Len(t, initial, 2)
+	setLoad := holdRPCs(t, b)
+	setLoad(49)
+	require.Equal(t, initial, activeNodeIDs(b))
+	setLoad(50)
+	peak := activeNodeIDs(b)
+	require.Len(t, peak, 4)
+	require.Subset(t, peak, initial)
+
+	slices.Reverse(nodes)
+	setLoad(59)
+	clock.Advance(time.Minute)
+	update()
+	require.Equal(t, peak, activeNodeIDs(b), "the first low sample starts the quiet minute")
+	setLoad(60)
+	clock.Advance(time.Minute)
+	update()
+	require.Equal(t, peak, activeNodeIDs(b))
+	setLoad(59)
+	clock.Advance(time.Minute)
+	update()
+	clock.Advance(59 * time.Second)
+	update()
+	require.Equal(t, peak, activeNodeIDs(b), "a sample at 15 RPCs per node resets the quiet minute")
+	setLoad(60)
+	setLoad(59)
+	clock.Advance(time.Second)
+	update()
+	require.Len(t, activeNodeIDs(b), 3, "a spike between samples does not reset the quiet minute")
+	setLoad(0)
+	clock.Advance(time.Minute)
+	update()
+	require.Len(t, activeNodeIDs(b), 3, "59 RPCs were above the low threshold for three nodes")
+	clock.Advance(time.Minute)
+	update()
+	require.Equal(t, initial, activeNodeIDs(b))
+	setLoad(50)
+	require.Equal(t, peak, activeNodeIDs(b))
+	update()
+	setLoad(99)
+	require.Len(t, activeNodeIDs(b), 4)
+	setLoad(100)
+	require.Len(t, activeNodeIDs(b), 6)
+	setLoad(50)
+	clock.Advance(time.Minute)
+	update()
+	require.Len(t, activeNodeIDs(b), 5, "only discovery samples reset the quiet minute")
+}
+
+func TestAdaptiveActiveSetAfterSlowFailures(t *testing.T) {
+	b, clock := newTestBalancerWithClock(t, config.New())
+	b.shuffle = noShuffle
+	nodes := activeSetEndpoints(1, 2, 3, 4)
+	require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), nodes, ""))
+	require.Equal(t, []uint32{1, 2}, activeNodeIDs(b))
+
+	clock.Advance(6 * time.Second)
+	b.penalize(b.connections().connByNodeID[1], failurePenalty)
+	require.Equal(t, []uint32{2, 3}, activeNodeIDs(b))
+	clock.Advance(6 * time.Second)
+	require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), nodes, ""))
+	b.penalize(b.connections().connByNodeID[2], failurePenalty)
+	require.ElementsMatch(t, []uint32{3, 4}, activeNodeIDs(b))
+}
+
+func TestAdaptiveActiveSetAddsNewSpares(t *testing.T) {
+	b, clock := newTestBalancerWithClock(t, config.New())
+	nodes := activeSetEndpoints(1, 2, 3, 4, 5, 6)
+	b.shuffle = noShuffle
+	require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), nodes[:4], ""))
+	b.shuffle = reverseShuffle
+	require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), nodes, ""))
+	require.ElementsMatch(t, []uint32{1, 2}, activeNodeIDs(b))
+
+	setLoad := holdRPCs(t, b)
+	setLoad(60)
+	require.ElementsMatch(t, []uint32{1, 2, 5, 6}, activeNodeIDs(b))
+	setLoad(0)
+	slices.Reverse(nodes)
+	for range 3 {
+		clock.Advance(time.Minute)
+		require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), nodes, ""))
+	}
+	require.Len(t, activeNodeIDs(b), 2)
+	setLoad(60)
+	require.ElementsMatch(t, []uint32{1, 2, 5, 6}, activeNodeIDs(b))
+}
+
+func TestAdaptiveActiveSetWithLimit(t *testing.T) {
+	p := userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 3)
+	b, clock := newTestBalancerWithClock(t, config.New(config.WithBalancer(p)))
+	b.shuffle = noShuffle
+	nodes := activeSetEndpoints(1, 2, 3, 4, 5)
+	require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), nodes, ""))
+	require.Equal(t, []uint32{1, 2}, activeNodeIDs(b))
+
+	setLoad := holdRPCs(t, b)
+	setLoad(100)
+	require.Equal(t, []uint32{1, 2, 3}, activeNodeIDs(b))
+	b.penalize(b.connections().connByNodeID[1], failurePenalty)
+	require.Equal(t, []uint32{2, 3, 4}, activeNodeIDs(b))
+	clock.Advance(time.Minute)
+	require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), nodes, ""))
+	require.Equal(t, []uint32{2, 3, 4}, activeNodeIDs(b))
+}
+
+func TestAdaptiveActiveSetDuringLongPoll(t *testing.T) {
+	deadlines, opt := discoveryDeadlines()
+	d := newDiscoveryTestWithNodes(t, time.Minute, "A", []uint32{1, 2, 3, 4}, opt)
+	poll := d.next("A")
+	setLoad := holdRPCs(t, d.balancer)
+	setLoad(50)
+	require.Len(t, activeNodeIDs(d.balancer), 4)
+	setLoad(0)
+	d.expire(poll, deadlines, time.Minute)
+	poll = d.next("A")
+	require.Len(t, activeNodeIDs(d.balancer), 4)
+	d.expire(poll, deadlines, time.Minute)
+	poll = d.next("A")
+	require.Len(t, activeNodeIDs(d.balancer), 3)
+	d.expire(poll, deadlines, time.Minute)
+	d.next("A")
+	require.Len(t, activeNodeIDs(d.balancer), 2)
+}
 
 func TestSelectActiveEndpointsUnlimited(t *testing.T) {
 	preferred := endpoint.New("preferred", endpoint.WithID(1), endpoint.WithLocation("local"))
@@ -40,7 +175,7 @@ func TestSelectActiveEndpointsUnlimited(t *testing.T) {
 	b.penalize(all[0], failurePenalty)
 	require.Same(t, all[2], b.connections().Next())
 	require.Same(t, all[0], current.Next(), "the previous snapshot is immutable")
-	b.refresh(b.connections(), all[0].penalty.Load().until)
+	b.refresh(b.connections(), all[0].penalty.Load().until, nil)
 	require.Same(t, all[0], b.connections().Next())
 
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{fallback, excluded}, "local"))
@@ -209,24 +344,42 @@ func TestActiveExcludedPinDoesNotConsumeSelectionSlot(t *testing.T) {
 }
 
 func TestSelectActiveEndpointsDoesNotTreatPinnedOverflowAsSticky(t *testing.T) {
+	p := userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 2)
+	b, clock := newTestBalancerWithClock(t, config.New(config.WithBalancer(p)))
+	b.shuffle = noShuffle
 	endpoints := activeSetEndpoints(1, 2, 3, 4)
-	overflow := testBalancerConn(t, endpoints[0], false)
-	first := testBalancerConn(t, endpoints[1], false)
-	second := testBalancerConn(t, endpoints[2], false)
-	overflow.InFlight.Add(1)
-	b := &Balancer{
-		policy:  policy.WithMaxConnections(policy.Policy{}, 2),
-		shuffle: reverseShuffle,
+	require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), endpoints, ""))
+	b.penalize(b.connections().connByNodeID[1], failurePenalty)
+	require.Equal(t, []uint32{2, 3}, activeNodeIDs(b))
+
+	pin := endpoint.WithNodeID(t.Context(), 1, endpoint.WithFallback(false))
+	overflow, _, err := b.acquireConn(pin)
+	require.NoError(t, err)
+	defer b.releaseConn(overflow)
+
+	clock.Advance(5 * time.Second)
+	require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), endpoints, ""))
+	require.EqualValues(t, 1, b.connections().connByNodeID[1].InFlight.Load())
+	require.Equal(t, []uint32{2, 3}, activeNodeIDs(b))
+}
+
+func holdRPCs(t *testing.T, b *Balancer) func(int) {
+	var held []*balancerConn
+	setLoad := func(n int) {
+		t.Helper()
+		for len(held) < n {
+			cc, _, err := b.acquireConn(t.Context())
+			require.NoError(t, err)
+			held = append(held, cc)
+		}
+		for _, cc := range held[n:] {
+			b.releaseConn(cc)
+		}
+		held = held[:n]
 	}
-	previous := b.makeConnectionsState(nil, []*balancerConn{overflow, first, second}, time.Now())
-	require.Equal(t, []*balancerConn{second, first}, previous.active)
+	t.Cleanup(func() { setLoad(0) })
 
-	selected, _ := selectActiveEndpoints(
-		t, previous,
-		endpoints, activeSetPriorities(endpoints), 2, noShuffle,
-	)
-
-	require.Equal(t, endpoints[1:3], selected)
+	return setLoad
 }
 
 func selectActiveEndpoints(
@@ -248,6 +401,8 @@ func selectActiveEndpoints(
 	}
 	b := &Balancer{policy: policy.WithMaxConnections(policy.Policy{}, limit), shuffle: shuffle}
 	current := b.makeConnectionsState(previous, connections, time.Now())
+	current.target = limit
+	b.selectActive(current, time.Now())
 	var selected []endpoint.Endpoint
 	var selectedPriorities []policy.EndpointPriority
 	for _, cc := range current.active {

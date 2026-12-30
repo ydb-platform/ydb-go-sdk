@@ -85,6 +85,7 @@ type connectionsState struct {
 	connByNodeID map[uint32]*balancerConn
 	intN         func(int) int
 	eligible     []*balancerConn
+	target       int
 	active       []*balancerConn
 	candidates   []*balancerConn
 	expires      time.Time
@@ -114,10 +115,13 @@ func (b *Balancer) makeConnectionsState(
 		s.connByNodeID[key.NodeID] = selected
 	}
 
-	b.orderEndpoints(s)
+	b.orderEndpoints(s, previous)
+	s.target = initialActive
 	if previous != nil {
 		s.active = previous.active
+		s.target = max(s.target, previous.target)
 	}
+	b.sampleLoad(s, now)
 	b.selectActive(s, now)
 
 	return s

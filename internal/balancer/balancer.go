@@ -80,10 +80,12 @@ type Balancer struct {
 	// An empty snapshot means the balancer is open with no endpoints. Nil means closed.
 	connectionsState atomic.Pointer[connectionsState]
 	shuffle          func(int, func(int, int))
+	inFlight         atomic.Int64 // Local to this balancer, even when drivers share a channel pool.
 
-	// mu serializes discovery, penalty assignment and shutdown.
+	// mu serializes discovery, resizing, penalty assignment and shutdown.
 	mu         sync.Mutex
 	penaltySeq uint64
+	shrinkAt   time.Time
 }
 
 func (b *Balancer) clusterDiscovery(ctx context.Context) error {
@@ -212,6 +214,8 @@ func (b *Balancer) clusterDiscoveryAttempt(
 	if err != nil {
 		if hash.SupportsLongPolling() && errors.Is(ctx.Err(), context.DeadlineExceeded) &&
 			(errors.Is(err, context.DeadlineExceeded) || xerrors.IsTransportError(err, codes.DeadlineExceeded)) {
+			b.resize(true)
+
 			return hash, nil
 		}
 
@@ -422,7 +426,7 @@ func (b *Balancer) Invoke(
 	opts ...grpc.CallOption,
 ) error {
 	return b.wrapCall(ctx, func(ctx context.Context, cc *balancerConn) error {
-		defer cc.InFlight.Add(-1)
+		defer b.releaseConn(cc)
 
 		return cc.Invoke(ctx, method, args, reply, opts...)
 	})
@@ -436,7 +440,7 @@ func (b *Balancer) NewStream(
 ) (grpc.ClientStream, error) {
 	var stream grpc.ClientStream
 	if err := b.wrapCall(ctx, func(ctx context.Context, cc *balancerConn) error {
-		finish := sync.OnceFunc(func() { cc.InFlight.Add(-1) })
+		finish := sync.OnceFunc(func() { b.releaseConn(cc) })
 		inner, err := cc.NewStream(ctx, desc, method, append(opts, grpc.OnFinish(func(error) {
 			finish()
 		}))...)
@@ -517,8 +521,17 @@ func (b *Balancer) acquireConn(ctx context.Context) (c, pinned *balancerConn, er
 		return nil, nil, err
 	}
 	c.InFlight.Add(1)
+	load := b.inFlight.Add(1)
+	if s := b.connections(); s != nil && b.growthTarget(s, load) > s.target {
+		b.resize(false)
+	}
 
 	return c, pinned, nil
+}
+
+func (b *Balancer) releaseConn(c *balancerConn) {
+	c.InFlight.Add(-1)
+	b.inFlight.Add(-1)
 }
 
 func (b *Balancer) selectConnection(ctx context.Context) (c, pinned *balancerConn, err error) {
@@ -546,7 +559,7 @@ func (b *Balancer) selectConnection(ctx context.Context) (c, pinned *balancerCon
 		now := b.discoveryConfig.Clock().Now()
 		if !now.Before(state.expires) && b.mu.TryLock() {
 			if state == b.connections() {
-				state = b.refresh(state, now)
+				state = b.refresh(state, now, nil)
 			}
 			b.mu.Unlock()
 		}
@@ -559,9 +572,12 @@ func (b *Balancer) selectConnection(ctx context.Context) (c, pinned *balancerCon
 	return c, pinned, nil
 }
 
-func (b *Balancer) refresh(current *connectionsState, now time.Time) *connectionsState {
+func (b *Balancer) refresh(current *connectionsState, now time.Time, penalized *balancerConn) *connectionsState {
 	next := *current
 	b.selectActive(&next, now)
+	if penalized != nil && !next.canRotate && !slices.Contains(next.active, penalized) {
+		next.moveToBack(penalized)
+	}
 	b.connectionsState.Store(&next)
 
 	return &next
@@ -584,6 +600,6 @@ func (b *Balancer) penalize(cc *balancerConn, kind penaltyKind) {
 	previous := current.penalize(kind, now, b.penaltySeq)
 	rotate := kind == previous && s.canRotate
 	if (kind > previous || rotate) && slices.Contains(s.active, current) {
-		b.refresh(s, now)
+		b.refresh(s, now, current)
 	}
 }
