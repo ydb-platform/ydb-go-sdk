@@ -559,7 +559,7 @@ func (b *Balancer) selectConnection(ctx context.Context) (c, pinned *balancerCon
 		now := b.discoveryConfig.Clock().Now()
 		if !now.Before(state.expires) && b.mu.TryLock() {
 			if state == b.connections() {
-				state = b.refresh(state, now)
+				state = b.refresh(state, now, nil)
 			}
 			b.mu.Unlock()
 		}
@@ -572,9 +572,12 @@ func (b *Balancer) selectConnection(ctx context.Context) (c, pinned *balancerCon
 	return c, pinned, nil
 }
 
-func (b *Balancer) refresh(current *connectionsState, now time.Time) *connectionsState {
+func (b *Balancer) refresh(current *connectionsState, now time.Time, penalized *balancerConn) *connectionsState {
 	next := *current
 	b.selectActive(&next, now)
+	if penalized != nil && !next.canRotate && !slices.Contains(next.active, penalized) {
+		next.moveToBack(penalized)
+	}
 	b.connectionsState.Store(&next)
 
 	return &next
@@ -597,6 +600,6 @@ func (b *Balancer) penalize(cc *balancerConn, kind penaltyKind) {
 	previous := current.penalize(kind, now, b.penaltySeq)
 	rotate := kind == previous && s.canRotate
 	if (kind > previous || rotate) && slices.Contains(s.active, current) {
-		b.refresh(s, now)
+		b.refresh(s, now, current)
 	}
 }

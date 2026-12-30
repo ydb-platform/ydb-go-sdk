@@ -187,7 +187,7 @@ func TestReplacePenalizedNodeWithinSameTier(t *testing.T) {
 		require.Equal(t, nodes[3].penalty.Load().until, nodes[0].penalty.Load().until)
 		require.ElementsMatch(t, []uint32{2, 4}, activeNodeIDs(b))
 		clock.Advance(clock.Until(firstExpiry))
-		b.refresh(b.connections(), clock.Now())
+		b.refresh(b.connections(), clock.Now(), nil)
 		require.ElementsMatch(t, []uint32{2, 4}, activeNodeIDs(b))
 		b.shuffle = reverseShuffle
 		require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), endpoints, ""))

@@ -1859,7 +1859,7 @@ func benchmarkNextConn(b *testing.B, nodeCount, penalizedCount int, balancerOpti
 		connections[i].penalty.Store(&penalty{kind: failurePenalty, until: time.Now().Add(time.Hour)})
 	}
 	current := balancer.connections()
-	balancer.refresh(current, time.Now())
+	balancer.refresh(current, time.Now(), nil)
 	for range nodeCount {
 		if _, err = balancer.nextConn(ctx); err != nil {
 			b.Fatal(err)

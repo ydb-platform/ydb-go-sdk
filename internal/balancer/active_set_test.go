@@ -71,6 +71,45 @@ func TestAdaptiveActiveSet(t *testing.T) {
 	require.Len(t, activeNodeIDs(b), 5, "only discovery samples reset the quiet minute")
 }
 
+func TestAdaptiveActiveSetAfterSlowFailures(t *testing.T) {
+	b, clock := newTestBalancerWithClock(t, config.New())
+	b.shuffle = noShuffle
+	nodes := activeSetEndpoints(1, 2, 3, 4)
+	require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), nodes, ""))
+	require.Equal(t, []uint32{1, 2}, activeNodeIDs(b))
+
+	clock.Advance(6 * time.Second)
+	b.penalize(b.connections().connByNodeID[1], failurePenalty)
+	require.Equal(t, []uint32{2, 3}, activeNodeIDs(b))
+	clock.Advance(6 * time.Second)
+	require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), nodes, ""))
+	b.penalize(b.connections().connByNodeID[2], failurePenalty)
+	require.ElementsMatch(t, []uint32{3, 4}, activeNodeIDs(b))
+}
+
+func TestAdaptiveActiveSetAddsNewSpares(t *testing.T) {
+	b, clock := newTestBalancerWithClock(t, config.New())
+	nodes := activeSetEndpoints(1, 2, 3, 4, 5, 6)
+	b.shuffle = noShuffle
+	require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), nodes[:4], ""))
+	b.shuffle = reverseShuffle
+	require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), nodes, ""))
+	require.ElementsMatch(t, []uint32{1, 2}, activeNodeIDs(b))
+
+	setLoad := holdRPCs(t, b)
+	setLoad(60)
+	require.ElementsMatch(t, []uint32{1, 2, 5, 6}, activeNodeIDs(b))
+	setLoad(0)
+	slices.Reverse(nodes)
+	for range 3 {
+		clock.Advance(time.Minute)
+		require.NoError(t, b.applyDiscoveredEndpoints(t.Context(), nodes, ""))
+	}
+	require.Len(t, activeNodeIDs(b), 2)
+	setLoad(60)
+	require.ElementsMatch(t, []uint32{1, 2, 5, 6}, activeNodeIDs(b))
+}
+
 func TestAdaptiveActiveSetWithLimit(t *testing.T) {
 	p := userBalancers.WithMaxConnections(userBalancers.RandomChoice(), 3)
 	b, clock := newTestBalancerWithClock(t, config.New(config.WithBalancer(p)))
@@ -136,7 +175,7 @@ func TestSelectActiveEndpointsUnlimited(t *testing.T) {
 	b.penalize(all[0], failurePenalty)
 	require.Same(t, all[2], b.connections().Next())
 	require.Same(t, all[0], current.Next(), "the previous snapshot is immutable")
-	b.refresh(b.connections(), all[0].penalty.Load().until)
+	b.refresh(b.connections(), all[0].penalty.Load().until, nil)
 	require.Same(t, all[0], b.connections().Next())
 
 	require.NoError(t, b.applyDiscoveredEndpoints(ctx, []endpoint.Endpoint{fallback, excluded}, "local"))

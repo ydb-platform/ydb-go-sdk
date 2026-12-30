@@ -13,31 +13,47 @@ const (
 )
 
 func (b *Balancer) orderEndpoints(s, previous *connectionsState) {
-	// Keep the order of spare nodes so repeated peaks reuse the same channels.
-	if previous != nil {
-		for _, old := range previous.eligible {
-			if cc := s.byKey(old.priority.Key); cc != nil && !cc.priority.Excluded {
+	seen := make(map[*balancerConn]bool, len(s.connByKey))
+	add := func(nodes []*balancerConn) {
+		for _, node := range nodes {
+			if cc := s.byKey(node.priority.Key); cc != nil && !cc.priority.Excluded && !seen[cc] {
+				seen[cc] = true
 				s.eligible = append(s.eligible, cc)
 			}
 		}
 	}
-	retained := len(s.eligible)
-	for _, cc := range s.discovered {
-		if cc.priority.Excluded || s.byKey(cc.priority.Key) != cc {
-			continue
-		}
-		if old := previous.byKey(cc.priority.Key); old == nil || old.priority.Excluded {
-			s.eligible = append(s.eligible, cc)
-		}
+	active := 0
+	if previous != nil {
+		add(previous.active)
+		active = len(s.eligible)
+		add(previous.eligible)
 	}
-	if added := s.eligible[retained:]; len(added) > 1 && len(s.eligible) > initialActive {
-		b.shuffle(len(added), func(i, j int) {
-			added[i], added[j] = added[j], added[i]
+	retained := len(s.eligible)
+	add(s.discovered)
+	// Keep the spare order between peaks until new nodes join the pool.
+	if len(s.eligible) > retained && len(s.eligible) > initialActive {
+		spare := s.eligible[active:]
+		b.shuffle(len(spare), func(i, j int) {
+			spare[i], spare[j] = spare[j], spare[i]
 		})
 	}
 	slices.SortStableFunc(s.eligible, func(a, b *balancerConn) int {
 		return cmp.Compare(a.priority.Priority, b.priority.Priority)
 	})
+}
+
+// A slow failure can outlast the previous penalty. Try the other spares first.
+func (s *connectionsState) moveToBack(cc *balancerConn) {
+	i := slices.Index(s.eligible, cc)
+	last := i
+	for last+1 < len(s.eligible) && s.eligible[last+1].priority.Priority == cc.priority.Priority {
+		last++
+	}
+	if last > i {
+		s.eligible = slices.Clone(s.eligible)
+		copy(s.eligible[i:last], s.eligible[i+1:last+1])
+		s.eligible[last] = cc
+	}
 }
 
 func (b *Balancer) maxActive(s *connectionsState) int {
