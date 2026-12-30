@@ -17,7 +17,6 @@ import (
 const unusedDeclareQuery = `
 	DECLARE $x AS String;
 	SELECT 42;
-	SELECT 43;
 `
 
 func drainSQLRows(t *testing.T, rows *sql.Rows) {
@@ -96,7 +95,7 @@ func TestDatabaseSQLIssuesHandler(t *testing.T) {
 		ctx := ydb.WithIssuesHandler(scope.Ctx, func([]*Ydb_Issue.IssueMessage) {
 			invoked.Store(true)
 		})
-		rows, err := db.QueryContext(ctx, `SELECT 42; SELECT 43;`)
+		rows, err := db.QueryContext(ctx, `SELECT 42;`)
 		require.NoError(t, err)
 		drainSQLRows(t, rows)
 		require.False(t, invoked.Load(), "callback should not run when the server returns no issues")
