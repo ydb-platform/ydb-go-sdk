@@ -139,7 +139,7 @@ func (e *transportError) BackoffType() backoff.Type {
 func IsNonRetryableTransportError(err error) bool {
 	transport := TransportError(err)
 
-	return transport != nil && transport.Type() == TypeNonRetryable
+	return transport != nil && (transport.Type() == TypeNonRetryable || transport.Type() == TypeUndefined)
 }
 
 // IsTransportError reports whether err is transportError with given grpc codes

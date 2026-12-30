@@ -478,6 +478,14 @@ func TestConnWrappedRPCErrors(t *testing.T) {
 			retryable: true,
 		},
 		{
+			name:   "OutOfRange",
+			rpcErr: grpcStatus.Error(grpcCodes.OutOfRange, "permanent failure"),
+		},
+		{
+			name:   "InvalidArgument",
+			rpcErr: grpcStatus.Error(grpcCodes.InvalidArgument, "invalid argument"),
+		},
+		{
 			name:   "UnavailableAfterSendAndCancellation",
 			rpcErr: grpcStatus.Error(grpcCodes.Unavailable, "transport failed"),
 			cancel: true,
