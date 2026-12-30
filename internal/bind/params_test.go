@@ -1717,6 +1717,57 @@ func TestUnsupportedNullType(t *testing.T) {
 	}
 }
 
+func TestToValueIntBounds(t *testing.T) {
+	type (
+		namedInt  int
+		namedUint uint
+	)
+
+	for _, tt := range []struct {
+		src any
+		dst value.Value
+	}{
+		{src: math.MaxInt32, dst: value.Int32Value(math.MaxInt32)},
+		{src: math.MinInt32, dst: value.Int32Value(math.MinInt32)},
+		{src: uint(math.MaxUint32), dst: value.Uint32Value(math.MaxUint32)},
+		{src: namedInt(math.MinInt32), dst: value.Int32Value(math.MinInt32)},
+		{src: int64(math.MaxInt32 + 1), dst: value.Int64Value(math.MaxInt32 + 1)},
+		{src: uint64(math.MaxUint32 + 1), dst: value.Uint64Value(math.MaxUint32 + 1)},
+	} {
+		got, err := toValue(tt.src)
+		require.NoError(t, err, "%T(%v)", tt.src, tt.src)
+		require.Equal(t, tt.dst, got, "%T(%v)", tt.src, tt.src)
+	}
+
+	if math.MaxInt == math.MaxInt32 {
+		t.Skip("int and uint have 32 bits")
+	}
+
+	// Variables, because the constants do not compile for a 32-bit int.
+	above, below, unsigned := int64(math.MaxInt32+1), int64(math.MinInt32-1), uint64(math.MaxUint32+1)
+	tooBig, tooSmall, tooBigUnsigned := int(above), int(below), uint(unsigned)
+
+	for _, src := range []any{
+		tooBig,
+		tooSmall,
+		tooBigUnsigned,
+		&tooBig,
+		&tooBigUnsigned,
+		namedInt(tooBig),
+		namedUint(tooBigUnsigned),
+		sql.Null[int]{V: tooBig, Valid: true},
+		sql.Null[uint]{V: tooBigUnsigned, Valid: true},
+		[]int{1, tooBig},
+		map[string]int{"a": tooSmall},
+		struct {
+			A uint `sql:"a"`
+		}{A: tooBigUnsigned},
+	} {
+		_, err := toValue(src)
+		require.ErrorIs(t, err, errIntOverflow, "%T(%v)", src, src)
+	}
+}
+
 func TestSQLNullListUnsupportedValue(t *testing.T) {
 	_, err := toValue([]*sql.Null[[]any]{{V: []any{"x"}, Valid: true}, nil})
 	require.Error(t, err)
