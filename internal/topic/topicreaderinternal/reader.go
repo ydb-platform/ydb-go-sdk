@@ -91,12 +91,24 @@ func NewReader(
 	readerID := topicreadercommon.NextReaderID()
 
 	readerConnector := func(ctx context.Context) (batchedStreamReader, error) {
+		ctx, cancel := context.WithCancel(ctx)
 		stream, err := connector(ctx, readerID, cfg.Trace)
 		if err != nil {
+			cancel()
+
 			return nil, err
 		}
 
-		return newTopicStreamReader(client, readerID, stream, cfg.topicStreamReaderConfig)
+		reader, err := newTopicStreamReader(client, readerID, stream, cfg.topicStreamReaderConfig)
+		if err != nil {
+			cancel()
+
+			return nil, err
+		}
+		// CloseSend does not unblock Recv if the server keeps its side open.
+		context.AfterFunc(reader.recvCtx, cancel)
+
+		return reader, nil
 	}
 
 	reader := newReaderReconnector(

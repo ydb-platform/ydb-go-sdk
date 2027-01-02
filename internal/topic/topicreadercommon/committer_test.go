@@ -61,6 +61,73 @@ func TestCommitterCommit(t *testing.T) {
 	})
 }
 
+func TestWaitForSentCommitsRespectsCancellation(t *testing.T) {
+	ctx := xtest.Context(t)
+	session := newTestPartitionSession(ctx, 1)
+	committer := NewCommitterStopped(&trace.Topic{}, ctx, CommitModeAsync,
+		func(rawtopicreader.ClientMessage) error { return nil })
+	t.Cleanup(func() { require.NoError(t, committer.Close(ctx, nil)) })
+	require.NoError(t, committer.Commit(ctx, CommitRange{PartitionSession: session, CommitOffsetEnd: 1}))
+	require.NoError(t, committer.Flush())
+
+	waitCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	require.ErrorIs(t, committer.WaitForSentCommits(waitCtx), context.Canceled)
+	require.Empty(t, committer.waiters)
+
+	session.SetCommittedOffsetForward(1)
+	require.NoError(t, committer.WaitForSentCommits(waitCtx))
+}
+
+func TestWaitForSentCommitsReturnsCancellationCause(t *testing.T) {
+	ctx := xtest.Context(t)
+	session := newTestPartitionSession(ctx, 1)
+	committer := NewCommitterStopped(&trace.Topic{}, ctx, CommitModeAsync,
+		func(rawtopicreader.ClientMessage) error { return nil })
+	t.Cleanup(func() { require.NoError(t, committer.Close(ctx, nil)) })
+	require.NoError(t, committer.Commit(ctx, CommitRange{PartitionSession: session, CommitOffsetEnd: 1}))
+	require.NoError(t, committer.Flush())
+
+	waitCtx, cancel := context.WithCancelCause(ctx)
+	recvErr := errors.New("read stream failed")
+	cancel(recvErr)
+
+	require.ErrorIs(t, committer.WaitForSentCommits(waitCtx), recvErr)
+
+	session.Close()
+	require.NoError(t, committer.WaitForSentCommits(waitCtx))
+}
+
+func TestWaitForSentCommitsReturnsSendError(t *testing.T) {
+	ctx := xtest.Context(t)
+	session := newTestPartitionSession(ctx, 1)
+	sendErr := errors.New("commit send failed")
+	sending, release := make(chan struct{}), make(chan struct{})
+	committer := NewCommitterStopped(&trace.Topic{}, ctx, CommitModeAsync,
+		func(rawtopicreader.ClientMessage) error {
+			close(sending)
+			<-release
+
+			return sendErr
+		})
+	t.Cleanup(func() { require.NoError(t, committer.Close(ctx, nil)) })
+	require.NoError(t, committer.Commit(ctx, CommitRange{PartitionSession: session, CommitOffsetEnd: 1}))
+
+	// A graceful partition stop can flush independently of the commit loop.
+	waitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		defer cancel()
+		_ = committer.Flush()
+	}()
+	<-sending
+	close(release)
+	require.ErrorIs(t, committer.WaitForSentCommits(waitCtx), sendErr)
+
+	session.Close()
+	require.ErrorIs(t, committer.WaitForSentCommits(ctx), sendErr)
+}
+
 func TestCommitterFlushWaitsForConcurrentFlush(t *testing.T) {
 	ctx := xtest.Context(t)
 	sendStarted := make(chan struct{})

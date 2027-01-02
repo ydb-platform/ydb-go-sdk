@@ -1,6 +1,7 @@
 package topicreadercommon
 
 import (
+	"context"
 	"sync"
 
 	"github.com/ydb-platform/ydb-go-sdk/v3/internal/grpcwrapper/rawtopic/rawtopicreader"
@@ -52,6 +53,20 @@ func (s *SyncedStream) Send(msg rawtopicreader.ClientMessage) error {
 func (s *SyncedStream) CloseSend() error {
 	s.m.Lock()
 	defer s.m.Unlock()
+
+	return s.stream.CloseSend()
+}
+
+// CloseWithCancel half-closes the stream before canceling Recv. If Send
+// is still in progress, cancel it first so it can release the lock.
+func (s *SyncedStream) CloseWithCancel(cancel context.CancelFunc) error {
+	if !s.m.TryLock() {
+		cancel()
+
+		return s.CloseSend()
+	}
+	defer s.m.Unlock()
+	defer cancel()
 
 	return s.stream.CloseSend()
 }
